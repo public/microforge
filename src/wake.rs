@@ -736,11 +736,13 @@ pub fn queue_notice(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &s
         }
         // A drop also tells the branch's reviewer, the actor of its latest verdict (mf-4ep3): a
         // head that moved after their approval needs them to look again, and the queuer is not
-        // always the reviewer.
-        if kind == "queue_dropped"
-            && let Some(r) = branch_reviewer(&root, &repo, &full_ref)
-        {
-            who.push((r, "reviewer"));
+        // always the reviewer. A changes drop names the reviewer who asked for changes (mf-bi3l),
+        // even when another counting verdict came after it.
+        if kind == "queue_dropped" {
+            let reviewer = fields.get("reviewer").and_then(serde_json::Value::as_str).map(str::to_string).or_else(|| branch_reviewer(&root, &repo, &full_ref));
+            if let Some(r) = reviewer {
+                who.push((r, "reviewer"));
+            }
         }
         let mut to: Vec<(String, Vec<&str>)> = vec![];
         for (actor, role) in &who {

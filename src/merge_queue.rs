@@ -91,6 +91,40 @@ impl Entry {
     }
 }
 
+/// A review count together with the commit it was read from, in the store `forge.reviews` reads
+/// (mf-bi3l round 7): a count is a mark only for that exact commit. Anywhere the head and the
+/// count's commit don't match, or the count isn't known, the mark is absent and the time fallback
+/// applies (a verdict in the same second counts as after it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewMark {
+    pub sha: String,
+    pub seen: i64,
+}
+
+impl ReviewMark {
+    /// The count if this mark was read from `head`, else None.
+    fn for_head(&self, head: &str) -> Option<i64> {
+        (self.sha == head).then_some(self.seen)
+    }
+}
+
+/// A branch whose head moved between the commit an action named (an approval or a when-green
+/// check) and the head the queue resolved under FILE (mf-bi3l round 8). Nothing is recorded or
+/// queued for the new head: its own review is needed.
+#[derive(Debug)]
+pub(crate) struct BranchMoved {
+    pub branch: String,
+    pub head: String,
+}
+
+impl std::fmt::Display for BranchMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the branch {} moved to {} and needs its own review", self.branch, self.head)
+    }
+}
+
+impl std::error::Error for BranchMoved {}
+
 /// A branch whose own CI was still running when its queueing was asked for (mf-6ub): mf queues it
 /// when that head passes, and lapses the request (telling `by`) if it fails or the head moves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +137,8 @@ pub struct WhenGreen {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
     pub at: String,
+    #[serde(skip)]
+    pub seen: Option<ReviewMark>,
 }
 
 static FILE: Mutex<()> = Mutex::new(());
@@ -152,12 +188,26 @@ fn db_root(root: &Root) -> Result<rusqlite::Connection> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS queue_drop_weight (repo TEXT NOT NULL, head TEXT NOT NULL, weight REAL NOT NULL, PRIMARY KEY (repo, head))")?;
     // Distinct bad [merge_queue] settings already told to main_watchers (once each).
     c.execute_batch("CREATE TABLE IF NOT EXISTS queue_config_told (repo TEXT NOT NULL, problem TEXT NOT NULL, PRIMARY KEY (repo, problem))")?;
+    // For each head an entry was queued or accepted on (a same-patch rebase appends its new
+    // head): how many of that head's reviews were already there then (mf-bi3l). A counting
+    // "changes" added after that stops it before its merge.
+    c.execute_batch("CREATE TABLE IF NOT EXISTS queue_review_seen (entry INTEGER NOT NULL, head TEXT NOT NULL, seen INTEGER NOT NULL, ord INTEGER NOT NULL, PRIMARY KEY (entry, head))")?;
     // Requests to queue a branch once its own CI passes (mf-6ub), one per branch: the head they
     // were made on, who asked, and when.
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS when_green (
             repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, by TEXT NOT NULL,
-            on_behalf_of TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref)
+            on_behalf_of TEXT, at TEXT NOT NULL, seen INTEGER, seen_sha TEXT, PRIMARY KEY (repo, git_ref)
+        )",
+    )?;
+    crate::store::add_column(&c, "when_green", "seen", "INTEGER")?;
+    crate::store::add_column(&c, "when_green", "seen_sha", "TEXT")?;
+    // A when-green request whose reviews couldn't be read is logged once per state (mf-bi3l
+    // round 4), not on every queue sweep tick.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS when_green_unreadable (
+            repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, at TEXT NOT NULL,
+            PRIMARY KEY (repo, git_ref, sha, at)
         )",
     )?;
     // A when-green branch whose due CI stretched a batch's linger (mf-wbi.5): one stretch per
@@ -276,6 +326,7 @@ fn save_changed(forge: &Forge, changed: &[&Entry]) -> Result<()> {
            (SELECT id FROM merge_queue WHERE state NOT IN ('queued', 'rebased') ORDER BY id DESC LIMIT ?1)",
         [KEEP_DONE],
     )?;
+    tx.execute("DELETE FROM queue_review_seen WHERE entry NOT IN (SELECT id FROM merge_queue)", [])?;
     tx.commit()?;
     if !changed.is_empty() {
         for name in changed.iter().map(|e| e.repo.as_str()).collect::<std::collections::HashSet<_>>() {
@@ -322,17 +373,54 @@ pub fn add_when_green(forge: &Forge, p: &Principal, repo: &str, refs: &[String])
     add_inner(forge, repo, refs, false, &p.actor(), on_behalf.as_deref(), true)
 }
 
+/// `add_when_green` for the request an approval records (mf-bi3l round 5): the branch's mark is
+/// the approval's own place in the review list, not a fresh count after a later verdict. The
+/// approval's commit is checked against the branch head the queue resolves under FILE (round 8):
+/// if the branch moved, nothing is recorded or queued for the new head.
+pub(crate) fn add_when_green_approved(forge: &Forge, p: &Principal, repo: &str, full: &str, sha: &str, mark: Option<ReviewMark>) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+    let on_behalf = p.on_behalf_of();
+    let mut marks = std::collections::HashMap::new();
+    marks.insert(full.to_string(), mark);
+    let g = FILE.lock().unwrap();
+    add_locked(&g, forge, repo, &[full.to_string()], false, &p.actor(), on_behalf.as_deref(), true, Some(&marks), Some((full, sha)))
+}
+
+/// Drops a when-green request's unreadable-log rows with the request (mf-bi3l round 4).
+fn clear_when_green_unreadable(c: &rusqlite::Connection, repo: &str, git_ref: &str) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM when_green_unreadable WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, git_ref])?;
+    Ok(())
+}
+
+/// Drops unreadable-log rows that no longer match the request stored for the ref (a replaced or
+/// re-headed request; mf-bi3l round 4).
+fn prune_when_green_unreadable(c: &rusqlite::Connection, repo: &str, git_ref: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM when_green_unreadable
+         WHERE repo = ?1 AND git_ref = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM when_green
+               WHERE when_green.repo = when_green_unreadable.repo
+                 AND when_green.git_ref = when_green_unreadable.git_ref
+                 AND when_green.sha = when_green_unreadable.sha
+                 AND when_green.at = when_green_unreadable.at
+           )",
+        rusqlite::params![repo, git_ref],
+    )?;
+    Ok(())
+}
+
 fn add_inner(forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let g = FILE.lock().unwrap();
-    add_locked(&g, forge, repo, branches, force, by, on_behalf_of, when_green)
+    add_locked(&g, forge, repo, branches, force, by, on_behalf_of, when_green, None, None)
 }
 
 /// `add_inner` for a caller that already holds FILE (`_held`): the queue read's sweep, which only
 /// takes it when it is free (mf-6mp0).
 #[allow(clippy::too_many_arguments)]
-fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool, marks_override: Option<&std::collections::HashMap<String, Option<ReviewMark>>>, expected: Option<(&str, &str)>) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let refs = crate::refs::BareRefs::new(&r);
+    let main = refs.resolve(MAIN)?;
     let ci = crate::ci_results::CiNotes::new(forge, &r);
     let q = load(forge)?;
     // A branch whose merge changes human-only paths enters the queue only with its passkey
@@ -348,13 +436,32 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         let sha = refs.resolve(&full)?.with_context(|| format!("no branch {b}"))?;
         shas.entry(full).or_insert(sha);
     }
+    // An approval or a green-head check named one commit: a mark or request for another commit
+    // has no meaning left (mf-bi3l round 8). Check the head read above, before recording or
+    // queueing anything, and say plainly that the branch moved and needs its own review.
+    if let Some((b, expected)) = expected {
+        let full = if b.starts_with("refs/") { b.to_string() } else { format!("refs/heads/{b}") };
+        let sha = &shas[&full];
+        if sha != expected {
+            return Err(BranchMoved { branch: full.trim_start_matches("refs/heads/").to_string(), head: sha[..12.min(sha.len())].to_string() }.into());
+        }
+    }
     let holds = passkey_holds(forge, &r, &ci, &q, repo, branches, &shas, force, by, on_behalf_of)?;
+    // A when-green request passes the review count from the same read that let it through
+    // (mf-bi3l): a verdict landing after that read lies above the mark and stops the entry.
+    let review_marks: std::collections::HashMap<String, Option<ReviewMark>> = match marks_override {
+        Some(m) => m.clone(),
+        None => shas.iter().map(|(full, sha)| (full.clone(), review_mark(forge, &r, sha))).collect(),
+    };
+    let mark_for = |full: &str, sha: &str| -> Option<ReviewMark> {
+        review_marks.get(full).and_then(|m| m.as_ref()).filter(|m| m.sha == sha).cloned()
+    };
     if !when_green && !holds.is_empty() {
         // Plain add is all or nothing, as for a branch whose CI hasn't passed: the request is
         // kept, so the branch queues by itself once approved, and the call says why it didn't.
         let mut why = vec![];
         for (full, hold) in &holds {
-            record_when_green(forge, &WhenGreen { repo: repo.into(), git_ref: full.clone(), sha: shas[full].clone(), by: by.into(), on_behalf_of: on_behalf_of.map(str::to_string), at: crate::base::now() })?;
+            record_when_green(forge, &WhenGreen { repo: repo.into(), git_ref: full.clone(), sha: shas[full].clone(), by: by.into(), on_behalf_of: on_behalf_of.map(str::to_string), at: crate::base::now(), seen: mark_for(full, &shas[full]) })?;
             why.push(format!("{} isn't queued: it changes human-only paths ({}) and waits for {}'s passkey approval{}; once given, it queues by itself", full.trim_start_matches("refs/heads/"), hold.paths.join(", "), hold.user, if hold.url.is_empty() { String::new() } else { format!(" at {}", hold.url) }));
         }
         why.sort();
@@ -372,18 +479,45 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             // Queued again on a head it moved to (mf-4ep3): the entry takes it when it is approved
             // and green, or the call fails saying why, so a head its record doesn't hold isn't
             // left to drop at its turn while the command said it was queued.
-            if let Some(why) = renew_head(forge, &r, &ci, e, &sha, on_behalf_of.unwrap_or(by))? {
-                bail!("{b} is queued on {}, not its head {}: {why}", e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref()).map(|s| &s[..12.min(s.len())]).unwrap_or("?"), &sha[..12.min(sha.len())]);
-            }
+            let renewal = match renew_head(forge, &r, &ci, e, &sha, on_behalf_of.unwrap_or(by))? {
+                Ok(r) => r,
+                Err(why) => bail!("{b} is queued on {}, not its head {}: {why}", e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref()).map(|s| &s[..12.min(s.len())]).unwrap_or("?"), &sha[..12.min(sha.len())]),
+            };
             if e.approved.as_deref() != Some(sha.as_str()) {
+                let old = e.approved.clone().or_else(|| e.head.clone()).or_else(|| e.sha.clone().filter(|_| e.state == "queued"));
+                let same_patch = old.as_deref().is_some_and(|o| o != sha && same_patch_heads(&r, main.as_deref(), o, &sha));
+                let mark_seen = match &renewal {
+                    Renewal::Approved(app) => app.mark.for_head(&sha),
+                    Renewal::Accepted => mark_for(&full, &sha).map(|m| m.seen),
+                };
                 tx.execute("UPDATE merge_queue SET approved = ?1 WHERE id = ?2", rusqlite::params![sha, e.id])?;
                 if e.state == "queued" {
                     tx.execute("UPDATE merge_queue SET sha = ?1 WHERE id = ?2", rusqlite::params![sha, e.id])?;
+                }
+                // A same-patch rebase appends the new head to the review baselines (mf-bi3l);
+                // its own verdicts come after queueing. A new patch is a new review state.
+                if same_patch {
+                    let had: i64 = tx.query_row("SELECT COUNT(*) FROM queue_review_seen WHERE entry = ?1", [e.id], |r| r.get(0))?;
+                    if had == 0 && let Some(o) = old.as_deref() && o != sha {
+                        // A pre-mark entry keeps its old head by timestamp fallback (mf-bi3l).
+                        tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, -1, 0)", rusqlite::params![e.id, o])?;
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO queue_review_seen (entry, head, seen, ord)
+                         SELECT ?1, ?2, 0, COALESCE(MAX(ord) + 1, 0) FROM queue_review_seen WHERE entry = ?1",
+                        rusqlite::params![e.id, sha],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM queue_review_seen WHERE entry = ?1", [e.id])?;
+                    if let Some(n) = mark_seen {
+                        tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, ?3, 0)", rusqlite::params![e.id, sha, n])?;
+                    }
                 }
                 renewed = true;
             }
             // It is in the queue: a request to queue it when green has nothing left to do.
             tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
+            clear_when_green_unreadable(&tx, repo, &full)?;
             continue;
         }
         if added.iter().any(|e: &Entry| e.git_ref == full) {
@@ -396,14 +530,9 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             by: by.into(),
             on_behalf_of: on_behalf_of.map(str::to_string),
             at: crate::base::now(),
+            seen: mark_for(&full, &sha),
         };
-        let record = |w: &WhenGreen| {
-            tx.execute(
-                "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(repo, git_ref) DO UPDATE SET sha = excluded.sha, by = excluded.by, on_behalf_of = excluded.on_behalf_of, at = excluded.at",
-                rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at],
-            )
-        };
+        let record = |w: &WhenGreen| put_when_green(&tx, w);
         if holds.contains_key(&full) {
             // Held for the passkey: a request, so the queue sweep queues it when approval comes.
             let w = request();
@@ -434,7 +563,7 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             state: "queued".into(),
             why: "waiting its turn".into(),
             approved: Some(sha.clone()),
-            sha: Some(sha),
+            sha: Some(sha.clone()),
             base: None,
             head: None,
             retests: 0,
@@ -443,8 +572,12 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             first: false,
         };
         e.id = insert(&tx, &e)?;
+        if let Some(mark) = mark_for(&full, &sha) {
+            tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, ?3, 0)", rusqlite::params![e.id, sha, mark.seen])?;
+        }
         // Queued now, it needs no request when its CI passes later.
         tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
+        clear_when_green_unreadable(&tx, repo, &full)?;
         added.push(e);
     }
     tx.commit()?;
@@ -461,37 +594,98 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
 /// fresh `mf merge --queue` there: the queue's add is refused to a developer's (--no-merge)
 /// token by the server, so only a token that may merge renews, and the head needs its own CI
 /// green and its passkey as a new entry does (stricter: --force doesn't skip CI here).
-fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha: &str, user: &str) -> Result<Option<String>> {
+fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha: &str, user: &str) -> Result<std::result::Result<Renewal, String>> {
     let held = e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref().filter(|_| e.state == "queued"));
     if held.is_none_or(|h| h == sha) {
-        return Ok(None);
+        return Ok(Ok(Renewal::Accepted));
     }
     // An unreadable config is not "no reviewers": the renewal is refused, saying why.
     let conf = match crate::repoconf::RepoConfig::load(repo_dir) {
         Ok(c) => c,
-        Err(x) => return Ok(Some(format!("main's {} can't be read ({x:#}), so who may approve it is unknown", crate::repoconf::PATH))),
+        Err(x) => return Ok(Err(format!("main's {} can't be read ({x:#}), so who may approve it is unknown", crate::repoconf::PATH))),
     };
     let needs_review = !conf.reviewers.is_empty();
-    if needs_review && approval_of(forge, repo_dir, sha).is_none() {
-        return Ok(Some("the new head has no approval from one of the repo's reviewers: ask for a review of it, then queue it again".into()));
-    }
+    let approval = if needs_review {
+        match approval_of(forge, repo_dir, sha) {
+            Some(a) => Some(a),
+            None => return Ok(Err("the new head has no approval from one of the repo's reviewers: ask for a review of it, then queue it again".into())),
+        }
+    } else {
+        None
+    };
     match own_ci(ci, e.git_ref.trim_start_matches("refs/heads/"), sha)? {
         OwnCi::Pass => {}
-        OwnCi::Pending(why) | OwnCi::Failed(why) => return Ok(Some(format!("{why}; queue it again once it passes"))),
+        OwnCi::Pending(why) | OwnCi::Failed(why) => return Ok(Err(format!("{why}; queue it again once it passes"))),
     }
     if let Some(paths) = passkey_needed(forge, repo_dir, &e.repo, &e.git_ref, sha, user)? {
-        return Ok(Some(format!("the new head changes human-only paths ({}) and needs {user}'s passkey approval of it first", paths.join(", "))));
+        return Ok(Err(format!("the new head changes human-only paths ({}) and needs {user}'s passkey approval of it first", paths.join(", "))));
     }
-    Ok(None)
+    Ok(Ok(match approval {
+        Some(a) => Renewal::Approved(a),
+        None => Renewal::Accepted,
+    }))
+}
+
+/// How a renewal of a queued entry's head passed: on its own CI alone (no reviewers), or through
+/// an approval read once (whose review count is the mark for the new state, mf-bi3l).
+enum Renewal {
+    Accepted,
+    Approved(Approval),
+}
+
+/// A when-green row's mark: its count only when stored beside the same commit (`seen_sha ==
+/// sha`). Older rows or a row moved to another head without its mark read as without a mark.
+fn row_mark(sha: &str, seen: Option<i64>, seen_sha: Option<String>) -> Option<ReviewMark> {
+    match (seen, seen_sha) {
+        (Some(seen), Some(seen_sha)) if seen_sha == sha => Some(ReviewMark { sha: seen_sha, seen }),
+        _ => None,
+    }
+}
+
+/// Reads a `when_green` row's columns in the order every SELECT below uses.
+fn when_green_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WhenGreen> {
+    let sha: String = r.get(2)?;
+    let seen: Option<i64> = r.get(6)?;
+    let seen_sha: Option<String> = r.get(7)?;
+    Ok(WhenGreen {
+        repo: r.get(0)?,
+        git_ref: r.get(1)?,
+        sha: sha.clone(),
+        by: r.get(3)?,
+        on_behalf_of: r.get(4)?,
+        at: r.get(5)?,
+        seen: row_mark(&sha, seen, seen_sha),
+    })
+}
+
+/// Writes a when-green request's row, keeping the mark only beside its own commit; a same-sha
+/// upsert keeps an earlier mark, a new head replaces it (with its own commit).
+fn put_when_green(c: &rusqlite::Connection, w: &WhenGreen) -> rusqlite::Result<()> {
+    let (seen, seen_sha) = match &w.seen {
+        Some(m) if m.sha == w.sha => (Some(m.seen), Some(m.sha.as_str())),
+        _ => (None, None),
+    };
+    c.execute(
+        "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(repo, git_ref) DO UPDATE SET
+            sha = excluded.sha,
+            by = CASE WHEN when_green.sha = excluded.sha THEN when_green.by ELSE excluded.by END,
+            on_behalf_of = CASE WHEN when_green.sha = excluded.sha THEN when_green.on_behalf_of ELSE excluded.on_behalf_of END,
+            at = CASE WHEN when_green.sha = excluded.sha THEN when_green.at ELSE excluded.at END,
+            seen = CASE WHEN when_green.sha = excluded.sha THEN when_green.seen ELSE excluded.seen END,
+            seen_sha = CASE WHEN when_green.sha = excluded.sha THEN when_green.seen_sha ELSE excluded.seen_sha END",
+        rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at, seen, seen_sha],
+    )?;
+    prune_when_green_unreadable(c, &w.repo, &w.git_ref)?;
+    Ok(())
 }
 
 /// Records a `--when-green` request on its own (its own short transaction).
 fn record_when_green(forge: &Forge, w: &WhenGreen) -> Result<()> {
-    db(forge)?.execute(
-        "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(repo, git_ref) DO UPDATE SET sha = excluded.sha, by = excluded.by, on_behalf_of = excluded.on_behalf_of, at = excluded.at",
-        rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at],
-    )?;
+    let c = db(forge)?;
+    let tx = c.unchecked_transaction()?;
+    put_when_green(&tx, w)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -656,10 +850,8 @@ fn passkey_holds(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, q: &[Entry]
 /// Every branch's pending `--when-green` request.
 pub fn when_green_requests(forge: &Forge) -> Result<Vec<WhenGreen>> {
     let c = db(forge)?;
-    let mut st = c.prepare("SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green ORDER BY repo, git_ref")?;
-    let v = st
-        .query_map([], |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut st = c.prepare("SELECT repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha FROM when_green ORDER BY repo, git_ref")?;
+    let v = st.query_map([], when_green_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(v)
 }
 
@@ -672,9 +864,9 @@ pub fn when_green_for(forge: &Forge, repo: &str, git_ref: &str) -> Result<Option
 pub fn when_green_for_root(root: &Root, repo: &str, git_ref: &str) -> Result<Option<WhenGreen>> {
     let c = db_root(root)?;
     Ok(c.query_row(
-        "SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green WHERE repo = ?1 AND git_ref = ?2",
+        "SELECT repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha FROM when_green WHERE repo = ?1 AND git_ref = ?2",
         rusqlite::params![repo, git_ref],
-        |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }),
+        when_green_row,
     )
     .optional()?)
 }
@@ -722,22 +914,86 @@ fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Resul
     let tx = c.unchecked_transaction()?;
     let w = tx
         .query_row(
-            "SELECT repo, git_ref, sha, by, on_behalf_of, at FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
+            "SELECT repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
             rusqlite::params![repo, git_ref, sha],
-            |r| Ok(WhenGreen { repo: r.get(0)?, git_ref: r.get(1)?, sha: r.get(2)?, by: r.get(3)?, on_behalf_of: r.get(4)?, at: r.get(5)? }),
+            when_green_row,
         )
         .optional()?;
     if w.is_some() {
         tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", rusqlite::params![repo, git_ref, sha])?;
+        clear_when_green_unreadable(&tx, repo, git_ref)?;
     }
     tx.commit()?;
     Ok(w)
+}
+
+/// Reviews for a when-green request about to queue its head (mf-bi3l): the review count from this
+/// same read (the mark the queued entry gets) and any counting reviewer's "changes" that came
+/// after the request was recorded and still stands. A pre-deploy request without a stored count
+/// falls back to its time; a verdict in the same second counts as after it (stop rather than
+/// queue). Unreadable reviews are Err: the request stays and is tried again.
+fn when_green_reviews(forge: &Forge, repo_dir: &Path, w: &WhenGreen) -> std::result::Result<(ReviewMark, Option<(String, String)>), String> {
+    let reviews = forge.reviews(repo_dir, &w.sha).map_err(|x| format!("{x:?}"))?;
+    let conf = crate::repoconf::RepoConfig::load_or_default(repo_dir);
+    let added = chrono::DateTime::parse_from_rfc3339(&w.at).ok();
+    let baseline = w.seen.as_ref().and_then(|m| m.for_head(&w.sha));
+    let mut latest = vec![];
+    collect_counting(&mut latest, &reviews, &w.sha, baseline, false, &conf, added);
+    let mark = ReviewMark { sha: w.sha.clone(), seen: reviews.len() as i64 };
+    for v in latest {
+        if v.verdict == "changes" && v.after {
+            return Ok((mark, Some((v.actor, v.said))));
+        }
+    }
+    Ok((mark, None))
+}
+
+/// Logs that a when-green request's reviews can't be read, once per request state (repo, ref,
+/// head, recorded time) so the 3-second sweep doesn't repeat it (mf-bi3l round 4).
+fn log_when_green_unreadable(forge: &Forge, repo: &str, w: &WhenGreen, x: &str) {
+    let first = match db(forge).and_then(|c| {
+        Ok(c.execute(
+            "INSERT OR IGNORE INTO when_green_unreadable (repo, git_ref, sha, at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![repo, &w.git_ref, &w.sha, &w.at],
+        )?)
+    }) {
+        Ok(n) => n > 0,
+        Err(_) => true,
+    };
+    if first {
+        let short = &w.sha[..12.min(w.sha.len())];
+        eprintln!("mf queue: {repo}: {} at {short}: reading its reviews for a --when-green request: {x}", w.git_ref);
+    }
+}
+
+/// Takes a when-green request whose head got a counting changes after it (mf-bi3l), tells its
+/// requester why (naming the reviewer and the first line of the comment), once; a concurrent
+/// caller that already took the request tells no one again.
+fn lapse_when_green_changes(forge: &Forge, repo: &str, w: &WhenGreen, by: &str, said: &str) -> Result<()> {
+    let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? else { return Ok(()) };
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
+    let short = &w.sha[..12.min(w.sha.len())];
+    let why = if said.is_empty() {
+        format!("{by} asked for changes on its head {short} after the request was made")
+    } else {
+        format!("{by} asked for changes on its head {short} after the request was made: {said}")
+    };
+    crate::wake::when_green_lapsed(&forge.root, &w, &why);
+    Ok(())
 }
 
 /// A run on a branch concluded (mf-6ub): queue a branch whose `--when-green` request named this
 /// head when it passed, or lapse the request and tell its requester when it failed.
 pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status: &str) -> Result<Option<Entry>> {
     when_green_ci_with(forge, repo, git_ref, sha, status, None)
+}
+
+/// Queues a passed when-green head under FILE with the review count from the check's read
+/// (mf-bi3l), so a verdict that landed after that read lies above the new entry's mark.
+fn add_when_green_checked(g: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, git_ref: &str, w: &WhenGreen, mark: ReviewMark) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+    let mut marks = std::collections::HashMap::new();
+    marks.insert(git_ref.to_string(), Some(mark));
+    add_locked(g, forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false, Some(&marks), Some((git_ref, &w.sha)))
 }
 
 /// `when_green_ci`, queueing a passed head under `held` (FILE, already taken) when given.
@@ -749,34 +1005,51 @@ fn when_green_ci_with(forge: &Forge, repo: &str, git_ref: &str, sha: &str, statu
     if w.sha != sha {
         return Ok(None);
     }
+    if status != "pass" {
+        let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
+        crate::base::mark_queue_dirty(&forge.root.dir, repo);
+        crate::wake::when_green_lapsed(&forge.root, &w, &format!("its own CI {status} on {}; the request lapses, and mf ci run asks again", &sha[..12.min(sha.len())]));
+        return Ok(None);
+    }
+    let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let refs = crate::refs::BareRefs::new(&r);
+    let head = refs.resolve(git_ref)?;
+    if head.as_deref() != Some(sha) {
+        let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
+        crate::base::mark_queue_dirty(&forge.root.dir, repo);
+        crate::wake::when_green_lapsed(&forge.root, &w, "its head moved before its CI passed; ask again on the new head");
+        return Ok(None);
+    }
+    // Check before taking the request: unreadable reviews leave it for the next try (mf-bi3l).
+    let (mark, blocked) = match when_green_reviews(forge, &r, &w) {
+        Ok(x) => x,
+        Err(x) => {
+            log_when_green_unreadable(forge, repo, &w, &x);
+            return Ok(None);
+        }
+    };
+    if let Some((by, said)) = blocked {
+        lapse_when_green_changes(forge, repo, &w, &by, &said)?;
+        return Ok(None);
+    }
     let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
     crate::base::mark_queue_dirty(&forge.root.dir, repo);
-    match status {
-        "pass" => {
-            let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let refs = crate::refs::BareRefs::new(&r);
-            let head = refs.resolve(git_ref)?;
-            if head.as_deref() != Some(sha) {
-                crate::wake::when_green_lapsed(&forge.root, &w, "its head moved before its CI passed; ask again on the new head");
-                return Ok(None);
-            }
-            let added = match held {
-                Some(g) => add_locked(g, forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false),
-                None => add_inner(forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false),
-            };
-            match added {
-                Ok((mut added, _)) => {
-                    crate::base::mark_queue_dirty(&forge.root.dir, repo);
-                    Ok(added.pop())
-                }
-                Err(e) => {
-                    crate::wake::when_green_lapsed(&forge.root, &w, &format!("its CI passed, but mf could not queue it: {e:#}"));
-                    Ok(None)
-                }
-            }
+    // The mark is the count from the check's read, not a later read: a verdict landing in
+    // between lies above the mark and stops the entry later (mf-bi3l).
+    let added = match held {
+        Some(g) => add_when_green_checked(g, forge, repo, git_ref, &w, mark),
+        None => {
+            let g = FILE.lock().unwrap();
+            add_when_green_checked(&g, forge, repo, git_ref, &w, mark)
         }
-        _ => {
-            crate::wake::when_green_lapsed(&forge.root, &w, &format!("its own CI {status} on {}; the request lapses, and mf ci run asks again", &sha[..12.min(sha.len())]));
+    };
+    match added {
+        Ok((mut added, _)) => {
+            crate::base::mark_queue_dirty(&forge.root.dir, repo);
+            Ok(added.pop())
+        }
+        Err(e) => {
+            crate::wake::when_green_lapsed(&forge.root, &w, &format!("its CI passed, but mf could not queue it: {e:#}"));
             Ok(None)
         }
     }
@@ -815,6 +1088,21 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
             && n.sha == w.sha
             && matches!(n.status.as_str(), "pass" | "fail" | "error")
         {
+            // A counting changes after the request stops it even while held for its passkey
+            // (mf-bi3l); unreadable reviews leave the request for the next sweep.
+            if n.status == "pass" {
+                match when_green_reviews(forge, &r, &w) {
+                    Ok((_, Some((by, said)))) => {
+                        lapse_when_green_changes(forge, repo, &w, &by, &said)?;
+                        continue;
+                    }
+                    Ok((_, None)) => {}
+                    Err(x) => {
+                        log_when_green_unreadable(forge, repo, &w, &x);
+                        continue;
+                    }
+                }
+            }
             // Held for its passkey (mf-sxdi.1): nothing to apply until the approval exists, and
             // the request stays so the sweep after the approval queues it.
             let user = w.on_behalf_of.as_deref().unwrap_or(&w.by);
@@ -2439,22 +2727,83 @@ fn merge_passing_batch(
     settings: &crate::repoconf::MergeQueueSettings,
 ) -> Result<usize> {
     let (refs, ci, changes, approvals) = (seams.refs, seams.ci, seams.changes, seams.approvals);
-    let covering = ci.result(&chain[top].1)?;
+    // Look at every entry the covering pass would merge BEFORE the first merge (mf-bi3l): if one
+    // is blocked by a counting reviewer's changes or unreadable reviews, only entries below it
+    // with a pass of their own can merge; the covering pass may have passed only because of the
+    // blocked entry. Unreadable reviews wait, never merge or drop on a guess.
+    let mut blocked = None;
+    for (k, (i, _, _)) in chain[..=top].iter().enumerate() {
+        let e = &q[*i];
+        let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
+        match queued_changes(forge, repo, e, &head) {
+            Ok((_, None)) => {}
+            Ok((_, Some((by, said)))) => {
+                blocked = Some((k, Some((by, said)), None));
+                break;
+            }
+            Err(x) => {
+                blocked = Some((k, None, Some(x)));
+                break;
+            }
+        }
+    }
+    let limit = match &blocked {
+        Some((b, _, _)) => (0..*b).rev().find(|&k| chain[k].2.as_deref() == Some("pass")),
+        None => Some(top),
+    };
+    if let Some((b, change, err)) = blocked {
+        let e = &mut q[chain[b].0];
+        if let Some((by, said)) = change {
+            let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
+            let why = changes_dropped_why(&head, &by, &said);
+            drop_with(forge, name, seams, repo, e, why, json!({ "reviewer": by }));
+        } else if let Some(x) = err {
+            e.why = format!("its reviews can't be read ({x}); waiting to try again");
+        }
+    }
     let mut merged = 0;
-    for (i, cand, st) in &chain[..=top] {
+    let Some(limit) = limit else { return Ok(merged) };
+    let covering = ci.result(&chain[limit].1)?;
+    for (i, cand, st) in &chain[..=limit] {
         let e = &mut q[*i];
-        // Covered by the batch's passing run: the gate reads each commit's own note, so it
-        // gets one saying which run passed with it in.
+        let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
+        // Check again right before this merge: a verdict can land after the pre-scan (accepted
+        // as a window of moments once earlier entries in this step have merged).
+        let seen = match queued_changes(forge, repo, e, &head) {
+            Ok((seen, None)) => seen,
+            Ok((_, Some((by, said)))) => {
+                let why = changes_dropped_why(&head, &by, &said);
+                drop_with(forge, name, seams, repo, e, why, json!({ "reviewer": by }));
+                break;
+            }
+            Err(x) => {
+                e.why = format!("its reviews can't be read ({x}); waiting to try again");
+                break;
+            }
+        };
+        // Covered by the pass: the gate reads each commit's own note, so it gets one saying
+        // which run passed with it in.
         if st.as_deref() != Some("pass")
             && let Some(n) = &covering
         {
             let mut own = n.clone();
             own.sha = cand.clone();
             own.git_ref = e.git_ref.clone();
-            own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[top].1[..12]));
+            own.summary = Some(format!("passed with its batch: run {} tested {}, which holds it", n.run, &chain[limit].1[..12]));
             ci.write(&own)?;
         }
-        let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
+        // The refusal's request is about what lands, cand, not the branch's head before the
+        // swap. When they differ, the candidate was never accepted into the queue: nobody has
+        // accepted any review on it, so every review already on cand counts as after this
+        // request (seen 0 on cand; mf-bi3l review round 8), and `at` is taken before the swap so
+        // a changes between the swap and the refusal is not read as before the request. When
+        // cand == head, the per-merge check's own mark (`seen`) is used.
+        let (when_green_seen, when_green_at) = if *cand == head {
+            (Some(seen), None)
+        } else {
+            let at = crate::base::now();
+            (Some(ReviewMark { sha: cand.clone(), seen: 0 }), Some(at))
+        };
         if *cand != head {
             refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
         }
@@ -2475,7 +2824,7 @@ fn merge_passing_batch(
             // itself once that is approved, rather than stay dropped with only the refusal.
             // Told apart by merge_with's own `approval` object (waiting or expired), never by wording.
             Err(crate::base::Error::Refused(v)) if matches!(v["approval"]["state"].as_str(), Some("waiting" | "expired")) => {
-                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: cand.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
+                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: cand.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: when_green_at.unwrap_or_else(crate::base::now), seen: when_green_seen };
                 let requeue = match record_when_green(forge, &w) {
                     Ok(()) => "; it queues by itself once approved",
                     Err(x) => {
@@ -2514,6 +2863,7 @@ fn drop_failed_front(
     let rest = &chain[merged.min(chain.len())..];
     if let Some(f) = rest.iter().position(|(_, _, st)| matches!(st.as_deref(), Some("fail") | Some("error")))
         && f == 0
+        && q[rest[0].0].open()
     {
         let (i, cand, _) = &rest[0];
         let note = seams.ci.result(cand)?.filter(|n| &n.sha == cand);
@@ -2582,52 +2932,256 @@ fn unaccepted_head(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, head: 
         return None;
     }
     let trusted = crate::store::open(&forge.root.dir).and_then(|c| crate::store::merger_head(&c, name, &e.git_ref, head)).unwrap_or(false);
-    let same_patch = || {
-        let now = git::carried_patch_id(repo, main, head)?;
-        let then = git::carried_patch_id(repo, main, &accepted)?;
-        Some(now == then)
-    };
-    if trusted || same_patch() == Some(true) {
+    let same = same_patch_heads(repo, main, &accepted, head);
+    if trusted || same {
         e.approved = Some(head.to_string());
+        // A same-patch rebase appends the new head: its standing changes carry over until that
+        // reviewer approves the new head. A different patch from a token that may merge is a new
+        // review state (only verdicts on the new head count).
+        if same {
+            append_review_head(forge, e.id, Some(&accepted), head);
+        } else {
+            reset_review_heads(forge, e.id, head, Some(0));
+        }
         return None;
     }
     let short = &head[..12.min(head.len())];
     // Approved since (mf-4ep3): the new head is accepted as `mf merge --queue` would take it, on a
     // reviewer's (or an owner's) approval of exactly it and its own CI green. Its protected
     // paths are checked after this, as for any moved head (the caller's passkey check).
-    if let Some(approver) = approval_of(forge, repo, head) {
+    if let Some(app) = approval_of(forge, repo, head) {
+        let app_mark = app.mark.for_head(head).map(|seen| ReviewMark { sha: head.to_string(), seen });
         let ci = crate::ci_results::CiNotes::new(forge, repo);
         return match own_ci(&ci, e.git_ref.trim_start_matches("refs/heads/"), head) {
             Ok(OwnCi::Pass) => {
                 e.approved = Some(head.to_string());
+                if same {
+                    append_review_head(forge, e.id, Some(&accepted), head);
+                } else {
+                    reset_review_heads(forge, e.id, head, app_mark.as_ref().map(|m| m.seen));
+                }
                 None
             }
-            Ok(OwnCi::Failed(why)) => Some(format!("its head moved to {short} after it was queued; {approver} approved it, but {why}")),
+            Ok(OwnCi::Failed(why)) => Some(format!("its head moved to {short} after it was queued; {} approved it, but {why}", app.by)),
             Ok(OwnCi::Pending(why)) => {
                 // Queued when green: the request queues the approved head by itself once its CI passes.
-                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.to_string(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
+                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.to_string(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now(), seen: app_mark };
                 if let Err(x) = record_when_green(forge, &w) {
                     eprintln!("mf merge queue: {name}: recording {}'s approved head: {x:#}", e.git_ref);
                 }
-                Some(format!("its head moved to {short} after it was queued; {approver} approved it, and {why}: it queues by itself once green"))
+                Some(format!("its head moved to {short} after it was queued; {} approved it, and {why}: it queues by itself once green", app.by))
             }
-            Err(x) => Some(format!("its head moved to {short} after it was queued; {approver} approved it, but its own CI can't be read: {x:#}")),
+            Err(x) => Some(format!("its head moved to {short} after it was queued; {} approved it, but its own CI can't be read: {x:#}", app.by)),
         };
     }
     Some(format!("its head moved to {short} after it was queued, and the new commits were never reviewed: a token that may not merge pushed them; ask for a review of the new head"))
 }
 
-/// Who approved exactly `head` in a way that lets the queue take it (mf-4ep3): one of the repo's
+/// An approval of exactly `head` that lets the queue take it (mf-4ep3): one of the repo's
 /// `reviewers` (main's `.mf/config.toml`) or an owner, with the verdicts on it approved (no
-/// "changes" standing). None: no such approval. A developer's own approval doesn't count, so a
-/// token that may not merge can't approve its own push in (mf-14i7).
-fn approval_of(forge: &Forge, repo: &Path, head: &str) -> Option<String> {
+/// "changes" standing). The review count comes from this same read (mf-bi3l): a verdict landing
+/// after it is after the mark and cannot be hidden by recording a later count.
+struct Approval {
+    by: String,
+    mark: ReviewMark,
+}
+
+fn approval_of(forge: &Forge, repo: &Path, head: &str) -> Option<Approval> {
     let reviews = forge.reviews(repo, head).ok()?;
     if !crate::base::approved(&reviews, head) {
         return None;
     }
     let conf = crate::repoconf::RepoConfig::load_or_default(repo);
-    reviews.iter().rev().find(|r| r.sha == head && r.verdict == "approve" && (conf.reviewers.contains(&r.actor) || r.role == Role::Owner)).map(|r| r.actor.clone())
+    let by = reviews.iter().rev().find(|r| r.sha == head && r.verdict == "approve" && (conf.reviewers.contains(&r.actor) || r.role == Role::Owner))?.actor.clone();
+    Some(Approval { by, mark: ReviewMark { sha: head.to_string(), seen: reviews.len() as i64 } })
+}
+
+/// Whether `old` and `new` have the same own patch against `main` (a rebase carries reviews).
+fn same_patch_heads(repo: &Path, main: Option<&str>, old: &str, new: &str) -> bool {
+    match (git::carried_patch_id(repo, main, old), git::carried_patch_id(repo, main, new)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The review count on `head` and the commit it was read from, for the queue's mark (mf-bi3l);
+/// None when they can't be read (the mark is then left absent and the time fallback applies).
+/// Used when a fresh queue/request has no check read of its own (add_locked); never after
+/// queued_changes or when_green_reviews for the same head, whose mark is passed along.
+fn review_mark(forge: &Forge, repo: &Path, head: &str) -> Option<ReviewMark> {
+    forge.reviews(repo, head).ok().map(|v| ReviewMark { sha: head.to_string(), seen: v.len() as i64 })
+}
+
+/// Replaces an entry's review baselines with one head and its already-seen review count (a
+/// different-patch new state or an approval read); None leaves no baseline (fallback queue time).
+fn reset_review_heads(forge: &Forge, entry_id: i64, head: &str, seen: Option<i64>) {
+    if entry_id <= 0 {
+        return;
+    }
+    let res = (|| -> Result<()> {
+        let c = db(forge)?;
+        let tx = c.unchecked_transaction()?;
+        tx.execute("DELETE FROM queue_review_seen WHERE entry = ?1", [entry_id])?;
+        if let Some(n) = seen {
+            tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, ?3, 0)", rusqlite::params![entry_id, head, n])?;
+        }
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        eprintln!("mf merge queue: recording the review mark for entry {entry_id}: {e:#}");
+    }
+}
+
+/// Appends a same-patch migrated head to an entry's baselines (seen 0: its reviews are after
+/// queueing), leaving the earlier heads and their standing verdicts in place (mf-bi3l). An entry
+/// from before marks (no row at all) first records its old accepted head with seen -1, the
+/// timestamp fallback to when it was queued, so that head's changes are not forgotten.
+fn append_review_head(forge: &Forge, entry_id: i64, old_head: Option<&str>, head: &str) {
+    if entry_id <= 0 {
+        return;
+    }
+    let res = (|| -> Result<()> {
+        let c = db(forge)?;
+        let tx = c.unchecked_transaction()?;
+        let had: i64 = tx.query_row("SELECT COUNT(*) FROM queue_review_seen WHERE entry = ?1", [entry_id], |r| r.get(0))?;
+        if had == 0 && let Some(o) = old_head && o != head {
+            tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, -1, 0)", rusqlite::params![entry_id, o])?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO queue_review_seen (entry, head, seen, ord)
+             SELECT ?1, ?2, 0, COALESCE(MAX(ord) + 1, 0) FROM queue_review_seen WHERE entry = ?1",
+            rusqlite::params![entry_id, head],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        eprintln!("mf merge queue: recording the review mark for entry {entry_id}: {e:#}");
+    }
+}
+
+/// An entry's accepted review heads in acceptance order, with how many reviews each already had
+/// when queued/accepted. Empty for an entry from before marks.
+fn review_heads(forge: &Forge, entry_id: i64) -> std::result::Result<Vec<(String, i64)>, String> {
+    let c = db(forge).map_err(|x| format!("{x:?}"))?;
+    let mut st = c
+        .prepare("SELECT head, seen FROM queue_review_seen WHERE entry = ?1 ORDER BY ord, rowid")
+        .map_err(|x| format!("{x:?}"))?;
+    let rows = st
+        .query_map([entry_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|x| format!("{x:?}"))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|x| format!("{x:?}"))
+}
+
+fn review_said(r: &crate::base::Review) -> String {
+    let comments = r.comments.as_deref().unwrap_or("").trim();
+    comments.lines().next().unwrap_or("").trim().to_string()
+}
+
+struct CountingVerdict {
+    actor: String,
+    after: bool,
+    verdict: String,
+    said: String,
+}
+
+fn collect_counting(
+    latest: &mut Vec<CountingVerdict>,
+    reviews: &[crate::base::Review],
+    expected: &str,
+    baseline: Option<i64>,
+    all_after: bool,
+    conf: &crate::repoconf::RepoConfig,
+    added: Option<chrono::DateTime<chrono::FixedOffset>>,
+) {
+    for (i, r) in reviews.iter().enumerate() {
+        if r.sha != expected || !matches!(r.verdict.as_str(), "approve" | "changes") {
+            continue;
+        }
+        if !(conf.reviewers.contains(&r.actor) || r.role == Role::Owner) {
+            continue;
+        }
+        let after = if all_after {
+            true
+        } else {
+            match baseline {
+                Some(n) if n >= 0 && n as usize <= reviews.len() => i >= n as usize,
+                _ => match (chrono::DateTime::parse_from_rfc3339(&r.at), added) {
+                    (Ok(a), Some(b)) => a >= b,
+                    _ => true,
+                },
+            }
+        };
+        let verdict = CountingVerdict {
+            actor: r.actor.clone(),
+            after,
+            verdict: r.verdict.clone(),
+            said: review_said(r),
+        };
+        if let Some(k) = latest.iter().position(|v| v.actor == verdict.actor) {
+            latest[k] = verdict;
+        } else {
+            latest.push(verdict);
+        }
+    }
+}
+
+/// A counting reviewer's "changes" on `e`'s queued head line that still stands and came after the
+/// entry was queued (mf-bi3l): (reviewer, first line of the comment). A same-patch moved head
+/// carries the old head's verdicts until that reviewer approves the new head; a different-patch
+/// state has only its own head's reviews. A later approval by the same reviewer clears changes,
+/// by `base::approved`'s rule; a non-counting verdict changes nothing. Err when the reviews can't
+/// be read: the caller waits, never merges or drops on a guess.
+fn queued_changes(forge: &Forge, repo: &Path, e: &Entry, head: &str) -> std::result::Result<(ReviewMark, Option<(String, String)>), String> {
+    let conf = crate::repoconf::RepoConfig::load_or_default(repo);
+    let added = chrono::DateTime::parse_from_rfc3339(&e.added).ok();
+    let marks = review_heads(forge, e.id)?;
+    let mut latest: Vec<CountingVerdict> = vec![];
+    // The current head's review count comes from the same read that is judged here (mf-bi3l
+    // round 4): a caller that records a mark must not re-read after this check.
+    let head_count = if marks.is_empty() {
+        let reviews = forge.reviews(repo, head).map_err(|x| format!("{x:?}"))?;
+        let count = reviews.len() as i64;
+        collect_counting(&mut latest, &reviews, head, None, false, &conf, added);
+        count
+    } else {
+        // Accepted review heads in acceptance order; a same-patch rebase appends its head so
+        // its own verdicts come after the earlier heads, latest per reviewer deciding.
+        let mut head_count = None;
+        for (mh, seen) in &marks {
+            let reviews = forge.reviews(repo, mh).map_err(|x| format!("{x:?}"))?;
+            if mh == head {
+                head_count = Some(reviews.len() as i64);
+            }
+            collect_counting(&mut latest, &reviews, mh, Some(*seen), false, &conf, added);
+        }
+        match head_count {
+            Some(count) => count,
+            None => {
+                let reviews = forge.reviews(repo, head).map_err(|x| format!("{x:?}"))?;
+                let count = reviews.len() as i64;
+                collect_counting(&mut latest, &reviews, head, None, false, &conf, added);
+                count
+            }
+        }
+    };
+    let mark = ReviewMark { sha: head.to_string(), seen: head_count };
+    for v in latest {
+        if v.verdict == "changes" && v.after {
+            return Ok((mark, Some((v.actor, v.said))));
+        }
+    }
+    Ok((mark, None))
+}
+
+fn changes_dropped_why(head: &str, by: &str, said: &str) -> String {
+    let short = &head[..12.min(head.len())];
+    if said.is_empty() {
+        format!("{by} asked for changes on its queued head {short} after it was queued")
+    } else {
+        format!("{by} asked for changes on its queued head {short} after it was queued: {said}")
+    }
 }
 
 /// A queued branch's head was just approved (mf-4ep3): the entry takes it now when it is
@@ -2641,9 +3195,12 @@ pub fn approved_while_queued(forge: &Forge, repo_name: &str, full: &str, sha: &s
         return Ok(false);
     }
     let r = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    if crate::refs::BareRefs::new(&r).resolve(full)?.as_deref() != Some(sha) || approval_of(forge, &r, sha).is_none() {
+    let bare = crate::refs::BareRefs::new(&r);
+    let main = bare.resolve(MAIN)?;
+    if bare.resolve(full)?.as_deref() != Some(sha) {
         return Ok(false);
     }
+    let Some(app) = approval_of(forge, &r, sha) else { return Ok(false) };
     if !matches!(own_ci(&crate::ci_results::CiNotes::new(forge, &r), full.trim_start_matches("refs/heads/"), sha)?, OwnCi::Pass) {
         return Ok(false);
     }
@@ -2651,8 +3208,15 @@ pub fn approved_while_queued(forge: &Forge, repo_name: &str, full: &str, sha: &s
     if passkey_needed(forge, &r, repo_name, full, sha, &user)?.is_some() {
         return Ok(false);
     }
+    let old = e.approved.clone().or_else(|| e.head.clone()).or_else(|| e.sha.clone());
+    let same = old.as_deref().is_some_and(|o| o != sha && same_patch_heads(&r, main.as_deref(), o, sha));
     e.approved = Some(sha.to_string());
     save_changed(forge, &[&*e])?;
+    if same {
+        append_review_head(forge, e.id, old.as_deref(), sha);
+    } else {
+        reset_review_heads(forge, e.id, sha, app.mark.for_head(sha));
+    }
     Ok(true)
 }
 
@@ -2744,6 +3308,20 @@ fn rebuild_open_candidates(
             drop_entry(forge, name, seams, repo, e, why);
             continue;
         }
+        // A counting reviewer's changes on the queued head after queueing stops it (mf-bi3l).
+        // Unreadable reviews leave it waiting here and block the entries behind it, not drop it.
+        let seen = match queued_changes(forge, repo, e, &head) {
+            Ok((seen, None)) => seen,
+            Ok((_, Some((by, said)))) => {
+                let why = changes_dropped_why(&head, &by, &said);
+                drop_with(forge, name, seams, repo, e, why, json!({ "reviewer": by }));
+                continue;
+            }
+            Err(x) => {
+                e.why = format!("its reviews can't be read ({x}); waiting to try again");
+                break;
+            }
+        };
         // A head that moved onto other human-only files than the approval covers voids it
         // (mf-sxdi.1): the entry drops, and mf asks again and queues it by itself on approval.
         if checked.as_deref().is_some_and(|h| h != head) {
@@ -2759,7 +3337,7 @@ fn rebuild_open_candidates(
             };
             if let Some(paths) = needed {
                 let url = ask_passkey(forge, repo, name, &e.git_ref, &head, &paths, &user, &e.by);
-                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now() };
+                let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now(), seen: Some(seen) };
                 if let Err(x) = record_when_green(forge, &w) {
                     eprintln!("mf merge queue: {name}: recording {}'s passkey request: {x:#}", e.git_ref);
                 }

@@ -956,6 +956,22 @@ impl Forge {
         if let Err(e) = crate::review::record(&repo, &full, &review) {
             eprintln!("mf: {repo_name}: recording the verdict on {full}'s review ref: {e:#}");
         }
+        // An approve's queue request takes its mark from the approval's own place in the list
+        // forge.reviews reads (mf-bi3l round 5): a verdict written after this is after the mark.
+        // If that read fails, leave the mark absent (the request-time fallback): the note can be
+        // ahead of the review refs, so its count would hide a later changes on the refs
+        // (mf-bi3l review round 7).
+        let approval_seen: Option<crate::merge_queue::ReviewMark> = if verdict == "approve" {
+            match self.reviews(&repo, &sha) {
+                Ok(v) => Some(crate::merge_queue::ReviewMark { sha: sha.clone(), seen: v.len() as i64 }),
+                Err(e) => {
+                    eprintln!("mf: {repo_name}: reading {full}'s reviews after recording {}: {e:#}; its queue request uses the request time", p.actor());
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let audit = self.audit(&repo, p, "review", json!({ "ref": full, "sha": sha, "verdict": verdict }));
         self.record_review_caller(p, repo_name, &full, verdict);
         mark_queue_dirty(&self.root.dir, repo_name);
@@ -971,15 +987,24 @@ impl Forge {
                 Err(e) => eprintln!("mf: {repo_name}: approving {full}: its queue entry: {e:#}"),
             }
         }
+        let mut moved = None;
         if verdict == "approve" && !no_queue {
             let conf = crate::repoconf::RepoConfig::load(&repo).unwrap_or_default();
             if !conf.reviewers.is_empty() {
                 // A branch whose merge changes human-only paths is held by the queue until its
                 // passkey approval exists (mf-sxdi.1): the request below asks for it, and queues
                 // the branch by itself once it is given.
-                match crate::merge_queue::add_when_green(self, p, repo_name, std::slice::from_ref(&full)) {
+                match crate::merge_queue::add_when_green_approved(self, p, repo_name, &full, &sha, approval_seen) {
                     Ok((added, pending)) => queues_branch |= !added.is_empty() || !pending.is_empty(),
-                    Err(e) => eprintln!("mf: {repo_name}: approving {full}: queueing when green: {e:#}"),
+                    Err(e) => {
+                        // Nothing was recorded or queued: the notice must not say it is queued.
+                        if let Some(m) = e.downcast_ref::<crate::merge_queue::BranchMoved>() {
+                            queues_branch = false;
+                            moved = Some(format!("approved {full} at {}, but {m}", &sha[..12.min(sha.len())]));
+                        } else {
+                            eprintln!("mf: {repo_name}: approving {full}: queueing when green: {e:#}");
+                        }
+                    }
                 }
             }
         }
@@ -989,6 +1014,12 @@ impl Forge {
             crate::wake::event_quiet(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
         } else {
             crate::wake::event(&self.root, "review", repo_name, &full, &sha, json!({ "verdict": verdict, "by": p.actor() }));
+        }
+        // The approval of the commit that was reviewed stays recorded; the branch moved before
+        // its request could be recorded, so the answer says plainly that the new head needs its
+        // own review (mf-bi3l review round 8).
+        if let Some(m) = moved {
+            return Err(Error::BadRequest(m));
         }
         Ok(json!({ "repo": repo_name, "ref": full, "sha": sha, "review": review, "audit": audit }))
     }

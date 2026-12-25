@@ -271,7 +271,7 @@ the one ahead to merge and then run again. With `batch_linger_s` set, a new batc
 that long after its newest branch joined (mf-49m); if a `--when-green` branch's own CI is running
 and due within min(10 min, a quarter of the repo's typical branch run), the linger stretches until
 its expected finish plus 60 s, once per branch head (mf-wbi.5), and `mf queue` and the page say
-`waiting up to N min for <branch>, whose CI is due`. The page's batch line lists the runs in flight, each with the places it tests and, below the top, that its pass merges them if it comes first (mf-49m); the rows say "run of N branches". A batch's size is per repo and adaptive (mf-olrp): it stores exponentially weighted seen and bad branch verdicts (decaying by 29/30 per verdict by default), merges add one to seen, drops for the branch's own CI failure add one to seen and bad, and conflicts, owned failures and infrastructure change neither; p = 1 - bad/seen, and the next batch's size is round(ln(pass_chance)/ln p) within [min_batch, max_batch] (32 when bad is near 0), frozen per batch. A new repo starts at seen 20, bad 2; existing repos seed from their audit log. `[merge_queue]` in the repo's `.mf/config.toml` on main sets pass_chance=0.5, remember=30, min_batch=1 and max_batch=32; a bad value uses its default, tells main_watchers once, and fails CI's config check. `mf queue` shows one line per repo with n, p, seen, bad and the settings in force, and `mf queue --json` carries the same fields on each row. When the front candidate passes, its branch moves to it and main fast-forwards; the
+`waiting up to N min for <branch>, whose CI is due`. The page's batch line lists the runs in flight, each with the places it tests and, below the top, that its pass merges them if it comes first (mf-49m); the rows say "run of N branches". A batch's size is per repo and adaptive (mf-olrp): it stores exponentially weighted seen and bad branch verdicts (decaying by 29/30 per verdict by default), merges add one to seen, drops for the branch's own CI failure add one to seen and bad, and conflicts, owned failures, a reviewer's later changes and infrastructure change neither; p = 1 - bad/seen, and the next batch's size is round(ln(pass_chance)/ln p) within [min_batch, max_batch] (32 when bad is near 0), frozen per batch. A new repo starts at seen 20, bad 2; existing repos seed from their audit log. `[merge_queue]` in the repo's `.mf/config.toml` on main sets pass_chance=0.5, remember=30, min_batch=1 and max_batch=32; a bad value uses its default, tells main_watchers once, and fails CI's config check. `mf queue` shows one line per repo with n, p, seen, bad and the settings in force, and `mf queue --json` carries the same fields on each row. When the front candidate passes, its branch moves to it and main fast-forwards; the
 next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
 branch, saying why; a failure counts against a branch only when everything ahead of it passed
 (otherwise the failure may be the one ahead's, which is dropped first), and the candidates
@@ -282,6 +282,30 @@ box couldn't start or get room), and the retest sends a `queue_requeued` notice 
 A drop sends `queue_dropped` through wicket to the agent that queued the branch and to its owner
 (the agent in its latest review request, else the issue's assignee in Beads, else its last pusher),
 not to the token's user; the message says who both are and which the receiver is. A push to a queued branch rebuilds its candidate.
+Once a branch is queued, a `changes` verdict from one of the repo's `reviewers` (or an owner) on its
+queued head, given after it was queued, stops it before its merge (mf-bi3l): the entry drops with
+that reason, the queuer, owner and reviewer hear once, and the candidates behind it are rebuilt
+without it (a middle drop does not count as a bad batch verdict or a drop weight); before a
+covering pass merges anything, every entry it would cover is checked, so if one is blocked only
+entries below it whose own candidate passed merge this step. A later approval of the same head that
+`base::approved` accepts makes it mergeable again. A same-patch rebase moved while queued carries
+the old head's verdicts to the new head until that reviewer approves the new one; a different
+patch pushed by a token that may merge is a new state where only the new head's verdicts count. A
+verdict from someone who doesn't count changes nothing, and unreadable reviews make it wait for
+the next step rather than merge or drop on a guess. A `--when-green` request is checked the same
+way before it queues its head (including while it waits for a passkey): a counting `changes`
+given after the request was recorded lapses the request, telling its requester why and naming the
+reviewer and the first line of the comment, instead of queueing the branch; unreadable reviews
+leave the request for the next try, and the queued entry's mark comes from that same check's read
+so a verdict landing just after it still stops the merge later. The same reviewer's later
+approval before CI is green clears its changes and the request continues; a `changes` already
+standing before a plain `mf merge --queue` stays accepted as queued knowingly. A refusal's
+automatic request for a rebuilt candidate counts every review already on that candidate as after
+it (the candidate was never accepted into the queue), so a standing `changes` stops it once its
+passkey is given and the same reviewer's later approval clears it. If a branch moves between the
+commit an approval or a green-head check named and the head the queue resolves, nothing is
+recorded or queued for the new head: the answer says the branch moved to the new head and needs
+its own review, while the approval of the old commit stays recorded.
 Once the queue knows whose a failure is (a candidate's own run failed, alone or once the search
 named it; a drop for conflicts; or its author ran `mf own`), every other open branch that changes
 one of the same files hears `queue_failed_nearby`, wherever it is (queued, in review, or not queued):

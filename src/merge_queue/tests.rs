@@ -17,6 +17,11 @@
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
     }
 
+    /// A when-green request's mark as (commit it was read from, count), for assertions.
+    fn when_green_mark(w: &WhenGreen) -> Option<(&str, i64)> {
+        w.seen.as_ref().map(|m| (m.sha.as_str(), m.seen))
+    }
+
     #[test]
     fn a_squash_is_titled_by_its_last_commit_and_leaves_out_what_main_has() {
         // mf-cu4: a branch carrying a copy of a commit main already has (by content) lists it no more.
@@ -3528,7 +3533,13 @@
         assert!(e.why.contains("passkey") && e.why.contains("queues by itself"), "{}", e.why);
         assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main, "main did not move");
         assert_eq!(waiting_passkeys(&f), 1, "asked once more");
-        assert_eq!(when_green_requests(&f.forge).unwrap().iter().map(|w| w.sha.clone()).collect::<Vec<_>>(), vec![cand.clone()]);
+        let reqs = when_green_requests(&f.forge).unwrap();
+        assert_eq!(reqs.iter().map(|w| w.sha.clone()).collect::<Vec<_>>(), vec![cand.clone()]);
+        assert_eq!(
+            (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+            (cand.as_str(), Some((cand.as_str(), 0))),
+            "the candidate's own mark, not the old head's: {reqs:?}"
+        );
         // No loop while no new approval exists: the sweep and later steps leave it out of the
         // queue, main where it was, and the one ask standing.
         for _ in 0..2 {
@@ -4002,4 +4013,1959 @@
         }
         assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "main did not move");
     }
+
+
+/// A repo whose main names `rev1` as a reviewer; a branch queued and approved on its head.
+fn reviewer_fixture() -> crate::testfx::Fx {
+    let f = fx();
+    f.commit_file(
+        "main",
+        Some("main"),
+        crate::repoconf::PATH,
+        "reviewers = [\"rev1\"]\n",
+    );
+    f
+}
+
+/// A branch with a green own CI, approved by `rev1`, and queued; its head.
+fn queued_approved(f: &crate::testfx::Fx, branch: &str, file: &str) -> String {
+    let head = f.commit(branch, Some("main"), file);
+    f.note_on(
+        &head,
+        &format!("refs/heads/{branch}"),
+        "pass",
+        1,
+        "2999-01-01T00:00:00Z",
+    );
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "approve", None, true)
+        .unwrap();
+    f.queue(branch);
+    head
+}
+
+fn pass_job() -> serde_json::Value {
+    serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": "pass", "summary": "exit 0" }])
+}
+
+/// The notice fixture with a configured reviewer `rev1` linked to wicket.
+fn changes_notice_fixture(
+    branch: &str,
+) -> (
+    crate::testfx::Fx,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    let (f, got) = notice_fixture(branch);
+    f.commit_file(
+        "main",
+        Some("main"),
+        crate::repoconf::PATH,
+        "reviewers = [\"rev1\"]\n",
+    );
+    let c = crate::store::open(&f.forge.root.dir).unwrap();
+    crate::store::identity_set(
+        &c,
+        "rev1",
+        crate::wake::WICKET,
+        "spiffe://t/z/wicket-review/a/rev1",
+    )
+    .unwrap();
+    (f, got)
+}
+
+#[test]
+fn changes_after_queueing_before_its_run_drops_the_entry_and_tells_once() {
+    // mf-bi3l: an approval taken back on the queued head before its run starts stops it before
+    // merging; the owner and the reviewer are told once, and no run is wasted on it.
+    let branch = "agent/mf-bi-a";
+    let (f, got) = changes_notice_fixture(branch);
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    let head = f.commit(branch, Some("main"), "bi-a");
+    f.note_on(
+        &head,
+        &format!("refs/heads/{branch}"),
+        "pass",
+        1,
+        "2999-01-01T00:00:00Z",
+    );
+    f.forge
+        .request_review(&dev1(), "r", branch, None, None)
+        .unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "approve", None, true)
+        .unwrap();
+    f.queue(branch);
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            branch,
+            "changes",
+            Some("please change the cache key".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(
+        e.why.contains("rev1") && e.why.contains("changes") && e.why.contains("cache key"),
+        "{}",
+        e.why
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(main.as_str()),
+        "main did not move"
+    );
+    assert_eq!(
+        f.spooled(&head),
+        0,
+        "no run was started for a branch whose review was withdrawn"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let drops: Vec<serde_json::Value> = loop {
+        let d: Vec<serde_json::Value> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["body"]["kind"] == "queue_dropped")
+            .cloned()
+            .collect();
+        if d.len() >= 3 {
+            break d;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not three queue_dropped messages: {:?}",
+            got.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut told: Vec<(String, String)> = drops
+        .iter()
+        .map(|m| {
+            (
+                m["to"].as_str().unwrap_or("").to_string(),
+                m["body"]["you"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    told.sort();
+    assert_eq!(
+        told,
+        vec![
+            (
+                "spiffe://t/z/wicket-dev/a/dev1".to_string(),
+                "owner".to_string()
+            ),
+            (
+                "spiffe://t/z/wicket-review/a/rev1".to_string(),
+                "reviewer".to_string()
+            ),
+            (
+                "spiffe://t/z/wicket-review/a/reviewer".to_string(),
+                "queuer".to_string()
+            ),
+        ],
+        "{:?}",
+        got.lock().unwrap()
+    );
+    step(&f.forge).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let count = got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m["body"]["kind"] == "queue_dropped")
+        .count();
+    assert_eq!(count, 3, "the notice goes out once");
+}
+
+#[test]
+fn changes_while_the_batch_runs_drops_the_entry_before_it_can_merge() {
+    // mf-bi3l: a changes verdict on the queued head while its candidate's run is going stops it.
+    let branch = "agent/mf-bi-run";
+    let f = reviewer_fixture();
+    let head = queued_approved(&f, branch, "bi-run");
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    assert_eq!(cand, head, "its own commit on main is its candidate");
+    candidate_note(
+        &f,
+        &cand,
+        "running",
+        8,
+        serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": "running" }]),
+    );
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            branch,
+            "changes",
+            Some("not ready".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(
+        e.why.contains("rev1") && e.why.contains("changes"),
+        "{}",
+        e.why
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(main.as_str()),
+        "main did not move"
+    );
+    assert_eq!(f.spooled(&head), 0, "the drop started no new run");
+}
+
+#[test]
+fn changes_after_the_batch_passed_but_before_the_merge_step_drop_the_entry() {
+    // mf-bi3l: the check is at the last moment, not only when the candidate was built.
+    let branch = "agent/mf-bi-pass";
+    let f = reviewer_fixture();
+    let head = queued_approved(&f, branch, "bi-pass");
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    assert_eq!(cand, head);
+    candidate_note(&f, &cand, "pass", 9, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            branch,
+            "changes",
+            Some("found a bug".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(
+        e.why.contains("rev1") && e.why.contains("changes") && e.why.contains("found a bug"),
+        "{}",
+        e.why
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(main.as_str()),
+        "main did not move"
+    );
+}
+
+#[test]
+fn the_middle_of_a_batch_that_loses_its_approval_is_dropped_front_merges_and_the_top_is_rebuilt_without_it()
+ {
+    // mf-bi3l: front merges on the pass covering it, middle drops for changes, top gets a new
+    // candidate without middle; the changes drop is neither bad batch verdict nor a drop weight.
+    let f = reviewer_fixture();
+    let names = ["agent/mf-bi-1-a", "agent/mf-bi-2-b", "agent/mf-bi-3-c"];
+    let heads: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(k, b)| queued_approved(&f, b, &format!("bi-{k}.txt")))
+        .collect();
+    step(&f.forge).unwrap();
+    let a_cand = f.entry(names[0]).sha.unwrap();
+    let c_cand = f.entry(names[2]).sha.unwrap();
+    assert_eq!(a_cand, heads[0]);
+    candidate_note(&f, &c_cand, "pass", 20, pass_job());
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            names[1],
+            "changes",
+            Some("middle needs work".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(f.entry(names[0]).state, "merged", "{:?}", f.entry(names[0]));
+    assert_eq!(
+        f.entry(names[1]).state,
+        "dropped",
+        "{:?}",
+        f.entry(names[1])
+    );
+    assert!(
+        f.entry(names[1]).why.contains("changes"),
+        "{}",
+        f.entry(names[1]).why
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(a_cand.as_str()),
+        "front merged on its covering pass"
+    );
+    let top = f.entry(names[2]);
+    assert!(
+        top.open() && top.state == "rebased",
+        "top stays queued for a new candidate: {top:?}"
+    );
+    assert_ne!(
+        top.sha.as_deref(),
+        Some(c_cand.as_str()),
+        "top's old candidate was tested on middle"
+    );
+    assert_eq!(
+        top.base.as_deref(),
+        Some(a_cand.as_str()),
+        "top rebuilt without middle, on the front's candidate: {top:?}"
+    );
+    let c_new = top.sha.unwrap();
+    let tree = f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "ls-tree",
+        "--name-only",
+        &c_new,
+    ]);
+    assert!(
+        tree.contains("bi-0.txt") && tree.contains("bi-2.txt") && !tree.contains("bi-1.txt"),
+        "{tree}"
+    );
+    candidate_note(&f, &c_new, "pass", 21, pass_job());
+    for _ in 0..3 {
+        step(&f.forge).unwrap();
+        if f.entry(names[2]).state == "merged" {
+            break;
+        }
+    }
+    assert_eq!(f.entry(names[2]).state, "merged", "{:?}", f.entry(names[2]));
+    let main_files = f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "ls-tree",
+        "--name-only",
+        "main",
+    ]);
+    assert!(
+        main_files.contains("bi-0.txt")
+            && main_files.contains("bi-2.txt")
+            && !main_files.contains("bi-1.txt"),
+        "{main_files}"
+    );
+    let d = 29.0 / 30.0;
+    let s = load_batch_size(&f.forge, "r").unwrap();
+    close(s.seen, (20.0 * d + 1.0) * d + 1.0);
+    close(s.bad, 2.0 * d * d);
+    let weights: i64 = db(&f.forge)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM queue_drop_weight WHERE repo = 'r' AND head = ?1",
+            [&heads[1]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(weights, 0, "the changes drop raised no drop weight");
+}
+
+#[test]
+fn a_new_approval_after_changes_on_the_same_head_makes_it_mergeable_again() {
+    // mf-bi3l: changes stops the entry; a later approval of the same head clears it by base::approved.
+    let branch = "agent/mf-bi-redo";
+    let f = reviewer_fixture();
+    let head = queued_approved(&f, branch, "bi-redo");
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    assert_eq!(cand, head);
+    candidate_note(&f, &cand, "pass", 30, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            branch,
+            "changes",
+            Some("not yet".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(
+        f.entry(branch).state,
+        "dropped",
+        "changes dropped the entry"
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(main.as_str())
+    );
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "approve", None, true)
+        .unwrap();
+    f.queue(branch);
+    for _ in 0..3 {
+        step(&f.forge).unwrap();
+        if f.entry(branch).state == "merged" {
+            break;
+        }
+    }
+    let e = f.entry(branch);
+    assert_eq!(
+        e.state, "merged",
+        "the new approval makes the same head mergeable again: {e:?}"
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(head.as_str())
+    );
+}
+
+#[test]
+fn only_a_counting_verdict_stops_a_queued_branch_and_an_owner_counts() {
+    // mf-bi3l: a developer's changes changes nothing; a repo reviewer's or an owner's does.
+    let f = reviewer_fixture();
+    let a = "agent/mf-bi-rev";
+    let head_a = queued_approved(&f, a, "bi-rev");
+    step(&f.forge).unwrap();
+    candidate_note(&f, &head_a, "pass", 40, pass_job());
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            a,
+            "changes",
+            Some("reviewer says no".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(f.entry(a).state, "dropped", "{:?}", f.entry(a));
+
+    let b = "agent/mf-bi-dev";
+    let head_b = queued_approved(&f, b, "bi-dev");
+    step(&f.forge).unwrap();
+    let cand_b = f.entry(b).sha.unwrap();
+    candidate_note(&f, &cand_b, "pass", 41, pass_job());
+    f.forge
+        .review_with_queue(
+            &dev1(),
+            "r",
+            b,
+            "changes",
+            Some("developer objects".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(
+        f.entry(b).state,
+        "merged",
+        "a developer's changes does not count: {:?}",
+        f.entry(b)
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(head_b.as_str())
+    );
+
+    let c = "agent/mf-bi-owner";
+    let _head_c = queued_approved(&f, c, "bi-owner");
+    step(&f.forge).unwrap();
+    let cand_c = f.entry(c).sha.unwrap();
+    candidate_note(&f, &cand_c, "pass", 42, pass_job());
+    f.forge
+        .review_with_queue(
+            &f.owner,
+            "r",
+            c,
+            "changes",
+            Some("owner says no".into()),
+            true,
+        )
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(c);
+    assert_eq!(e.state, "dropped", "an owner's changes counts: {e:?}");
+    assert!(
+        e.why.contains("owner") && e.why.contains("changes"),
+        "{}",
+        e.why
+    );
+}
+
+#[test]
+fn unreadable_reviews_hold_the_entry_and_the_next_step_tries_again() {
+    // mf-bi3l: nothing merges on a guess; an entry whose reviews can't be read waits, not dropped.
+    let branch = "agent/mf-bi-unread";
+    let f = reviewer_fixture();
+    let head = queued_approved(&f, branch, "bi-unread");
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    assert_eq!(cand, head);
+    candidate_note(&f, &cand, "pass", 50, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    let marker = f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "rev-parse",
+        crate::review::MIGRATED,
+    ]);
+    f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "update-ref",
+        "-d",
+        crate::review::MIGRATED,
+    ]);
+    f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "notes",
+        "--ref=refs/notes/review",
+        "add",
+        "-f",
+        "-m",
+        "not json",
+        &head,
+    ]);
+    for _ in 0..2 {
+        step(&f.forge).unwrap();
+        let e = f.entry(branch);
+        assert!(
+            e.open() && e.state == "rebased",
+            "the entry waits, not dropped: {e:?}"
+        );
+        assert!(
+            e.why.contains("reviews")
+                && (e.why.contains("can't be read") || e.why.contains("read")),
+            "{}",
+            e.why
+        );
+        assert_eq!(
+            git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+            Some(main.as_str()),
+            "main did not move on a guess"
+        );
+    }
+    f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "update-ref",
+        crate::review::MIGRATED,
+        &marker,
+    ]);
+    for _ in 0..3 {
+        step(&f.forge).unwrap();
+        if f.entry(branch).state == "merged" {
+            break;
+        }
+    }
+    assert_eq!(
+        f.entry(branch).state,
+        "merged",
+        "once readable, the next step tries again: {:?}",
+        f.entry(branch)
+    );
+    assert_eq!(
+        git::resolve(&f.bare, MAIN).unwrap().as_deref(),
+        Some(head.as_str())
+    );
+}
+
+#[test]
+fn an_approval_after_changes_before_the_merge_clears_it_and_another_reviewers_approval_does_not() {
+    // mf-bi3l: base::approved's rule: the same reviewer's later approval clears its changes; another
+    // reviewer's approval leaves the first reviewer's changes standing.
+    let f = fx();
+    f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\", \"rev2\"]\n");
+    let a = "agent/mf-bi-clear";
+    let head_a = queued_approved(&f, a, "bi-clear");
+    step(&f.forge).unwrap();
+    candidate_note(&f, &head_a, "pass", 60, pass_job());
+    f.forge.review_with_queue(&rev1(), "r", a, "changes", Some("fix it".into()), true).unwrap();
+    f.forge.review_with_queue(&rev1(), "r", a, "approve", None, true).unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(f.entry(a).state, "merged", "same reviewer's approval clears it: {:?}", f.entry(a));
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(head_a.as_str()));
+
+    let b = "agent/mf-bi-both";
+    let head_b = queued_approved(&f, b, "bi-both");
+    step(&f.forge).unwrap();
+    let cand_b = f.entry(b).sha.unwrap();
+    candidate_note(&f, &cand_b, "pass", 61, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+    f.forge.review_with_queue(&rev1(), "r", b, "changes", Some("still wrong".into()), true).unwrap();
+    f.forge.review_with_queue(&rev2, "r", b, "approve", None, true).unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(b);
+    assert_eq!(e.state, "dropped", "another reviewer's approval does not outweigh changes: {e:?}");
+    assert!(e.why.contains("rev1") && e.why.contains("still wrong"), "{}", e.why);
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+    let _ = head_b;
+}
+
+#[test]
+fn an_owner_queued_branch_without_approval_merges_as_before_even_with_older_changes() {
+    // mf-bi3l: queueing without any approval stays valid; only changes after it was queued stop it.
+    let branch = "agent/mf-bi-owner-queue";
+    let f = reviewer_fixture();
+    let head = f.commit(branch, Some("main"), "bi-owner-queue");
+    f.note_on(&head, &format!("refs/heads/{branch}"), "pass", 70, "2999-01-01T00:00:00Z");
+    f.forge.review_with_queue(&rev1(), "r", branch, "changes", Some("old objection".into()), true).unwrap();
+    f.queue(branch);
+    for _ in 0..3 {
+        step(&f.forge).unwrap();
+        if f.entry(branch).state == "merged" {
+            break;
+        }
+    }
+    assert_eq!(f.entry(branch).state, "merged", "an old changes before queueing does not stop an owner-queued branch: {:?}", f.entry(branch));
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(head.as_str()));
+}
+
+#[test]
+fn changes_to_the_middle_while_the_batch_runs_drop_it_and_rebuild_the_rest() {
+    // mf-bi3l: a middle branch losing its approval while the batch runs is dropped; the branches
+    // behind it get a new candidate without it, and front merges if its own candidate passed.
+    let f = reviewer_fixture();
+    let names = ["agent/mf-bi-run-1-a", "agent/mf-bi-run-2-b", "agent/mf-bi-run-3-c"];
+    let heads: Vec<String> = names.iter().enumerate().map(|(k, b)| queued_approved(&f, b, &format!("run-{k}.txt"))).collect();
+    step(&f.forge).unwrap();
+    let a_cand = f.entry(names[0]).sha.unwrap();
+    let c_old = f.entry(names[2]).sha.unwrap();
+    assert_eq!(a_cand, heads[0]);
+    candidate_note(&f, &c_old, "running", 80, serde_json::json!([{ "job": "ci/test", "runs_on": "rust", "status": "running" }]));
+    f.forge.review_with_queue(&rev1(), "r", names[1], "changes", Some("middle broke".into()), true).unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(f.entry(names[0]).state, "merged", "{:?}", f.entry(names[0]));
+    assert_eq!(f.entry(names[1]).state, "dropped", "{:?}", f.entry(names[1]));
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(a_cand.as_str()));
+    let top = f.entry(names[2]);
+    assert!(top.open() && top.state == "rebased", "{top:?}");
+    assert_ne!(top.sha.as_deref(), Some(c_old.as_str()), "top was rebuilt without the middle: {top:?}");
+    assert_eq!(top.base.as_deref(), Some(a_cand.as_str()), "{top:?}");
+    let c_new = top.sha.unwrap();
+    let tree = f.git(&["--git-dir", f.bare.to_str().unwrap(), "ls-tree", "--name-only", &c_new]);
+    assert!(tree.contains("run-0.txt") && tree.contains("run-2.txt") && !tree.contains("run-1.txt"), "{tree}");
+    candidate_note(&f, &c_new, "pass", 81, pass_job());
+    for _ in 0..3 {
+        step(&f.forge).unwrap();
+        if f.entry(names[2]).state == "merged" {
+            break;
+        }
+    }
+    assert_eq!(f.entry(names[2]).state, "merged", "{:?}", f.entry(names[2]));
+}
+
+fn two_reviewer_fixture() -> crate::testfx::Fx {
+    let f = fx();
+    f.commit_file(
+        "main",
+        Some("main"),
+        crate::repoconf::PATH,
+        "reviewers = [\"rev1\", \"rev2\"]\n",
+    );
+    f
+}
+
+fn rebase_onto_main(f: &crate::testfx::Fx, branch: &str) -> String {
+    f.git(&["checkout", "-q", branch]);
+    f.git(&["rebase", "-q", "main"]);
+    f.publish(branch)
+}
+
+#[test]
+fn changes_on_a_rebased_new_head_after_queueing_stops_the_entry() {
+    // mf-bi3l review: accepting a same-patch moved head must not hide a changes verdict on the
+    // new head that came after the entry was queued.
+    let branch = "agent/mf-bi-moved-new";
+    let f = reviewer_fixture();
+    let h1 = queued_approved(&f, branch, "moved-new.txt");
+    f.commit_file("main", Some("main"), "main-moved-new.txt", "moved\n");
+    let h2 = rebase_onto_main(&f, branch);
+    assert_ne!(h2, h1);
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("new head needs work".into()), true)
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(e.why.contains("rev1") && e.why.contains("new head needs work"), "{}", e.why);
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+}
+
+#[test]
+fn changes_on_the_old_head_carry_to_a_same_patch_new_head_and_block_it() {
+    // mf-bi3l review: a changes on H1 while queued carries to H2 (same patch) until that
+    // reviewer approves H2; reading only H2's own reviews would lose it.
+    let branch = "agent/mf-bi-moved-old";
+    let f = reviewer_fixture();
+    let h1 = queued_approved(&f, branch, "moved-old.txt");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("old head needs work".into()), true)
+        .unwrap();
+    f.commit_file("main", Some("main"), "main-moved-old.txt", "moved\n");
+    let h2 = rebase_onto_main(&f, branch);
+    assert_ne!(h2, h1);
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(e.why.contains("rev1") && e.why.contains("old head needs work"), "{}", e.why);
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+}
+
+#[test]
+fn the_same_reviewers_approval_of_a_rebased_head_clears_its_old_heads_changes() {
+    // mf-bi3l review: old-head changes carried by the same patch end when that reviewer
+    // approves the new head.
+    let branch = "agent/mf-bi-moved-cleared";
+    let f = two_reviewer_fixture();
+    queued_approved(&f, branch, "moved-cleared.txt");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("old no".into()), true)
+        .unwrap();
+    f.commit_file("main", Some("main"), "main-moved-cleared.txt", "moved\n");
+    rebase_onto_main(&f, branch);
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "approve", None, true)
+        .unwrap();
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    candidate_note(&f, &cand, "pass", 131, pass_job());
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "merged", "the same reviewer's approval clears it: {e:?}");
+}
+
+#[test]
+fn another_reviewers_approval_of_a_rebased_head_leaves_the_old_heads_changes_standing() {
+    // mf-bi3l review: a different reviewer's approval of H2 does not clear rev1's carried changes.
+    let branch = "agent/mf-bi-moved-other";
+    let f = two_reviewer_fixture();
+    queued_approved(&f, branch, "moved-other.txt");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("rev1 says no".into()), true)
+        .unwrap();
+    f.commit_file("main", Some("main"), "main-moved-other.txt", "moved\n");
+    rebase_onto_main(&f, branch);
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+    f.forge
+        .review_with_queue(&rev2, "r", branch, "approve", None, true)
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(e.why.contains("rev1") && e.why.contains("rev1 says no"), "{}", e.why);
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+}
+
+#[test]
+fn changes_on_the_old_head_do_not_carry_to_a_trusted_push_with_a_different_patch() {
+    // mf-bi3l review: a token that may merge pushing a different patch starts a new state; only
+    // verdicts on the new head count, so H1's changes do not stop H2.
+    let branch = "agent/mf-bi-trusted-newstate";
+    let f = reviewer_fixture();
+    queued_approved(&f, branch, "trusted-a.txt");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("old state no".into()), true)
+        .unwrap();
+    let h2 = f.commit_file(branch, None, "trusted-b.txt", "different patch\n");
+    crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &format!("refs/heads/{branch}"), &h2).unwrap();
+    step(&f.forge).unwrap();
+    let cand = f.entry(branch).sha.unwrap();
+    candidate_note(&f, &cand, "pass", 130, pass_job());
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "merged", "only H2's verdicts count in the new state: {e:?}");
+}
+
+#[test]
+fn changes_on_a_trusted_push_with_a_different_patch_stops_the_entry() {
+    // mf-bi3l review: accepting a trusted moved head must not hide a changes verdict on that
+    // new head that came after queueing.
+    let branch = "agent/mf-bi-trusted-changes";
+    let f = reviewer_fixture();
+    queued_approved(&f, branch, "trusted-c.txt");
+    let h2 = f.commit_file(branch, None, "trusted-d.txt", "different patch\n");
+    crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &format!("refs/heads/{branch}"), &h2).unwrap();
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("trusted new head no".into()), true)
+        .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(e.why.contains("rev1") && e.why.contains("trusted new head no"), "{}", e.why);
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+}
+
+#[test]
+fn a_blocked_middle_with_a_front_that_has_no_own_pass_merges_nothing_and_runs_the_front() {
+    // mf-bi3l review: the top's pass contained the blocked middle, so the front without its own
+    // pass cannot merge on it; nothing merges and the front gets a run of its own candidate.
+    let f = reviewer_fixture();
+    let a = "agent/mf-bi-nopass-a";
+    let b = "agent/mf-bi-nopass-b";
+    f.commit(a, Some("main"), "nopass-a1.txt");
+    let a_head = f.commit_file(a, None, "nopass-a2.txt", "two\n");
+    f.forge.review_with_queue(&rev1(), "r", a, "approve", None, true).unwrap();
+    f.queue(a);
+    queued_approved(&f, b, "nopass-b.txt");
+    step(&f.forge).unwrap();
+    let a_cand = f.entry(a).sha.unwrap();
+    assert_ne!(a_cand, a_head, "a two-commit branch gets a squash candidate with no run yet");
+    assert_eq!(f.spooled(&a_cand), 0, "only the top candidate ran initially");
+    let b_cand = f.entry(b).sha.unwrap();
+    candidate_note(&f, &b_cand, "pass", 101, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", b, "changes", Some("top cannot land either".into()), true)
+        .unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "nothing merged without the front's own pass");
+    let a_e = f.entry(a);
+    assert!(a_e.open() && a_e.state == "rebased", "{a_e:?}");
+    assert_eq!(a_e.sha.as_deref(), Some(a_cand.as_str()));
+    assert_eq!(f.spooled(&a_cand), 1, "the front gets a run of its own candidate");
+    let b_e = f.entry(b);
+    assert_eq!(b_e.state, "dropped", "{b_e:?}");
+    assert!(b_e.why.contains("top cannot land either"), "{}", b_e.why);
+}
+
+#[test]
+fn unreadable_reviews_in_the_middle_with_a_front_without_its_own_pass_merge_nothing_and_run_the_front() {
+    // mf-bi3l review: unreadable middle reviews block the top's covering pass for a front with no
+    // pass of its own too; nothing merges and the front is run on its own candidate.
+    let f = reviewer_fixture();
+    let a = "agent/mf-bi-unread-a";
+    let b = "agent/mf-bi-unread-b";
+    f.commit(a, Some("main"), "unread-a1.txt");
+    let a_head = f.commit_file(a, None, "unread-a2.txt", "two\n");
+    f.forge.review_with_queue(&rev1(), "r", a, "approve", None, true).unwrap();
+    f.queue(a);
+    let b_head = queued_approved(&f, b, "unread-b.txt");
+    step(&f.forge).unwrap();
+    let a_cand = f.entry(a).sha.unwrap();
+    assert_ne!(a_cand, a_head);
+    assert_eq!(f.spooled(&a_cand), 0);
+    let b_cand = f.entry(b).sha.unwrap();
+    candidate_note(&f, &b_cand, "pass", 111, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    let marker = f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", crate::review::MIGRATED]);
+    f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", crate::review::MIGRATED]);
+    f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "notes",
+        "--ref=refs/notes/review",
+        "add",
+        "-f",
+        "-m",
+        "not json",
+        &b_head,
+    ]);
+    step(&f.forge).unwrap();
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "nothing merged on unreadable reviews");
+    let a_e = f.entry(a);
+    assert!(a_e.open() && a_e.state == "rebased", "{a_e:?}");
+    assert_eq!(f.spooled(&a_cand), 1, "the front gets a run of its own candidate");
+    let b_e = f.entry(b);
+    assert!(b_e.open() && b_e.state == "rebased", "{b_e:?}");
+    assert!(b_e.why.contains("reviews"), "{}", b_e.why);
+    let _ = marker;
+}
+
+#[test]
+fn a_changes_drop_at_the_front_with_a_failed_run_of_its_own_is_dropped_once_and_is_no_bad_verdict() {
+    // mf-bi3l review: once the front is dropped for changes, drop_failed_front must not take the
+    // same entry from chain[merged..], drop it again and record a failed batch verdict.
+    let f = reviewer_fixture();
+    let b = "agent/mf-bi-double-drop";
+    let c = "agent/mf-bi-double-top";
+    let b_head = queued_approved(&f, b, "double-b.txt");
+    queued_approved(&f, c, "double-c.txt");
+    step(&f.forge).unwrap();
+    let b_cand = f.entry(b).sha.unwrap();
+    assert_eq!(b_cand, b_head);
+    let c_cand = f.entry(c).sha.unwrap();
+    f.note_on(&b_cand, &format!("refs/heads/{b}"), "fail", 120, "2999-01-01T00:00:00Z");
+    candidate_note(&f, &c_cand, "pass", 121, pass_job());
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", b, "changes", Some("drop once".into()), true)
+        .unwrap();
+    step(&f.forge).unwrap();
+    let b_e = f.entry(b);
+    assert_eq!(b_e.state, "dropped", "{b_e:?}");
+    assert!(b_e.why.contains("drop once"), "{}", b_e.why);
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()));
+    let audit = f.forge.audit_show("r").unwrap();
+    let drops: Vec<&serde_json::Value> = audit["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["event"] == "merge_queue_drop" && l["ref"] == format!("refs/heads/{b}"))
+        .collect();
+    assert_eq!(drops.len(), 1, "the entry is dropped once, not twice: {drops:?}");
+    assert!(drops[0]["why"].as_str().unwrap_or("").contains("drop once"), "{drops:?}");
+    let s = load_batch_size(&f.forge, "r").unwrap();
+    close(s.seen, 20.0);
+    close(s.bad, 2.0);
+    let weights: i64 = db(&f.forge)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM queue_drop_weight WHERE repo = 'r' AND head = ?1", [&b_head], |r| r.get(0))
+        .unwrap();
+    assert_eq!(weights, 0, "a changes drop is no failed batch verdict");
+}
+
+fn lapsed_notices(
+    got: &std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    n: usize,
+) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let seen: Vec<serde_json::Value> = got
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["body"]["kind"] == "when_green_lapsed")
+            .cloned()
+            .collect();
+        if seen.len() >= n {
+            return seen;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {} when_green_lapsed message(s): {seen:?}",
+            seen.len()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_changes_after_a_when_green_request_stops_it_before_queueing() {
+    // mf-bi3l review: reviewer approves while its CI runs (a --when-green request), then says
+    // changes on that head after the request; when CI goes green the request lapses instead of
+    // queueing the branch against a standing changes.
+    let branch = "agent/mf-wg-same-rev";
+    let (f, got) = changes_notice_fixture(branch);
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-same-rev");
+    f.forge.review(&rev1(), "r", branch, "approve", None).unwrap();
+    assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "approval recorded the request");
+    f.forge
+        .review_with_queue(
+            &rev1(),
+            "r",
+            branch,
+            "changes",
+            Some("first line of changes\nsecond line".into()),
+            true,
+        )
+        .unwrap();
+    f.note_on(&head, &full, "pass", 41, "2999-01-01T00:00:00Z");
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "changes after the request stopped queueing"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert!(load(&f.forge).unwrap().is_empty(), "nothing was queued");
+    let sent = lapsed_notices(&got, 1);
+    let body = &sent[0]["body"];
+    let why = body["why"].as_str().unwrap_or("");
+    assert_eq!(
+        (sent[0]["to"].as_str(), body["kind"].as_str(), body["sha"].as_str()),
+        (
+            Some("spiffe://t/z/wicket-review/a/rev1"),
+            Some("when_green_lapsed"),
+            Some(head.as_str())
+        ),
+        "{sent:?}"
+    );
+    assert!(
+        why.contains("rev1") && why.contains("first line of changes") && !why.contains("second line"),
+        "the notice names the reviewer and the first line of the comment: {body}"
+    );
+    let _ = when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap();
+    sweep_when_green_all(&f.forge).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(lapsed_notices(&got, 1).len(), 1, "told once: {:?}", got.lock().unwrap());
+}
+
+#[test]
+fn another_reviewers_changes_stops_a_when_green_request_before_queueing() {
+    // mf-bi3l review: any counting reviewer's changes after the request stops it, not only the
+    // approver's.
+    let f = two_reviewer_fixture();
+    let branch = "agent/mf-wg-other-rev";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-other-rev");
+    let (_, pending) = add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    assert_eq!(pending.len(), 1, "the owner's request is waiting");
+    let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+    f.forge
+        .review_with_queue(&rev2, "r", branch, "changes", Some("rev2 says no".into()), true)
+        .unwrap();
+    f.note_on(&head, &full, "pass", 42, "2999-01-01T00:00:00Z");
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "another reviewer's changes stopped queueing"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert!(load(&f.forge).unwrap().is_empty(), "nothing was queued");
+}
+
+#[test]
+fn a_same_reviewers_later_approval_before_green_lets_the_when_green_request_queue() {
+    // mf-bi3l review: the same reviewer's approval after its changes, before CI is green, clears
+    // them; the request continues as if nothing happened.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-approve-again";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-approve-again");
+    f.forge.review(&rev1(), "r", branch, "approve", None).unwrap();
+    let (_, pending) = add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    assert_eq!(pending.len(), 1);
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("fix it".into()), true)
+        .unwrap();
+    f.forge.review(&rev1(), "r", branch, "approve", None).unwrap();
+    f.note_on(&head, &full, "pass", 43, "2999-01-01T00:00:00Z");
+    let queued = when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().expect("the request queues the approved head");
+    assert_eq!((queued.state.as_str(), queued.sha.as_deref()), ("queued", Some(head.as_str())), "{queued:?}");
+    assert!(when_green_requests(&f.forge).unwrap().is_empty());
+}
+
+#[test]
+fn a_changes_before_an_owners_when_green_request_stays_accepted() {
+    // mf-bi3l review: a changes already standing when the owner asked to queue when green was
+    // known to the queuer; the request queues on green.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-old-changes";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-old-changes");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("old issue".into()), true)
+        .unwrap();
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    f.note_on(&head, &full, "pass", 44, "2999-01-01T00:00:00Z");
+    let queued = when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().expect("the owner's request queues on green");
+    assert_eq!((queued.state.as_str(), queued.sha.as_deref()), ("queued", Some(head.as_str())), "{queued:?}");
+}
+
+#[test]
+fn unreadable_reviews_leave_a_when_green_request_for_the_next_try() {
+    // mf-bi3l review: unreadable reviews never queue on a guess and never take the request; it
+    // stays and queues once they can be read again.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-unread";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-unread");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "approve", None, true)
+        .unwrap();
+    let (_, pending) = add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    assert_eq!(pending.len(), 1);
+    f.note_on(&head, &full, "pass", 45, "2999-01-01T00:00:00Z");
+    let marker = f.git(&["--git-dir", f.bare.to_str().unwrap(), "rev-parse", crate::review::MIGRATED]);
+    f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", "-d", crate::review::MIGRATED]);
+    f.git(&[
+        "--git-dir",
+        f.bare.to_str().unwrap(),
+        "notes",
+        "--ref=refs/notes/review",
+        "add",
+        "-f",
+        "-m",
+        "not json",
+        &head,
+    ]);
+    let unreadable_logs = || -> i64 {
+        db(&f.forge)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM when_green_unreadable WHERE repo = 'r'", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "nothing queued on unreadable reviews"
+    );
+    assert_eq!(unreadable_logs(), 1, "the first unreadable state is logged once");
+    assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "the request stays for the next try");
+    assert!(load(&f.forge).unwrap().is_empty());
+    // The 3-second sweep and a repeated CI event must not log the same state again.
+    sweep_when_green_all(&f.forge).unwrap();
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none());
+    assert_eq!(unreadable_logs(), 1, "the unreadable state is logged once, not every sweep");
+    assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "the request still waits");
+    f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", crate::review::MIGRATED, &marker]);
+    let queued = when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().expect("once readable it queues");
+    assert_eq!((queued.state.as_str(), queued.sha.as_deref()), ("queued", Some(head.as_str())), "{queued:?}");
+    assert!(when_green_requests(&f.forge).unwrap().is_empty());
+    assert_eq!(unreadable_logs(), 0, "the unreadable-log row is deleted with the request");
+}
+
+#[test]
+fn when_green_unreadable_log_rows_are_deleted_when_a_request_lapses_or_is_replaced() {
+    // mf-bi3l round 5: log dedupe rows follow the request, never outliving a replaced or lapsed one.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-log-cleanup";
+    let full = format!("refs/heads/{branch}");
+    f.commit(branch, Some("main"), "wg-log-cleanup-1");
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    let req = when_green_for(&f.forge, "r", &full).unwrap().unwrap();
+    let log_row = |sha: &str, at: &str| {
+        db(&f.forge)
+            .unwrap()
+            .execute(
+                "INSERT INTO when_green_unreadable (repo, git_ref, sha, at) VALUES ('r', ?1, ?2, ?3)",
+                rusqlite::params![&full, sha, at],
+            )
+            .unwrap();
+    };
+    let rows = || -> i64 {
+        db(&f.forge)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM when_green_unreadable WHERE repo = 'r' AND git_ref = ?1",
+                [&full],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    // Replacing the request's head/state prunes the old state's row.
+    log_row(&req.sha, &req.at);
+    let head2 = f.commit_file(branch, None, "next.txt", "next
+");
+    let w2 = WhenGreen {
+        repo: "r".into(),
+        git_ref: full.clone(),
+        sha: head2.clone(),
+        by: "alex".into(),
+        on_behalf_of: None,
+        at: crate::base::now(),
+        seen: Some(ReviewMark { sha: head2.clone(), seen: 0 }),
+    };
+    record_when_green(&f.forge, &w2).unwrap();
+    assert_eq!(rows(), 0, "a replaced request deletes its old log row");
+    // Lapsing/taking the request clears the current state's row too.
+    log_row(&head2, &w2.at);
+    assert!(when_green_ci(&f.forge, "r", &full, &head2, "fail").unwrap().is_none());
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert_eq!(rows(), 0, "a lapsed request deletes its log row");
+}
+
+#[test]
+fn the_queue_reads_sweep_stops_a_when_green_request_with_changes_after_it() {
+    // mf-bi3l review: the sweep path (queue read applying a concluded run) checks changes too.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-sweep";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-sweep");
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("sweep says no".into()), true)
+        .unwrap();
+    f.note_on(&head, &full, "pass", 46, "2999-01-01T00:00:00Z");
+    read_queue_until_when_green_applied(&f.forge);
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the sweep lapsed the request");
+    assert!(load(&f.forge).unwrap().is_empty(), "the sweep queued nothing");
+}
+
+#[test]
+fn a_when_green_request_waiting_for_a_passkey_stops_on_changes_after_it() {
+    // mf-bi3l review: the passkey wait before queueing checks changes too, rather than waiting
+    // forever on a request whose head already has a counting changes.
+    let f = fx();
+    let (head, _) = human_only_branch(&f);
+    let full = "refs/heads/agent/human";
+    let (added, pending) = add_when_green(&f.forge, &f.owner, "r", &["agent/human".to_string()]).unwrap();
+    assert!(added.is_empty() && pending.len() == 1 && pending[0].sha == head);
+    f.forge
+        .review_with_queue(&f.owner, "r", "agent/human", "changes", Some("passkey wait says no".into()), true)
+        .unwrap();
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed while held for its passkey");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "nothing queued");
+}
+
+#[test]
+fn a_legacy_entry_without_a_review_mark_keeps_the_old_heads_changes_when_it_moves() {
+    // mf-bi3l review: an entry queued before review marks existed (no queue_review_seen row) has
+    // no old-head mark; moving it to a same-patch head must still carry changes on the old head
+    // (timestamp fallback to when it was queued).
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-legacy-mark";
+    let h1 = queued_approved(&f, branch, "wg-legacy-mark");
+    {
+        let c = db(&f.forge).unwrap();
+        c.execute("DELETE FROM queue_review_seen", []).unwrap();
+    }
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("legacy old head no".into()), true)
+        .unwrap();
+    f.commit_file("main", Some("main"), "main-legacy-mark", "moved\n");
+    let h2 = rebase_onto_main(&f, branch);
+    assert_ne!(h2, h1);
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "{e:?}");
+    assert!(e.why.contains("rev1") && e.why.contains("legacy old head no"), "{}", e.why);
+}
+
+#[test]
+fn an_approval_after_a_when_green_request_lapsed_queues_the_approved_green_branch() {
+    // mf-bi3l review: once the request lapsed on changes, a later approval by that reviewer on a
+    // green head still queues it as an approved green branch does today.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-after-lapse";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-after-lapse");
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("fix then ask again".into()), true)
+        .unwrap();
+    f.note_on(&head, &full, "pass", 48, "2999-01-01T00:00:00Z");
+    assert!(when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none());
+    assert!(when_green_requests(&f.forge).unwrap().is_empty());
+    f.forge.review(&rev1(), "r", branch, "approve", None).unwrap();
+    let e = f.entry(branch);
+    assert_eq!((e.state.as_str(), e.sha.as_deref()), ("queued", Some(head.as_str())), "{e:?}");
+}
+
+#[test]
+fn the_mark_recorded_when_a_when_green_request_queues_is_the_checks_review_count() {
+    // mf-bi3l review: a changes landing between the gate's read and the mark must not be hidden:
+    // add_locked records the count supplied by the check's read, not a fresh count that includes it.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-mark-same-read";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-mark-same-read");
+    f.note_on(&head, &full, "pass", 49, "2999-01-01T00:00:00Z");
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("landed after the gate".into()), true)
+        .unwrap();
+    let mut marks = std::collections::HashMap::new();
+    marks.insert(full.clone(), Some(ReviewMark { sha: head.clone(), seen: 0 }));
+    let g = FILE.lock().unwrap();
+    let (mut added, _) = add_locked(
+        &g,
+        &f.forge,
+        "r",
+        &[branch.to_string()],
+        false,
+        &f.owner.actor(),
+        None,
+        false,
+        Some(&marks),
+        None,
+    )
+    .unwrap();
+    drop(g);
+    let e = added.pop().expect("queued");
+    assert_eq!(e.state, "queued", "{e:?}");
+    let mark: i64 = db(&f.forge)
+        .unwrap()
+        .query_row(
+            "SELECT seen FROM queue_review_seen WHERE entry = ?1 AND head = ?2",
+            rusqlite::params![e.id, head],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(mark, 0, "the mark is the check's count, not a fresh read");
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "the later changes lies above the mark: {e:?}");
+    assert!(e.why.contains("landed after the gate"), "{}", e.why);
+}
+
+#[test]
+fn a_change_between_the_when_green_check_and_the_insert_stays_above_the_mark() {
+    // mf-bi3l review: hold FILE so a change lands after the check read and before add_locked runs;
+    // the entry's mark must stay the check's count, so the step stops the entry instead of merging.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-between-read-insert";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-between");
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    f.note_on(&head, &full, "pass", 50, "2999-01-01T00:00:00Z");
+    let g = FILE.lock().unwrap();
+    let forge = f.forge.clone();
+    let t = {
+        let full = full.clone();
+        let head = head.clone();
+        std::thread::spawn(move || when_green_ci(&forge, "r", &full, &head, "pass"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !when_green_requests(&f.forge).unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the check never took the request");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("between check and insert".into()), true)
+        .unwrap();
+    drop(g);
+    let queued = t.join().unwrap().unwrap().expect("the request queued on the check's clear result");
+    assert_eq!(queued.state, "queued", "{queued:?}");
+    step(&f.forge).unwrap();
+    let e = f.entry(branch);
+    assert_eq!(e.state, "dropped", "the change lies above the mark: {e:?}");
+    assert!(e.why.contains("between check and insert"), "{}", e.why);
+}
+
+#[test]
+fn another_reviewers_approval_of_a_when_green_head_leaves_the_earlier_changes_standing() {
+    // mf-bi3l review: another reviewer's later approval records no new request and does not
+    // rebase the request's review count; the first reviewer's changes still stops queueing.
+    let f = two_reviewer_fixture();
+    let branch = "agent/mf-wg-other-approve";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-other-approve");
+    let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+    f.forge.review(&rev1(), "r", branch, "approve", None).unwrap();
+    assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1);
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("rev1 still says no".into()), true)
+        .unwrap();
+    f.forge.review(&rev2, "r", branch, "approve", None).unwrap();
+    f.note_on(&head, &full, "pass", 51, "2999-01-01T00:00:00Z");
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "rev2's approval did not clear rev1's changes"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert!(load(&f.forge).unwrap().is_empty(), "nothing was queued");
+}
+
+#[test]
+fn a_change_between_the_passkey_check_and_its_request_stops_the_branch_after_the_passkey() {
+    // mf-bi3l round 4: the passkey arm of rebuild_open_candidates must take the review count from
+    // queued_changes' own read, not a fresh count after ask_passkey; a change landing in between
+    // must stop the branch once the passkey is signed.
+    let f = fx();
+    f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+    let (head, _) = human_only_branch(&f);
+    let branch = "agent/human";
+    let full = "refs/heads/agent/human";
+    add(&f.forge, &f.owner, "r", &[branch.to_string()], false).unwrap_err();
+    passkey_approved(&f, full, &head);
+    let (added, _) = add(&f.forge, &f.owner, "r", &[branch.to_string()], false).map(|a| (a, ())).unwrap();
+    assert_eq!(added.len(), 1, "the approved protected branch queued");
+    let head2 = f.commit_file(branch, None, ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+    crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", full, &head2).unwrap();
+    f.note_on(&head2, full, "pass", 52, "2999-01-01T00:00:00Z");
+    let d = tempfile::tempdir().unwrap();
+    let entered = d.path().join("entered");
+    let release = d.path().join("release");
+    let _stall = crate::git_reads::tests::stall_readers_on_contents_of(&f.bare, crate::policy::PATH, &entered, &release);
+    let forge = f.forge.clone();
+    let (e2, r2) = (entered.clone(), release.clone());
+    let rev = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !e2.exists() {
+            assert!(std::time::Instant::now() < deadline, "step never reached the passkey check");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        forge
+            .review_with_queue(&rev1(), "r", branch, "changes", Some("landed while the passkey was asked".into()), true)
+            .unwrap();
+        std::fs::write(&r2, b"go").unwrap();
+    });
+    step(&f.forge).unwrap();
+    rev.join().unwrap();
+    let reqs = when_green_requests(&f.forge).unwrap();
+    assert_eq!(reqs.len(), 1, "the moved head's request was recorded: {reqs:?}");
+    assert_eq!(
+        (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+        (head2.as_str(), Some((head2.as_str(), 0))),
+        "mark from the check's read: {reqs:?}"
+    );
+    passkey_approved(&f, full, &head2);
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the changes lapsed the request");
+    let entries = load(&f.forge).unwrap();
+    assert!(entries.iter().all(|e| e.git_ref != full || e.state == "dropped"), "nothing queued after the passkey: {entries:?}");
+}
+
+#[test]
+fn a_change_between_the_written_approval_and_its_request_stops_the_branch() {
+    // mf-bi3l round 5: approve's mark must be the approval's own place in the list; a changes
+    // written after the approval but before add_when_green records the request is after it and
+    // must stop the branch.
+    let f = two_reviewer_fixture();
+    let branch = "agent/mf-wg-approval-window";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-approval-window");
+    let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+    let g = FILE.lock().unwrap();
+    let forge = f.forge.clone();
+    let t = std::thread::spawn(move || forge.review(&rev1(), "r", branch, "approve", None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let reviews = f.forge.reviews(&f.bare, &head).unwrap();
+        if reviews.iter().any(|r| r.actor == "rev1" && r.verdict == "approve") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the approval was not written");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The approval thread is held before add_when_green (FILE); another reviewer says changes.
+    f.forge
+        .review_with_queue(&rev2, "r", branch, "changes", Some("after the written approval".into()), true)
+        .unwrap();
+    drop(g);
+    t.join().unwrap().unwrap();
+    let reqs = when_green_requests(&f.forge).unwrap();
+    assert_eq!(reqs.len(), 1, "the approval recorded a request: {reqs:?}");
+    assert_eq!(
+        (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+        (head.as_str(), Some((head.as_str(), 1))),
+        "the mark is the approval's own place: {reqs:?}"
+    );
+    f.note_on(&head, &full, "pass", 53, "2999-01-01T00:00:00Z");
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "the changes after the approval stopped queueing"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert!(load(&f.forge).unwrap().is_empty(), "nothing was queued");
+}
+
+/// Approvals that delay `ask` until a test has written another review during merge_with.
+struct PauseOnAsk<'a> {
+    inner: crate::approvals::MfApprovals<'a>,
+    entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::approvals::Approvals for PauseOnAsk<'_> {
+    fn capabilities() -> crate::adapters::Capabilities
+    where
+        Self: Sized,
+    {
+        crate::adapters::Capabilities {
+            proof: true,
+            ..Default::default()
+        }
+    }
+
+    fn ask(&self, action: &crate::approvals::Action) -> crate::base::Result<crate::approvals::Ask> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.entered.store(true, SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !self.release.load(SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "the test never released approvals.ask");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.inner.ask(action)
+    }
+
+    fn state(&self, ask: &crate::approvals::Ask) -> crate::base::Result<crate::approvals::Approval> {
+        self.inner.state(ask)
+    }
+
+    fn approved_starting(&self, user: &str, prefix: &str) -> crate::base::Result<Vec<(String, String)>> {
+        self.inner.approved_starting(user, prefix)
+    }
+
+    fn retarget(&self, user: &str, from: &str, to: &str) -> crate::base::Result<bool> {
+        self.inner.retarget(user, from, to)
+    }
+}
+
+#[test]
+fn a_change_between_the_merge_check_and_the_refusal_stops_the_branch() {
+    // mf-bi3l round 6: the Refused (passkey waiting/expired) arm records its when-green request
+    // with the review count from the per-merge check, not a fresh count taken after the refusal:
+    // a changes that landed between the check and the refusal is after the mark and stops it.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let f = fx();
+    enrol_alex(&f);
+    f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+    f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+    let head = f.commit_file("agent/human", Some("main"), ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+    let full = "refs/heads/agent/human";
+    f.note_on(&head, full, "pass", 61, "2999-01-01T00:00:00Z");
+    f.queue_unchecked("agent/human");
+    let refs = crate::refs::BareRefs::new(&f.bare);
+    let ci = crate::ci_results::CiNotes::new(&f.forge, &f.bare);
+    let changes = crate::change_requests::testing::MemoryChanges::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let approvals = PauseOnAsk {
+        inner: crate::approvals::MfApprovals::new(&f.forge.root),
+        entered: entered.clone(),
+        release: release.clone(),
+    };
+    step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+    let e2 = entered.clone();
+    let r2 = release.clone();
+    let bare = f.bare.clone();
+    let h2 = head.clone();
+    let rev = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !e2.load(SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "merge_with never asked for the passkey");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let review = crate::base::Review {
+            verdict: "changes".into(),
+            actor: "rev1".into(),
+            role: Role::Agent,
+            on_behalf_of: Some("alex".into()),
+            sha: h2,
+            at: crate::base::now(),
+            comments: Some("landed before the refusal".into()),
+            replaces: None,
+            carried_from: None,
+        };
+        crate::review::record(&bare, full, &review).unwrap();
+        r2.store(true, SeqCst);
+    });
+    step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+    rev.join().unwrap();
+    let reqs = when_green_requests(&f.forge).unwrap();
+    assert_eq!(reqs.len(), 1, "the refusal recorded a when-green request: {reqs:?}");
+    assert_eq!(
+        (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+        (head.as_str(), Some((head.as_str(), 0))),
+        "the mark is the per-merge check's count: {reqs:?}"
+    );
+    passkey_approved(&f, full, &reqs[0].sha);
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    let entries = load(&f.forge).unwrap();
+    assert!(
+        entries.iter().all(|e| e.git_ref != full || e.state == "dropped"),
+        "nothing was queued after the passkey: {entries:?}"
+    );
+}
+
+#[test]
+fn a_change_after_a_refusal_on_a_rebuilt_candidate_stops_the_branch() {
+    // mf-bi3l review round 7: when the branch head H and the tested candidate C differ, the
+    // refusal's request is about C; its mark must be C's own count taken before the ref moves to
+    // C, never H's count (which hides a changes posted on C after the refusal).
+    let f = fx();
+    let (head, paths) = human_only_branch(&f);
+    approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+    let main = f.commit_file(
+        "main",
+        Some("main"),
+        ".mf/workflows/build.yml",
+        "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo changed\n",
+    );
+    add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+    step(&f.forge).unwrap();
+    let cand = f.entry("agent/human").sha.unwrap();
+    assert_ne!(cand, head, "the queue built a candidate with main's change: {:?}", f.entry("agent/human"));
+    f.note_on(&cand, "refs/heads/agent/human", "pass", 63, "2999-01-01T00:00:00Z");
+    step(&f.forge).unwrap();
+    let e = f.entry("agent/human");
+    assert_eq!(e.state, "dropped", "the old signature does not cover C: {e:?}");
+    assert!(e.why.contains("passkey") && e.why.contains("queues by itself"), "{}", e.why);
+    let reqs = when_green_requests(&f.forge).unwrap();
+    assert_eq!(reqs.len(), 1, "the refusal recorded a request for C: {reqs:?}");
+    assert_eq!(
+        (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+        (cand.as_str(), Some((cand.as_str(), 0))),
+        "the mark is C's own review count, not H's: {reqs:?}"
+    );
+    // Now the branch points at C; the owner asks for changes on C after the refusal.
+    f.forge
+        .review_with_queue(&f.owner, "r", "agent/human", "changes", Some("C needs work before landing".into()), true)
+        .unwrap();
+    passkey_approved(&f, "refs/heads/agent/human", &cand);
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the changes lapsed the request");
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry("agent/human");
+    assert_eq!(e.state, "dropped", "nothing queued after the changes: {e:?}");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "C did not land");
+}
+
+#[test]
+fn a_changes_after_an_approval_whose_ref_write_failed_stops_the_when_green_request() {
+    // mf-bi3l review round 7: when review::record and self.reviews both fail, the approval's
+    // when-green request must not take the note count as its mark: review refs can be behind the
+    // note, so a later changes at the ref's next index would be hidden. Its mark is absent (the
+    // request-time fallback).
+    let f = two_reviewer_fixture();
+    let branch = "agent/mf-wg-ref-failed";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-ref-failed");
+    f.forge.request_review(&dev1(), "r", branch, None, None).unwrap();
+    {
+        let _k = crate::git_reads::tests::kill_readers_on_contents_of(&f.bare, "review.json");
+        f.forge.review_with_queue(&rev1(), "r", branch, "approve", None, false).unwrap();
+    }
+    let reqs = when_green_requests(&f.forge).unwrap();
+    assert_eq!(reqs.len(), 1, "the approval recorded a request: {reqs:?}");
+    assert!(reqs[0].seen.is_none(), "the failed ref read leaves no note-count mark: {reqs:?}");
+    let rev2 = Principal { agent: Some("rev2".into()), ..rev1() };
+    f.forge
+        .review_with_queue(&rev2, "r", branch, "changes", Some("after the failed ref write".into()), true)
+        .unwrap();
+    f.note_on(&head, &full, "pass", 62, "2999-01-01T00:00:00Z");
+    let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "the later changes lapses the request"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "nothing was queued");
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "main did not move");
+}
+
+#[test]
+fn a_branch_moving_between_the_approvals_head_and_its_request_records_and_queues_nothing() {
+    // mf-bi3l review round 8: review_with_queue resolves the approved head h1 before its lock;
+    // if the branch has moved to h2 by the time add_when_green_approved resolves the head under
+    // FILE, neither the approval's mark nor a fresh mark for h2 can be used: nothing is recorded
+    // or queued for h2 (no review at all on h2), and the answer says plainly the branch moved to
+    // h2 and needs its own review. The approval of h1 stays recorded.
+    let f = two_reviewer_fixture();
+    let branch = "agent/mf-wg-moved-between";
+    let full = format!("refs/heads/{branch}");
+    let h1 = f.commit(branch, Some("main"), "wg-moved-between-1");
+    let main = git::resolve(&f.bare, MAIN).unwrap();
+    let g = FILE.lock().unwrap();
+    let forge = f.forge.clone();
+    let t = std::thread::spawn(move || forge.review(&rev1(), "r", branch, "approve", None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let reviews = f.forge.reviews(&f.bare, &h1).unwrap();
+        if reviews.iter().any(|r| r.actor == "rev1" && r.verdict == "approve") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the approval was not written");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let h2 = f.commit_file(branch, None, "wg-moved-between-2.txt", "moved\n");
+    assert_ne!(h2, h1);
+    drop(g);
+    let err = t.join().unwrap().expect_err("the moved head must not be queued or requested");
+    let msg = match err {
+        crate::base::Error::BadRequest(m) => m,
+        other => panic!("expected a plain BadRequest answer, got {other:?}"),
+    };
+    assert!(
+        msg.contains("moved to") && msg.contains(&h2[..12]) && msg.contains("needs its own review"),
+        "the answer says plainly the branch moved to h2 and needs its own review: {msg}"
+    );
+    assert!(msg.contains(&h1[..12]), "the answer names the commit that was actually approved: {msg}");
+    assert!(
+        f.forge.reviews(&f.bare, &h1).unwrap().iter().any(|r| r.actor == "rev1" && r.verdict == "approve"),
+        "the approval of h1 stays recorded"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "no request was recorded for h2");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "nothing queued for h2");
+    // Even with h2 green and its reviews swept, no request exists to queue it.
+    f.note_on(&h2, &full, "pass", 64, "2999-01-01T00:00:00Z");
+    assert!(when_green_ci(&f.forge, "r", &full, &h2, "pass").unwrap().is_none());
+    sweep_when_green_all(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "still no request");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "still nothing queued");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main, "main did not move");
+}
+
+#[test]
+fn a_when_green_row_whose_seen_sha_is_another_commit_is_read_as_without_a_mark() {
+    // mf-bi3l round 7: the row stores the commit its count was read from beside `seen`; a row
+    // whose seen_sha is a different commit reads as no mark, never as a baseline for this head.
+    let f = reviewer_fixture();
+    let branch = "agent/mf-wg-seen-sha-mismatch";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-seen-sha-mismatch");
+    let other = f.commit("agent/mf-wg-seen-sha-other", Some("main"), "wg-seen-sha-other");
+    db(&f.forge)
+        .unwrap()
+        .execute(
+            "INSERT INTO when_green (repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha) VALUES ('r', ?1, ?2, 'alex', NULL, ?3, 1, ?4)",
+            rusqlite::params![full, head, crate::base::now(), other],
+        )
+        .unwrap();
+    let req = when_green_for(&f.forge, "r", &full).unwrap().expect("the request");
+    assert_eq!(req.sha, head);
+    assert!(req.seen.is_none(), "a mark read from another commit is no mark: {req:?}");
+    // With no mark the time fallback applies: a changes at the request's second counts as after
+    // it and lapses the request, rather than sitting below a bogus count of 1 and queueing.
+    f.forge
+        .review_with_queue(&rev1(), "r", branch, "changes", Some("after the mismatched mark".into()), true)
+        .unwrap();
+    f.note_on(&head, &full, "pass", 65, "2999-01-01T00:00:00Z");
+    assert!(
+        when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(),
+        "the changes lapses the request"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the request lapsed");
+    assert!(load(&f.forge).unwrap().is_empty(), "nothing queued");
+}
+
+/// A refused passkey candidate: the old head H is signed, main moves build.yml so the rebuilt
+/// candidate C needs a fresh passkey, and the request for C is recorded. Returns (main, H, C).
+fn refused_candidate_fixture(f: &crate::testfx::Fx) -> (String, String, String) {
+    let (head, paths) = human_only_branch(f);
+    approve_passkey(f, "old-passkey", "refs/heads/agent/human", &head, &paths, "approved");
+    let main = f.commit_file(
+        "main",
+        Some("main"),
+        ".mf/workflows/build.yml",
+        "name: build\njobs:\n  build:\n    steps:\n      - run: echo signed\n      - run: echo a\n      - run: echo b\n      - run: echo c\n      - run: echo d\n      - run: echo e\n      - run: echo f\n      - run: echo g\n      - run: echo h\n      - run: echo changed\n",
+    );
+    add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+    step(&f.forge).unwrap();
+    let cand = f.entry("agent/human").sha.unwrap();
+    assert_ne!(cand, head, "the queue built a candidate with main's change: {:?}", f.entry("agent/human"));
+    f.note_on(&cand, "refs/heads/agent/human", "pass", 63, "2999-01-01T00:00:00Z");
+    (main, head, cand)
+}
+
+#[test]
+fn a_change_already_on_a_refused_candidate_stops_the_branch_after_the_passkey() {
+    // mf-bi3l review round 8: a refusal's auto-request about the rebuilt candidate C is not an
+    // owner queue request for C. A counting changes already on C before the refusal must count
+    // as after that request (seen 0 on C), not be hidden by C's current review count.
+    let f = fx();
+    let (main, _head, cand) = refused_candidate_fixture(&f);
+    let full = "refs/heads/agent/human";
+    crate::review::record(
+        &f.bare,
+        full,
+        &crate::base::Review {
+            verdict: "changes".into(),
+            actor: "alex".into(),
+            role: Role::Owner,
+            on_behalf_of: None,
+            sha: cand.clone(),
+            at: "2000-01-01T00:00:00Z".into(),
+            comments: Some("C already needs work before the refusal".into()),
+            replaces: None,
+            carried_from: None,
+        },
+    )
+    .unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry("agent/human");
+    assert_eq!(e.state, "dropped", "the old signature does not cover C: {e:?}");
+    assert!(e.why.contains("passkey") && e.why.contains("queues by itself"), "{}", e.why);
+    let reqs = when_green_requests(&f.forge).unwrap();
+    assert_eq!(reqs.len(), 1, "the refusal recorded a request for C: {reqs:?}");
+    assert_eq!(
+        (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+        (cand.as_str(), Some((cand.as_str(), 0))),
+        "all reviews already on C count as after the refusal's request: {reqs:?}"
+    );
+    passkey_approved(&f, full, &cand);
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the standing changes lapsed the request");
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry("agent/human");
+    assert_eq!(e.state, "dropped", "nothing queued after the standing changes: {e:?}");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "C did not land");
+}
+
+#[test]
+fn a_refused_candidates_changes_cleared_by_the_same_reviewers_approval_lets_it_go_on() {
+    // mf-bi3l review round 8 good case: all reviews already on the refused candidate count as
+    // after the refusal's request (seen 0), including a changes; the same reviewer's later
+    // approval supersedes that changes, so the branch goes on and lands once its passkey is given.
+    let f = fx();
+    let (_main, _head, cand) = refused_candidate_fixture(&f);
+    let full = "refs/heads/agent/human";
+    for (verdict, comments) in [("changes", Some("C needs work before the refusal")), ("approve", None)] {
+        if verdict == "changes" {
+            crate::review::record(
+                &f.bare,
+                full,
+                &crate::base::Review {
+                    verdict: verdict.into(),
+                    actor: "alex".into(),
+                    role: Role::Owner,
+                    on_behalf_of: None,
+                    sha: cand.clone(),
+                    at: "2000-01-01T00:00:00Z".into(),
+                    comments: comments.map(str::to_string),
+                    replaces: None,
+                    carried_from: None,
+                },
+            )
+            .unwrap();
+            step(&f.forge).unwrap();
+            let reqs = when_green_requests(&f.forge).unwrap();
+            assert_eq!(reqs.len(), 1, "the refusal recorded a request for C: {reqs:?}");
+            assert_eq!(
+                (reqs[0].sha.as_str(), when_green_mark(&reqs[0])),
+                (cand.as_str(), Some((cand.as_str(), 0))),
+                "all reviews already on C count as after the refusal's request: {reqs:?}"
+            );
+        } else {
+            // The same reviewer approves C after the refusal's request.
+            crate::review::record(
+                &f.bare,
+                full,
+                &crate::base::Review {
+                    verdict: verdict.into(),
+                    actor: "alex".into(),
+                    role: Role::Owner,
+                    on_behalf_of: None,
+                    sha: cand.clone(),
+                    at: "2000-01-01T00:01:00Z".into(),
+                    comments: comments.map(str::to_string),
+                    replaces: None,
+                    carried_from: None,
+                },
+            )
+            .unwrap();
+        }
+    }
+    passkey_approved(&f, full, &cand);
+    sweep_when_green_all(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "the approval cleared the changes and the queued request was consumed");
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    let e = f.entry("agent/human");
+    assert_eq!(e.state, "merged", "the approval after the changes lets C go on: {e:?}");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(cand.as_str()), "C landed");
+}
+
+#[test]
+fn a_change_already_on_a_moved_head_before_the_approvals_request_records_and_queues_nothing() {
+    // mf-bi3l review round 8: a counting changes already on h2 before the approval's request,
+    // with the branch having moved between approved h1 and the request, must not result in a
+    // request or queue for h2 either: h2 has no accepted review, so nothing is recorded or
+    // queued and the answer says plainly the branch moved to h2 and needs its own review.
+    let f = two_reviewer_fixture();
+    let branch = "agent/mf-wg-moved-prechanges";
+    let full = format!("refs/heads/{branch}");
+    let h1 = f.commit(branch, Some("main"), "wg-moved-prechanges-1");
+    let main = git::resolve(&f.bare, MAIN).unwrap();
+    let g = FILE.lock().unwrap();
+    let forge = f.forge.clone();
+    let t = std::thread::spawn(move || forge.review(&rev1(), "r", branch, "approve", None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let reviews = f.forge.reviews(&f.bare, &h1).unwrap();
+        if reviews.iter().any(|r| r.actor == "rev1" && r.verdict == "approve") {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the approval was not written");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let h2 = f.commit_file(branch, None, "wg-moved-prechanges-2.txt", "moved\n");
+    assert_ne!(h2, h1);
+    crate::review::record(
+        &f.bare,
+        &full,
+        &crate::base::Review {
+            verdict: "changes".into(),
+            actor: "rev2".into(),
+            role: Role::Agent,
+            on_behalf_of: Some("alex".into()),
+            sha: h2.clone(),
+            at: "2000-01-01T00:00:00Z".into(),
+            comments: Some("already on h2 before the request".into()),
+            replaces: None,
+            carried_from: None,
+        },
+    )
+    .unwrap();
+    drop(g);
+    let err = t.join().unwrap().expect_err("the moved head must not be queued or requested");
+    let msg = match err {
+        crate::base::Error::BadRequest(m) => m,
+        other => panic!("expected a plain BadRequest answer, got {other:?}"),
+    };
+    assert!(
+        msg.contains("moved to") && msg.contains(&h2[..12]) && msg.contains("needs its own review"),
+        "the answer says plainly the branch moved to h2 and needs its own review: {msg}"
+    );
+    assert!(
+        f.forge.reviews(&f.bare, &h1).unwrap().iter().any(|r| r.actor == "rev1" && r.verdict == "approve"),
+        "the approval of h1 stays recorded"
+    );
+    assert!(
+        f.forge.reviews(&f.bare, &h2).unwrap().iter().any(|r| r.actor == "rev2" && r.verdict == "changes"),
+        "the pre-existing changes on h2 stays recorded"
+    );
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "no request was recorded for h2");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "nothing queued for h2");
+    f.note_on(&h2, &full, "pass", 64, "2999-01-01T00:00:00Z");
+    assert!(when_green_ci(&f.forge, "r", &full, &h2, "pass").unwrap().is_none());
+    sweep_when_green_all(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "still no request");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "still nothing queued");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main, "main did not move");
+}
+
+#[test]
+fn a_green_heads_when_green_request_moving_to_another_head_before_add_locked_records_and_queues_nothing() {
+    // mf-bi3l review round 8 direct green-head path: when_green_ci checks head h1, reads its
+    // reviews and takes the request, then waits for FILE before add_when_green_checked. A push
+    // moves the branch to h2 in between: add_locked resolves h2 != the check's h1, so nothing is
+    // recorded or queued for h2, the request is gone, and the requester is told plainly that the
+    // branch moved to h2 and needs its own review.
+    let f = fx();
+    let (url, got) = crate::testfx::fake_gateway();
+    std::fs::write(&f.forge.root.config, format!("[wake]\ngateway = \"{url}\"\n")).unwrap();
+    let c = crate::store::open(&f.forge.root.dir).unwrap();
+    crate::store::identity_set(&c, "alex", crate::wake::WICKET, "spiffe://t/z/wicket-review/a/alex").unwrap();
+    let branch = "agent/mf-wg-green-moved";
+    let full = format!("refs/heads/{branch}");
+    let h1 = f.commit(branch, Some("main"), "wg-green-moved-1");
+    let main = git::resolve(&f.bare, MAIN).unwrap();
+    let (added, pending) = add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    assert!(added.is_empty() && pending.len() == 1, "{added:?} {pending:?}");
+    f.note_on(&h1, &full, "pass", 66, "2999-01-01T00:00:00Z");
+    let g = FILE.lock().unwrap();
+    let forge = f.forge.clone();
+    let full2 = full.clone();
+    let h1c = h1.clone();
+    let t = std::thread::spawn(move || when_green_ci(&forge, "r", &full2, &h1c, "pass"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if when_green_requests(&f.forge).unwrap().is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "when_green_ci never checked and took the request");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // It has passed the head check and is waiting on FILE: move the branch before add_locked runs.
+    let h2 = f.commit_file(branch, None, "wg-green-moved-2.txt", "moved\n");
+    assert_ne!(h2, h1);
+    drop(g);
+    assert!(t.join().unwrap().unwrap().is_none(), "the moved head is not queued");
+    assert!(when_green_requests(&f.forge).unwrap().is_empty(), "no request remains or was recorded for h2");
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "nothing queued for h2");
+    let sent = crate::testfx::messages(&got, 1);
+    let body = &sent[0]["body"];
+    assert_eq!(body["kind"], "when_green_lapsed", "{sent:?}");
+    assert_eq!(body["sha"], h1, "the lapsed request names the checked head h1: {sent:?}");
+    let why = body["why"].as_str().unwrap_or("");
+    assert!(
+        why.contains("moved to") && why.contains(&h2[..12]) && why.contains("needs its own review"),
+        "the requester is told plainly the branch moved to h2 and needs its own review: {why}"
+    );
+    sweep_when_green_all(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    step(&f.forge).unwrap();
+    assert!(load(&f.forge).unwrap().iter().all(|e| e.git_ref != full), "still nothing queued");
+    assert_eq!(git::resolve(&f.bare, MAIN).unwrap(), main, "main did not move");
+}
 

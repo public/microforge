@@ -480,6 +480,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// As [`kill_readers_on_contents_of`], but blocks contents asks whose name contains `part`
+    /// until `release` exists, touching `entered` first. On this thread only.
+    pub(crate) struct StalledOnContents {
+        repo: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    pub(crate) fn stall_readers_on_contents_of(repo: &Path, part: &str, entered: &Path, release: &Path) -> StalledOnContents {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("git");
+        // Called as `prog --git-dir <repo> cat-file --batch-command`.
+        let script = format!(
+            "#!/bin/sh\nwhile read cmd name; do\n  case \"$cmd $name\" in \"contents \"*'{part}'*)\n    : > '{entered}'\n    while [ ! -e '{release}' ]; do sleep 0.01; done;;\n  esac\n  if [ \"$cmd\" = contents ]; then echo \"$name\" | git --git-dir \"$2\" cat-file --batch; else echo \"$name\" | git --git-dir \"$2\" cat-file --batch-check; fi\ndone\n",
+            part = part,
+            entered = entered.display(),
+            release = release.display()
+        );
+        std::fs::write(&prog, script).unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        FAKE.with(|f| f.borrow_mut().insert(repo.to_path_buf(), prog.display().to_string()));
+        forget(repo);
+        StalledOnContents { repo: repo.to_path_buf(), _dir: dir }
+    }
+
+    impl Drop for StalledOnContents {
+        fn drop(&mut self) {
+            FAKE.with(|f| f.borrow_mut().remove(&self.repo));
+            forget(&self.repo);
+        }
+    }
+
     #[test]
     fn a_read_whose_git_is_killed_is_an_error_never_missing() {
         // mf-zyms: read_blob and note_show answered None for any unsuccessful git, a kill too.
