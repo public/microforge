@@ -302,6 +302,11 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "tokens", "no_merge", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // Read scope (mf-hz1.1): repos a token may only read (JSON list; `*` for all).
     retry_busy(|| add_column(&c, "tokens", "read_repos", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // The box's spawn name (mf-hg1.3): nullable for rows an older mf wrote, which can only be
+    // adopted by their run id. `fetched` is 1 once its payload was claimed, 0 while it hasn't;
+    // NULL (old row) means the old mf recorded it only to adopt it, so it is read as fetched.
+    retry_busy(|| add_column(&c, "spawn_boxes", "name", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spawn_boxes", "fetched", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     // When each token was last used, and its renewal asks (mf-hz1.6).
     retry_busy(|| crate::token_renewal::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
@@ -1232,6 +1237,7 @@ mod tests {
             secret: "s3cret".into(), worker: "old:gone".into(), run_id: "run_01x".into(), repo: "r".into(), git_ref: "refs/heads/agent/x".into(),
             sha: "a".repeat(40), run: 7, job: "ci/test".into(), log: "/logs/7.log".into(), timeout_s: 60, started: 10,
             dir: "/work/box".into(), tarball: Some("/work/box.tar".into()), result: None, out: Some("/work/out.tar".into()), job_box: true,
+            name: Some("mf-ci-x".into()), fetched: true,
         };
         spawn_box_add(&c, &b).unwrap();
         assert_eq!(spawn_boxes(&c).unwrap(), vec![b.clone()]);
@@ -1245,6 +1251,23 @@ mod tests {
         assert_eq!(spool_drop_claims_but(&c, &["new:here".into()]).unwrap(), 0, "the taken-over run's claim stays");
         spawn_box_remove(&c, &b.secret).unwrap();
         assert!(spawn_boxes(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_spawn_box_row_an_older_mf_wrote_reads_as_fetched_with_no_name() {
+        // Rollback-safe columns (mf-hg1.3 review round 2): an older mf writes neither `name` nor
+        // `fetched`, so both are NULL there; adoption reads fetched as the old assumption, true.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        c.execute(
+            "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box)
+             VALUES ('old', 'old:gone', 'run_old', 'r', 'refs/heads/agent/x', 'a', 7, 'ci/test', '/l', 60, 10, '/d', NULL, NULL, NULL, 1)",
+            [],
+        )
+        .unwrap();
+        let rows = spawn_boxes(&c).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].name.as_deref(), rows[0].fetched, rows[0].run_id.as_str()), (None, true, "run_old"));
     }
 }
 
@@ -1886,8 +1909,12 @@ pub struct SpawnBox {
     pub secret: String,
     /// The worker that started it, so recovery knows what it belonged to.
     pub worker: String,
-    /// wicket's run id of the child, as spawn's answer named it.
+    /// wicket's run id of the child, as spawn's answer named it (`\'\'` while unknown).
     pub run_id: String,
+    /// The name the box was spawned under (mf-hg1.3), if known.
+    pub name: Option<String>,
+    /// Whether its box has fetched its payload yet; rows of an older mf (NULL) count fetched.
+    pub fetched: bool,
     pub repo: String,
     pub git_ref: String,
     pub sha: String,
@@ -1913,10 +1940,10 @@ pub struct SpawnBox {
 /// uses the same secret, and the run id it ends with is the one wicket will know).
 pub fn spawn_box_add(c: &Connection, b: &SpawnBox) -> Result<()> {
     c.execute(
-        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box",
-        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box],
+        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box, name = excluded.name, fetched = excluded.fetched",
+        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box, b.name, b.fetched],
     )?;
     Ok(())
 }
@@ -1924,6 +1951,21 @@ pub fn spawn_box_add(c: &Connection, b: &SpawnBox) -> Result<()> {
 /// Forget a box mf has seen end (or has given up on).
 pub fn spawn_box_remove(c: &Connection, secret: &str) -> Result<()> {
     c.execute("DELETE FROM spawn_boxes WHERE secret = ?1", [secret])?;
+    Ok(())
+}
+
+/// Records the run wicket's children learned for a box recorded before its run was known
+/// (mf-hg1.3): the row stays under the same secret, name and start.
+pub fn spawn_box_set_run(c: &Connection, secret: &str, run_id: &str) -> Result<usize> {
+    let n = c.execute("UPDATE spawn_boxes SET run_id = ?1 WHERE secret = ?2", params![run_id, secret])?;
+    Ok(n)
+}
+
+/// Marks a box's row fetched once its payload was claimed (mf-hg1.3): done under the feed's slot
+/// lock, before the payload is answered, so a restart never sees an unfetched row for a box that
+/// already has the job.
+pub fn spawn_box_fetched(c: &Connection, secret: &str) -> Result<()> {
+    c.execute("UPDATE spawn_boxes SET fetched = 1 WHERE secret = ?1", [secret])?;
     Ok(())
 }
 
@@ -1945,12 +1987,14 @@ fn spawn_box_row(r: &rusqlite::Row) -> rusqlite::Result<SpawnBox> {
         result: r.get(13)?,
         out: r.get(14)?,
         job_box: r.get(15)?,
+        name: r.get(16)?,
+        fetched: r.get::<_, Option<i64>>(17)? != Some(0),
     })
 }
 
 /// Every box on record, oldest first.
 pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
-    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box FROM spawn_boxes ORDER BY started, secret")?;
+    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched FROM spawn_boxes ORDER BY started, secret")?;
     let v = st.query_map([], spawn_box_row)?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }

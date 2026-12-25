@@ -175,19 +175,26 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
     if let Err(e) = feed.offer_to_children(&r.gateway) {
         eprintln!("mf ci: offering the job feed to the boxes a stopped server started: {e:#}");
     }
-    let running = match children_retrying(r) {
-        Ok(m) => m,
+    let children = match children_retrying(r) {
+        Ok(a) => a,
         Err(e) => {
-            // Wicket didn't say, however often asked: no box is safe to adopt, and the runs are
-            // queued again. Never silently (mf-8o9.3.3): each run's audit log and each box's job log
-            // say why.
-            let why = format!("the restarted server couldn't ask wicket which of its boxes still run ({e:#}): they were stopped and the run queued again");
-            eprintln!("mf ci: {why}");
-            say_unadopted(forge, &records, &why);
-            for b in &records {
-                stop_unadopted_box(feed, &c, b);
+            // A fetched box whose run was never learned is the one case the old answer can't
+            // settle: wicket didn't say, but stopping it and starting another could put a second
+            // box beside a running one (mf-hg1.3 review round 2). Keep it and adopt it by name;
+            // the ticker looks its run up once wicket answers. Other records keep the old
+            // all-stopped, audited answer (mf-8o9.3.3).
+            if records.iter().any(|b| b.job_box && b.fetched && b.run_id.is_empty() && b.name.is_some()) {
+                eprintln!("mf ci: couldn't ask wicket for the boxes a stopped server started ({e:#}); a box recorded before its run was known is kept for adoption by name");
+                ci_spawn::ChildrenAnswer::default()
+            } else {
+                let why = format!("the restarted server couldn't ask wicket which of its boxes still run ({e:#}): they were stopped and the run queued again");
+                eprintln!("mf ci: {why}");
+                say_unadopted(forge, &records, &why);
+                for b in &records {
+                    stop_unadopted_box(feed, &c, b);
+                }
+                return (adoptions, keep);
             }
-            return (adoptions, keep);
         }
     };
     let mut groups: HashMap<(String, String), Vec<crate::store::SpawnBox>> = HashMap::new();
@@ -231,14 +238,32 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             continue;
         }
         let open: Vec<String> = note.jobs.iter().filter(|j| matches!(j.status.as_str(), "queued" | "running")).map(|j| j.job.clone()).collect();
-        let running_box = |job: &str| boxes.iter().any(|b| b.job_box && b.job == job && !b.run_id.is_empty() && running.get(&b.run_id).copied() == Some(true));
+        // The run a recorded job box is running, if wicket's children show it running: Some("") when
+        // the answer is incomplete and a fetched box with an unknown run isn't listed by name (it
+        // must still be adopted, not duplicated), None when it isn't running. An unfetched box is
+        // never adopted: starting it again after stopping it is how a row written before its fetch
+        // is retried within the minute (review round 2).
+        let running_box = |b: &crate::store::SpawnBox| -> Option<String> {
+            if !b.job_box || !b.fetched {
+                return None;
+            }
+            if !b.run_id.is_empty() {
+                return (children.running.get(&b.run_id) == Some(&true)).then(|| b.run_id.clone());
+            }
+            let name = b.name.as_ref()?;
+            if let Some(run) = children.named.get(name) {
+                return (children.running.get(run) == Some(&true)).then(|| run.clone());
+            }
+            (!children.complete).then(String::new)
+        };
+        let running_job = |job: &str| boxes.iter().any(|b| b.job_box && b.job == job && running_box(b).is_some());
         // No recorded job box for this job: either it was waiting for room, or the old mf died
         // between wicket answering its spawn and the spawn_boxes record being written. Neither can
         // be adopted; starting it again is no worse than the old whole-run requeue, which did too.
         // A job whose box ended while mf was down (its status went to a feed that is gone) starts
         // again too, in the resumed run: a run is never queued again while one of its boxes runs
         // (mf-8o9.3.3; it used to be, and the running boxes were stopped).
-        let adoptable = open.iter().any(|job| running_box(job));
+        let adoptable = open.iter().any(|job| running_job(job));
         if !adoptable {
             // A run with no running box left is queued again as any restart's run was; its boxes
             // are stopped so they don't outlive their feed.
@@ -252,7 +277,7 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         // Its boxes run, whatever the note said when the old server stopped.
         resume_note.status = "running".into();
         for j in resume_note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
-            if running_box(&j.job) {
+            if running_job(&j.job) {
                 j.status = "running".into();
             } else {
                 // It starts again in the resumed run: queued until its new box runs.
@@ -276,13 +301,20 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         };
         let mut adopted = HashMap::new();
         for b in &boxes {
-            let take = b.job_box && !b.run_id.is_empty() && open.iter().any(|job| job == &b.job) && running.get(&b.run_id).copied() == Some(true) && !adopted.contains_key(&b.job);
-            if take {
+            let take = open.iter().any(|job| job == &b.job) && !adopted.contains_key(&b.job);
+            if let Some(run) = running_box(b).filter(|_| take) {
+                let mut kept = b.clone();
+                if !run.is_empty() && kept.run_id != run {
+                    kept.run_id = run.clone();
+                    if let Err(e) = crate::store::spawn_box_set_run(&c, &b.secret, &run) {
+                        eprintln!("mf ci: recording the run of box {} of run {} {}: {e:#}", b.secret, b.run, b.job);
+                    }
+                }
                 keep.push(std::path::PathBuf::from(&b.dir));
-                adopted.insert(b.job.clone(), b.clone());
+                adopted.insert(b.job.clone(), kept);
             } else {
-                // A fetch box, one that ended, or one for a job no longer open: no job comes back
-                // to it.
+                // A fetch box, one that ended, an unfetched one, or one for a job no longer open:
+                // no job comes back to it.
                 stop_unadopted_box(feed, &c, b);
             }
         }
@@ -299,11 +331,11 @@ const CHILDREN_BACKOFF: Duration = if cfg!(test) { Duration::from_millis(50) } e
 /// wicket's `children`, asked again after a failure (mf-8o9.3.3): a gateway briefly away must not
 /// cost the restart every running box. A gateway without the tool isn't asked again: it says
 /// which tools it has instead (mf-eanc), so the restart's log shows what changed.
-fn children_retrying(r: &ci_spawn::SpawnRunner) -> Result<HashMap<String, bool>> {
+fn children_retrying(r: &ci_spawn::SpawnRunner) -> Result<ci_spawn::ChildrenAnswer> {
     let mut tries = 0;
     loop {
         tries += 1;
-        match ci_spawn::children_running(r) {
+        match ci_spawn::children_state(r) {
             Ok(m) => return Ok(m),
             Err(e) if ci_spawn::unknown_tool(&e) => {
                 let has = match ci_spawn::tools(&r.gateway, Duration::from_secs(30)) {

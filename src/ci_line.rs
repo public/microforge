@@ -73,6 +73,9 @@ pub struct Item {
     pub blocked_since: Option<Instant>,
     /// The last refusal's own text.
     pub last: Option<String>,
+    /// When it was given (unix seconds, mf-hg1.3): a refusal is shown with it, so one from before
+    /// the job last asked never reads as wicket's word now.
+    pub last_at: Option<i64>,
     /// Whether that last refusal was for room (a box that doesn't fit now), not the cap or a busy ledger.
     pub no_room: bool,
     /// For a prepare ticket: it has been let prepare, so it holds a checkout (until its box starts).
@@ -175,6 +178,7 @@ impl Order {
     fn note(&mut self, id: u64, why: &str, no_room: bool) {
         if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
             i.last = Some(why.to_string());
+            i.last_at = Some(chrono::Utc::now().timestamp());
             i.no_room = no_room;
         }
     }
@@ -310,7 +314,7 @@ impl Line {
         st.next += 1;
         let id = st.next;
         let first = label.as_ref().and_then(|(r, n, _)| st.firsts.get(&(r.clone(), *n)).copied()).unwrap_or(0);
-        st.order.items.push(Item { id, class, age, since, size, reserve: None, blocked_since, last: refused.map(str::to_string), no_room: refused.is_some(), prepared: false, label, first });
+        st.order.items.push(Item { id, class, age, since, size, reserve: None, blocked_since, last: refused.map(str::to_string), last_at: refused.map(|_| chrono::Utc::now().timestamp()), no_room: refused.is_some(), prepared: false, label, first });
         st.slots.insert(id, Slot::default());
         if refused.is_none() {
             st.kicks += 1;
@@ -417,7 +421,7 @@ impl Line {
         st.next += 1;
         let id = st.next;
         let first = label.as_ref().and_then(|(r, n, _)| st.firsts.get(&(r.clone(), *n)).copied()).unwrap_or(0);
-        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label, first });
+        st.tickets.items.push(Item { id, class, age, since: Instant::now(), size: String::new(), reserve: None, blocked_since: None, last: None, last_at: None, no_room: false, prepared: false, label, first });
         self.cv.notify_all();
         drop(st);
         crate::ci::refresh_queued();
@@ -549,7 +553,7 @@ impl Line {
             .sorted(now)
             .into_iter()
             .map(|i| (["main", "queue", "branch"][i.rank_class(now).min(2) as usize], i))
-            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "reserve": i.reserve, "needs": words::needs(&i.size), "refused": i.last.as_deref().map(|r| words::refusal(r, local)), "refused_raw": i.last, "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
+            .map(|(class, i)| serde_json::json!({ "class": class, "waited_s": now.saturating_duration_since(i.since).as_secs(), "size": i.size, "reserve": i.reserve, "needs": words::needs(&i.size), "refused": i.last.as_deref().map(|r| words::refusal(r, local)), "refused_raw": i.last, "refused_at": i.last_at.map(asked_at), "repo": i.label.as_ref().map(|l| l.0.clone()), "run": i.label.as_ref().map(|l| l.1), "job": i.label.as_ref().map(|l| l.2.clone()) }))
             .collect()
     }
 
@@ -599,6 +603,7 @@ impl Line {
                 if let Some(mine) = st.order.items.iter_mut().find(|m| m.id == i.id) {
                     mine.blocked_since = i.blocked_since;
                     mine.last = i.last;
+                    mine.last_at = i.last_at;
                     mine.no_room = i.no_room;
                 }
             }
@@ -661,7 +666,7 @@ pub fn line_for(gateway: &str) -> Arc<Line> {
 
 /// Where a run's first job stands in line (mf-8o9.2): its place (1 is next), what its box needs and
 /// the last refusal's text, or None when none of the run's jobs is in a line.
-pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String>)> {
+pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<Said>)> {
     let now = Instant::now();
     let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
     let mine = |i: &Item| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run);
@@ -674,13 +679,45 @@ pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<String
             let place = st.tickets.sorted(now).iter().position(mine).map(|k| k + 1);
             let seat = st.order.sorted(now).into_iter().enumerate().find(|(_, i)| mine(i));
             match (place, seat) {
-                (Some(p), Some((_, i))) => Some((p, i.size, i.last)),
+                (Some(p), Some((_, i))) => Some((p, i.size, i.last.zip(i.last_at))),
                 (Some(p), None) => Some((p, "its box".to_string(), None)),
-                (None, Some((k, i))) => Some((k + 1, i.size, i.last)),
+                (None, Some((k, i))) => Some((k + 1, i.size, i.last.zip(i.last_at))),
                 (None, None) => None,
             }
         })
         .min_by_key(|(k, ..)| *k)
+}
+
+/// A time a refusal was given, or a spawn asked, as status shows it: HH:MM:SSZ (mf-hg1.3).
+pub fn asked_at(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).map(|t| t.format("%H:%M:%SZ").to_string()).unwrap_or_default()
+}
+
+/// The jobs whose box mf asked for and wicket answered without a run (mf-hg1.3), by repo and run:
+/// (job, what that answer was, in words, and when it came). They have left the line, so its place
+/// says nothing of them; a queued run's summary says this instead of its last refusal, which is
+/// older. Set by the job's watch, which takes it off when it learns more or ends.
+static PENDING: Mutex<Vec<(String, u64, String, Said)>> = Mutex::new(Vec::new());
+
+/// What wicket said (a refusal, or a spawn's answer, in words) and when (unix seconds).
+pub type Said = (String, i64);
+
+/// Notes (or with None, forgets) that job `job` of run `run` of `repo` has a spawn wicket answered
+/// without a run (mf-hg1.3), and lets queued runs say so.
+pub fn set_pending(repo: &str, run: u64, job: &str, said: Option<&str>) {
+    {
+        let mut g = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        g.retain(|(r, n, j, _)| !(r == repo && *n == run && j == job));
+        if let Some(said) = said {
+            g.push((repo.to_string(), run, job.to_string(), (said.to_string(), chrono::Utc::now().timestamp())));
+        }
+    }
+    crate::ci::refresh_queued();
+}
+
+/// A run's job with a spawn pending without a run (mf-hg1.3): what wicket's answer was and when.
+pub fn pending(repo: &str, run: u64) -> Option<Said> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(r, n, ..)| r == repo && *n == run).map(|(_, _, _, s)| s.clone()).min_by_key(|(_, t)| *t)
 }
 
 /// Moves the jobs of run `run` of `repo` that wait for room (or a place to prepare) to the front of

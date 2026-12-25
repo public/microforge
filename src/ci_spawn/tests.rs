@@ -250,7 +250,7 @@
         let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
         feed.slots.lock().unwrap().insert(
             secret.clone(),
-            Slot { payload: Arc::new(Payload::File(dir.path().join("p"))), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
         );
         {
             let mut g = feed.slots.lock().unwrap();
@@ -869,6 +869,9 @@
         let fetches: Arc<OriginFetches> = Default::default();
         let logdir = tempfile::tempdir().unwrap();
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            generation: 0,
+            current: None,
+            name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
@@ -943,6 +946,9 @@
         let head = git(&["rev-parse", "HEAD"], &src);
         let logdir = tempfile::tempdir().unwrap();
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            generation: 0,
+            current: None,
+            name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
@@ -1006,6 +1012,8 @@
             result: None,
             out: None,
             job_box,
+            name: None,
+            fetched: true,
         };
         adopt_slot(&feed, &b("jobbox", true), root.path(), None).unwrap();
         adopt_slot(&feed, &b("fetchbox", false), root.path(), None).unwrap();
@@ -1035,6 +1043,9 @@
         }
         let logdir = tempfile::tempdir().unwrap();
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            generation: 0,
+            current: None,
+            name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
@@ -1131,7 +1142,7 @@
     fn the_feed_serves_only_the_current_jobs_secret() {
         let feed = Feed::start(0).unwrap();
         let logdir = tempfile::tempdir().unwrap();
-        feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+        feed.slots.lock().unwrap().insert("s3cret".into(), Slot { generation: 0, current: None, name_id: name_id(),
             payload: Arc::new({
                 let p = logdir.path().join("p.tar");
                 std::fs::write(&p, "payload").unwrap();
@@ -1167,6 +1178,9 @@
         let logdir = tempfile::tempdir().unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         feed.slots.lock().unwrap().insert("s3cret".into(), Slot {
+            generation: 0,
+            current: None,
+            name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
             exit: None,
@@ -2737,6 +2751,9 @@
         let t = tempfile::tempdir().unwrap();
         let feed = Feed::start(0).unwrap();
         let slot = |dir: &Path, log: &Path| Slot {
+            generation: 0,
+            current: None,
+            name_id: name_id(),
             payload: Arc::new(Payload::pack(dir)),
             log: Arc::new(Mutex::new(File::create(log).unwrap())),
             exit: None,

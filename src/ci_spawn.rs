@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::Write;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -653,6 +653,16 @@ pub(crate) fn run_stopped() -> bool {
 
 /// The current job, as the feed knows it.
 struct Slot {
+    /// Which spawn of its box the feed answers (mf-hg1.3): a spawn whose answer named no run, and
+    /// that wicket then didn't list, is asked again under the next generation, and a late box of an
+    /// earlier one is refused everything (its payload first), so one job never runs in two boxes.
+    generation: u32,
+    /// The secret its current box was given, if not the slot's key (a later generation's): random,
+    /// never derived from an earlier one, which a late box of that generation knows.
+    current: Option<String>,
+    /// The random id in its current box's name (mf-hg1.3): nothing of a secret is in a name, which
+    /// wicket's records, logs and consoles show.
+    name_id: String,
     /// The job's payload, streamed: a checkout can be large, and mf's box small.
     payload: Arc<Payload>,
     log: Arc<Mutex<File>>,
@@ -817,6 +827,7 @@ pub fn with_box_job<T>(root: &Path, repo: &str, git_ref: &str, sha: &str, run: u
 }
 
 /// A spawned box, as `run_bounded` records it.
+#[derive(Clone)]
 struct BoxRecord {
     job: BoxJob,
     job_box: bool,
@@ -825,15 +836,25 @@ struct BoxRecord {
     timeout: Duration,
     result: Option<std::path::PathBuf>,
     out: Option<std::path::PathBuf>,
+    /// Secrets this attempt recorded, so its end forgets every one (mf-hg1.3 review).
+    recorded: Arc<Mutex<Vec<String>>>,
 }
 
 impl BoxRecord {
-    fn spawned(&self, secret: &str, run_id: &str) {
-        let Ok(c) = crate::store::open(&self.job.root) else { return };
-        let b = crate::store::SpawnBox {
+    fn mark_recorded(&self, secret: &str) {
+        let mut r = self.recorded.lock().unwrap();
+        if !r.iter().any(|s| s == secret) {
+            r.push(secret.to_string());
+        }
+    }
+
+    fn row(&self, secret: &str, run_id: &str, name: Option<&str>, started: i64, fetched: bool) -> crate::store::SpawnBox {
+        crate::store::SpawnBox {
             secret: secret.into(),
             worker: me().to_string(),
             run_id: run_id.into(),
+            name: name.map(str::to_string),
+            fetched,
             repo: self.job.repo.clone(),
             git_ref: self.job.git_ref.clone(),
             sha: self.job.sha.clone(),
@@ -841,7 +862,7 @@ impl BoxRecord {
             job: self.job.job.clone(),
             log: self.log.display().to_string(),
             timeout_s: self.timeout.as_secs() as i64,
-            started: chrono::Utc::now().timestamp(),
+            started,
             dir: self.boxdir.display().to_string(),
             // Where box.tar was: none is written now (mf-fzj1), and an adopting mf streams `dir`. An
             // older mf (a rollback) adopting a box that hasn't fetched finds no file: the box exits
@@ -850,9 +871,58 @@ impl BoxRecord {
             result: self.result.as_ref().map(|p| p.display().to_string()),
             out: self.out.as_ref().map(|p| p.display().to_string()),
             job_box: self.job_box,
+        }
+    }
+
+    /// Records the row at the spawn's answer, before its box is watched (mf-hg1.3 review): even
+    /// while wicket named no run (`run_id` is `''`), under the secret the box itself knows, with
+    /// whether it had already fetched (checked under the feed's slot lock, which a fetch also holds
+    /// while marking the row fetched). So a restart finds it and adopts it by name.
+    fn spawned(&self, feed: &Feed, secret: &str, run_id: &str, name: Option<&str>, started: i64) {
+        self.mark_recorded(secret);
+        feed.roots.lock().unwrap().insert(secret.to_string(), self.job.root.clone());
+        let Ok(c) = crate::store::open(&self.job.root) else { return };
+        // Read its slot before writing the row too, so a box that fetched before the answer is
+        // written fetched at once and a stop right after the write can't leave 0. A fetch between
+        // the write and the check below is marked here; one after it sees `roots` and marks the
+        // row itself. Either way a fetched box stays recorded fetched, without holding the feed's
+        // slot lock through a database write (mf-hg1.3 review rounds 2 and 3).
+        let fetched_before = {
+            let slots = feed.slots.lock().unwrap();
+            slots.iter().any(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret) && v.fetched)
         };
+        let b = self.row(secret, run_id, name, started, fetched_before);
         if let Err(e) = crate::store::spawn_box_add(&c, &b) {
             eprintln!("mf ci: recording the box of run {} {}: {e:#}", b.run, b.job);
+            return;
+        }
+        if !fetched_before {
+            let fetched = {
+                let slots = feed.slots.lock().unwrap();
+                slots.iter().any(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret) && v.fetched)
+            };
+            if fetched
+                && let Err(e) = crate::store::spawn_box_fetched(&c, secret)
+            {
+                eprintln!("mf ci: marking box {secret} fetched in {}: {e:#}", self.job.root.display());
+            }
+        }
+    }
+
+    /// Records a run learned later (a queued spawn's answer, wicket's children): updates the row
+    /// made at spawn, or makes it if an older mf/ test has none (mf-hg1.3 review).
+    fn learned(&self, secret: &str, run_id: &str, name: Option<&str>, started: i64, fetched: bool) {
+        self.mark_recorded(secret);
+        let Ok(c) = crate::store::open(&self.job.root) else { return };
+        match crate::store::spawn_box_set_run(&c, secret, run_id) {
+            Ok(0) => {
+                let b = self.row(secret, run_id, name, started, fetched);
+                if let Err(e) = crate::store::spawn_box_add(&c, &b) {
+                    eprintln!("mf ci: recording the box of run {} {}: {e:#}", b.run, b.job);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("mf ci: recording the run of the box of run {} {}: {e:#}", self.job.run, self.job.job),
         }
     }
 
@@ -862,12 +932,24 @@ impl BoxRecord {
                 eprintln!("mf ci: forgetting the box of run {} {}: {e:#}", self.job.run, self.job.job);
             }
     }
+
+    /// Forgets every box record this attempt made, including one learned later by its queued spawn
+    /// or by wicket's children (mf-hg1.3 review).
+    fn ended_recorded(&self) {
+        let secrets: Vec<String> = std::mem::take(&mut *self.recorded.lock().unwrap());
+        for secret in secrets {
+            self.ended(&secret);
+        }
+    }
 }
 
 /// The job feed: every job running now, by its secret (mf runs several at once).
 pub struct Feed {
     pub port: u16,
     slots: Arc<Mutex<HashMap<String, Slot>>>,
+    /// The store root for each recorded box secret, so a payload claim marks its row fetched under
+    /// the same slot lock (mf-hg1.3 review).
+    roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>>,
     /// Whether wicket lets this box's children connect to the feed's port yet.
     offered: std::sync::atomic::AtomicBool,
 }
@@ -881,13 +963,14 @@ impl Feed {
     /// address, not at its loopback.
     pub fn start(port: u16) -> Result<Feed> {
         let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
-        let s = slots.clone();
+        let roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (s, r) = (slots.clone(), roots.clone());
         // A job's log can go quiet for a long while (a long build): its stream may stall that
         // long, where mf's own API allows minutes.
         let t = crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(3600), max_conns: 256, anon_per_ip: crate::http::ANON_PER_IP };
-        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
+        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, &r, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
         let port = server.addr.port();
-        Ok(Feed { port, slots, offered: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Feed { port, slots, roots, offered: std::sync::atomic::AtomicBool::new(false) })
     }
 
     /// The process's feed, started on first use.
@@ -922,6 +1005,30 @@ impl Feed {
 
     fn fetched(&self, secret: &str) -> bool {
         self.slots.lock().unwrap().get(secret).is_some_and(|s| s.fetched)
+    }
+
+    /// Its slot's current box (mf-hg1.3): the secret it is given, and the id in its name. A slot
+    /// that is gone gives the key and a fresh id.
+    fn current_box(&self, secret: &str) -> (String, String) {
+        match self.slots.lock().unwrap().get(secret) {
+            Some(s) => (s.current.clone().unwrap_or_else(|| secret.to_string()), s.name_id.clone()),
+            None => (secret.to_string(), name_id()),
+        }
+    }
+
+    /// Moves its slot to the next generation, if its box hasn't fetched its payload (mf-hg1.3): an
+    /// earlier spawn's box, should it turn up late, is refused from now on. False if it had
+    /// fetched (it runs the job) or the slot is gone.
+    fn revoke_unfetched(&self, secret: &str) -> bool {
+        match self.slots.lock().unwrap().get_mut(secret) {
+            Some(s) if !s.fetched => {
+                s.generation += 1;
+                s.current = Some(self::secret());
+                s.name_id = name_id();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The node a box's spawn answer named: every spawn of a job's box (a no-room retry included)
@@ -989,7 +1096,7 @@ impl Feed {
         let key = secret.to_string();
         slots.lock().unwrap().insert(
             key.clone(),
-            Slot {
+            Slot { generation: 0, current: None, name_id: name_id(),
                 payload: Arc::new(Payload::File(tarball.unwrap_or_default())),
                 log: Arc::new(Mutex::new(log)),
                 exit: None,
@@ -1048,7 +1155,12 @@ static REFUSE_LOG: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn find<'a>(slots: &'a HashMap<String, Slot>, secret: &str) -> Option<&'a Slot> {
     // Compared in constant time, each against the one asked for.
-    slots.iter().find(|(k, _)| same(k, secret)).map(|(_, v)| v)
+    slots.iter().find(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret)).map(|(_, v)| v)
+}
+
+/// The key of the slot whose current box is `secret`'s (find's, for a change to the slot).
+fn find_key(slots: &HashMap<String, Slot>, secret: &str) -> Option<String> {
+    slots.iter().find(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret)).map(|(k, _)| k.clone())
 }
 
 /// Sends a feed answer; the box may already have closed its connection.
@@ -1077,15 +1189,27 @@ fn append_log_best_effort(f: &mut File, text: &str) {
     }
 }
 
-/// Notes that a job's box has asked for its payload.
-fn mark_fetched(slots: &Mutex<HashMap<String, Slot>>, secret: &str) {
-    let mut g = slots.lock().unwrap();
-    let key = g.keys().find(|k| same(k, secret)).cloned();
-    if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
-        s.fetched = true;
-    }
-    drop(g);
-    feed_event();
+/// (tests only) Runs once after a payload request claimed its slot, before it is served: a test
+/// holds it to revoke the slot in the gap the claim closes.
+#[cfg(test)]
+type PayloadClaimedHook = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+static PAYLOAD_CLAIMED_HOOK: Mutex<Vec<(usize, PayloadClaimedHook)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_payload_claimed_hook(feed: &Feed, f: PayloadClaimedHook) {
+    let id = feed.slots.as_ref() as *const Mutex<HashMap<String, Slot>> as usize;
+    let mut hooks = PAYLOAD_CLAIMED_HOOK.lock().unwrap();
+    hooks.retain(|(k, _)| *k != id);
+    hooks.push((id, f));
+}
+
+#[cfg(test)]
+fn take_payload_claimed_hook(slots: &Mutex<HashMap<String, Slot>>) -> Option<Box<dyn FnOnce() + Send>> {
+    let id = slots as *const Mutex<HashMap<String, Slot>> as usize;
+    let mut hooks = PAYLOAD_CLAIMED_HOOK.lock().unwrap();
+    let i = hooks.iter().position(|(k, _)| *k == id)?;
+    Some(hooks.remove(i).1)
 }
 
 /// Git's fetch of one of this forge's repos for a box (mf-zpy): only the repos its job may read,
@@ -1294,7 +1418,7 @@ fn http_backend(dir: &std::path::Path, repo: &str, rest: &str, query: &str, conf
     respond_best_effort(req, crate::http::Response::new(code, headers, Box::new(out), None));
 }
 
-fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
+fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std::path::PathBuf>>, mut req: crate::http::Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -1328,16 +1452,49 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
             return;
         }
     };
+    // Looking the secret up and claiming the payload are one step (mf-hg1.3 review): a
+    // revocation between them let an old box fetch the job beside the new box. A claim that loses
+    // to a revocation finds the secret no longer current and is refused with 404.
+    let claimed;
+    let mut mark_fetched = None;
     let found = {
-        let g = slots.lock().unwrap();
-        find(&g, &secret).map(|s| (s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone()))
+        let mut g = slots.lock().unwrap();
+        let Some(key) = find_key(&g, &secret) else {
+            drop(g);
+            respond_best_effort(req, not_found());
+            return;
+        };
+        let s = g.get_mut(&key).unwrap();
+        claimed = what == "payload";
+        if claimed {
+            s.fetched = true;
+            // Its row is marked fetched before the payload is answered, with the root noted here
+            // and the database write done after the slot lock is let go (mf-hg1.3 review): a
+            // spawn adding its row under the lock sees `fetched = true` and writes 1, and a row
+            // already there is updated to 1 here. Either way a restart never sees 0 for a box
+            // that has the job.
+            mark_fetched = roots.lock().unwrap().get(&secret).cloned();
+        }
+        Some((s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone()))
     };
     let Some((payload, log, result, received, out, stop)) = found else {
         respond_best_effort(req, not_found());
         return;
     };
-    if what == "payload" {
-        mark_fetched(slots, &secret);
+    if claimed {
+        if let Some(root) = mark_fetched
+            && let Ok(c) = crate::store::open(&root)
+            && let Err(e) = crate::store::spawn_box_fetched(&c, &secret)
+        {
+            eprintln!("mf ci: marking box {secret} fetched in {}: {e:#}", root.display());
+        }
+        feed_event();
+        #[cfg(test)]
+        if what == "payload"
+            && let Some(f) = take_payload_claimed_hook(slots)
+        {
+            f();
+        }
     }
     // (tests only) A feed that answers a log stream as one with no slot for the job does (mf-p6n).
     #[cfg(test)]
@@ -1435,7 +1592,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                 eprintln!("mf ci: reading a box's warm report: {e}");
             }
             let mut g = slots.lock().unwrap();
-            let key = g.keys().find(|k| same(k, &secret)).cloned();
+            let key = find_key(&g, &secret);
             let taken = match key.and_then(|k| g.get_mut(&k)) {
                 Some(s) if s.warm.report.is_none() && s.received.load(std::sync::atomic::Ordering::SeqCst) == 0 => {
                     s.warm.report = Some(body);
@@ -1461,7 +1618,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, mut req: crate::http::Request) {
                 }
             };
             let mut g = slots.lock().unwrap();
-            let key = g.keys().find(|k| same(k, &secret)).cloned();
+            let key = find_key(&g, &secret);
             if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
                 s.exit = s.exit.or(code);
             }
@@ -1579,6 +1736,21 @@ fn ended_message(run: &str) -> Option<String> {
     ENDED.lock().unwrap().as_mut().and_then(|e| e.entries.remove(run)).map(|(m, _)| m)
 }
 
+/// A spawn's answer for a log line (mf-hg1.3): on one line, at most 400 characters, each of
+/// `secrets` replaced.
+fn answer_excerpt(said: &str, secrets: &[&str]) -> String {
+    let mut s = said.replace(['\n', '\r'], " ");
+    for k in secrets.iter().filter(|k| !k.is_empty()) {
+        s = s.replace(k, "<secret>");
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return "(empty)".into();
+    }
+    let cut: String = s.chars().take(400).collect();
+    if cut.len() < s.len() { format!("{cut}…") } else { cut }
+}
+
 fn first_run_id(s: &str) -> Option<String> {
     let i = s.find("run_")?;
     let id: String = s[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -1623,6 +1795,25 @@ fn end_words(why: &str) -> String {
     let Ok(v) = serde_json::from_str::<Value>(why) else { return why.chars().take(300).collect() };
     let parts: Vec<String> = ["status", "cause", "note", "exit_status"].iter().filter_map(|k| end_str(&v, k).map(|x| format!("{k} {x}"))).collect();
     if parts.is_empty() { why.chars().take(300).collect() } else { parts.join(", ") }
+}
+
+/// The name one spawn of a box goes under (mf-hg1.3): `base` (mf-ci-<job>) with `id`, random and
+/// its slot's for the spawn's generation, after mf-ci-. Nothing of a secret is in it. The same spawn
+/// sent again (wicket's "already started", mf-eyks) and a spawn asked again after no room keep
+/// it; one asked again after a lost answer has the next generation's. Hex only, so its first part
+/// has no `_`, which mf's sweep of job directories reads as a worker's (ci_workers.rs). At most 32
+/// characters, as wicket's names are.
+fn spawn_name(base: &str, id: &str) -> String {
+    let rest = base.strip_prefix("mf-ci-").unwrap_or(base);
+    format!("mf-ci-{id}-{rest}").chars().take(32).collect::<String>().trim_end_matches('-').to_string()
+}
+
+/// A box name's random id: 6 hex digits.
+fn name_id() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 3];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
 }
 
 fn secret() -> String {
@@ -2069,7 +2260,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -2078,6 +2269,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
         timeout,
         result: result.map(|p| p.to_path_buf()),
         out: mf_out.map(|p| p.to_path_buf()),
+        recorded: Arc::default(),
     });
     Ok(Attempt { secret, log, record })
 }
@@ -2086,6 +2278,12 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
 fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> {
     if let Some(rec) = &a.record {
         rec.ended(&a.secret);
+        // A box asked again after a lost spawn was recorded under its own secret (mf-hg1.3).
+        let (current, _) = feed.current_box(&a.secret);
+        if current != a.secret {
+            rec.ended(&current);
+        }
+        rec.ended_recorded();
     }
     let (node, state, fetched) = (feed.node(&a.secret), feed.warm(&a.secret), feed.fetched(&a.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
@@ -2578,6 +2776,11 @@ enum Try {
     /// Its box neither fetched nor ended within the wait cap, and is to be stopped (mf-kqun): its
     /// run id (if known) and what to say. Back in line, but only the first time.
     Capped(Option<String>, String),
+    /// Its spawn's answer named no run (or its run was listed), its no-run deadline passed without
+    /// a fetch, and wicket's children listed no box of its name or the box never fetched
+    /// (mf-hg1.3): its slot has moved to the next generation, so a late box of it is refused; a
+    /// known old run is stopped, and the job asks again, at most LOST_ASKS_MAX times.
+    Lost(Option<String>, String),
 }
 
 /// While a job waits for room, its reason is said again this often even though the refusal hasn't
@@ -2754,6 +2957,8 @@ struct Seat {
     reserve: Value,
     /// How many of its boxes neither fetched nor ended within the wait cap (mf-kqun).
     cap_hits: u32,
+    /// How many of its spawns were lost: no run named, no box listed (mf-hg1.3).
+    lost_asks: u32,
 }
 
 impl Seat {
@@ -2764,7 +2969,7 @@ impl Seat {
     }
 
     fn new(gateway: &str, child: &Child) -> Seat {
-        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false, reserve: reservation(child), cap_hits: 0 }
+        Seat { line: crate::ci_line::line_for(gateway), class: JOB_CLASS.get(), age: JOB_AGE.get(), size: format!("{}/{}", child.memory, child.cpus), since: Instant::now(), job_box: child.job_box, label: CURRENT_JOB.with(|c| c.borrow().clone()), id: None, turn_open: false, reserve: reservation(child), cap_hits: 0, lost_asks: 0 }
     }
 
     /// Joins the line, if it isn't on it: its place's id.
@@ -2884,6 +3089,27 @@ pub(crate) fn set_test_probe(gateway: &str, after: Duration, every: Duration) {
     g.push((gateway.to_string(), after, every));
 }
 
+/// (tests only) How long a gateway's `children` call may take before it counts as unanswered.
+#[cfg(test)]
+static TEST_CHILDREN_TIMEOUT: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_children_timeout(gateway: &str, timeout: Duration) {
+    let mut g = TEST_CHILDREN_TIMEOUT.lock().unwrap();
+    g.retain(|(k, _)| k != gateway);
+    g.push((gateway.to_string(), timeout));
+}
+
+/// How long mf waits for wicket's `children` answer: a late or failed answer proves nothing.
+fn children_call_timeout(gateway: &str) -> Duration {
+    #[cfg(test)]
+    if let Some((_, t)) = TEST_CHILDREN_TIMEOUT.lock().unwrap().iter().find(|(k, _)| k == gateway) {
+        return *t;
+    }
+    let _ = gateway;
+    Duration::from_secs(30)
+}
+
 /// When (after its spawn) and how often a box of `gateway` that hasn't fetched its payload is
 /// looked up in wicket's state; None: never (tests that didn't ask for it).
 fn probe_times(gateway: &str) -> Option<(Duration, Duration)> {
@@ -2972,6 +3198,21 @@ fn not_run(since: Instant, why: &str) -> anyhow::Error {
     infra_end(crate::ci_causes::NO_ROOM, format!("not run: no node had room for its box in {} min ({why}); mf ci run asks again", since.elapsed().as_secs() / 60))
 }
 
+/// Stops a known run whose box never fetched in time, on a short thread: the decision and the next
+/// ask must not wait for wicket's stop call (review round 2 finding 2).
+fn stop_lost_run(gateway: &str, run: Option<String>, log: &Arc<Mutex<File>>) {
+    let Some(run) = run else { return };
+    let (gw, log) = (gateway.to_string(), Arc::clone(log));
+    let _ = std::thread::Builder::new().name("stopping a lost box's run".into()).spawn(move || {
+        let said = call(&gw, "stop_child", json!({ "child": run, "grace_seconds": 5 }), Duration::from_secs(30));
+        let mut f = log.lock().unwrap();
+        match said {
+            Ok(_) => append_log_best_effort(&mut f, &format!("microforge: stopped its box {run}: it was listed, but did not fetch its payload by the no-run deadline\n")),
+            Err(e) => append_log_best_effort(&mut f, &format!("microforge: stopping its box {run}, which did not fetch its payload by the no-run deadline, failed ({e:#}); it may still hold room\n")),
+        }
+    });
+}
+
 /// The job's turn has come (its seat's turn is open): it asks wicket for its box. Some(end): the box
 /// ran and ended; None: no room, so it keeps its place and waits for its next turn; an error ends it.
 /// This thread waits for the box's end (a fetch box's, a canary's); a parked job box's is the
@@ -3014,7 +3255,34 @@ fn take_turn(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, log:
             no_room_yet(&r.gateway, seat, log, since, room_wait, no_room_said, &why)?;
             Ok(None)
         }
+        Try::Lost(run, why) => {
+            stop_lost_run(&r.gateway, run, log);
+            if !lost_again(seat, log, &why) {
+                no_room_yet(&r.gateway, seat, log, since, room_wait, no_room_said, &why)?;
+            }
+            Ok(None)
+        }
     }
+}
+
+/// How many lost spawns (mf-hg1.3) one job's box asks again for at once: a lookup that missed a
+/// box during a control host switch costs a second box's room, never two runs of the job (the
+/// feed answers only the newest spawn's secret). Past it, a lost spawn counts as a refusal for
+/// room: the job waits for its next turn in line, as long as its wait for room lasts, so a wicket
+/// that keeps losing answers is neither asked in a loop nor fails the job at once.
+const LOST_ASKS_MAX: u32 = 3;
+
+/// A spawn of the job's box was lost (`why`): its log says so and why, every time. True: ask
+/// again at once; false (past LOST_ASKS_MAX): wait in line as for room.
+fn lost_again(seat: &mut Seat, log: &Mutex<File>, why: &str) -> bool {
+    seat.lost_asks += 1;
+    let mut f = log.lock().unwrap();
+    if seat.lost_asks > LOST_ASKS_MAX {
+        append_log_best_effort(&mut f, &format!("microforge: {why}; that is {} lost spawns of this job's box: it waits for its next turn in line, as for room, under a new name (mf-hg1.3)\n", seat.lost_asks));
+        return false;
+    }
+    append_log_best_effort(&mut f, &format!("microforge: {why}; asking for its box again (lost spawn {} of {LOST_ASKS_MAX} asked again at once) under a new name and secret: should the first turn up late, the job feed refuses it the job, and it ends by itself (mf-hg1.3)\n", seat.lost_asks));
+    true
 }
 
 /// MiB as people say them: 4608 is "4.5g", 512 is "512m".
@@ -3452,6 +3720,15 @@ impl Waiting {
                     }
                 }
             }
+            Try::Lost(run, why) => {
+                stop_lost_run(&self.p.r.gateway, run, &self.att.log);
+                if lost_again(&mut self.seat, &self.att.log, &why) {
+                    drop(slot);
+                    self.park();
+                } else {
+                    self.no_room(&why, Some(slot));
+                }
+            }
             Try::NoRoom(why) => {
                 // The node ended it for want of room though wicket's scheduler placed it there
                 // (mf-bbfh: its reservations were full): its next boxes avoid that node where
@@ -3503,6 +3780,7 @@ impl crate::ci_line::Waiter for Waiting {
 /// (mf-8o9.3.5) or one a restart adopted (mf-8o9.3.3).
 trait Watched: Send {
     fn watch(&self) -> &Watch;
+    fn watch_mut(&mut self) -> &mut Watch;
     /// One look at it (`step`): what it came to, once it is over.
     fn step(&mut self, now: Instant) -> Option<Try>;
     /// It is over: on a short thread of its own, with that thread's place under MAX_JOB_THREADS.
@@ -3518,6 +3796,10 @@ struct Running {
 impl Watched for Running {
     fn watch(&self) -> &Watch {
         &self.watch
+    }
+
+    fn watch_mut(&mut self) -> &mut Watch {
+        &mut self.watch
     }
 
     fn step(&mut self, now: Instant) -> Option<Try> {
@@ -3552,6 +3834,10 @@ impl Watched for Adopted {
         &self.watch
     }
 
+    fn watch_mut(&mut self) -> &mut Watch {
+        &mut self.watch
+    }
+
     fn step(&mut self, now: Instant) -> Option<Try> {
         step(&mut self.watch, self.feed, now, &mut || {})
     }
@@ -3560,7 +3846,7 @@ impl Watched for Adopted {
         // An adopted box had fetched its payload, so no end of it is for want of room.
         let ended = match t {
             Try::Ended(e) => e,
-            Try::NoRoom(why) | Try::Capped(_, why) => Ended::Box(why),
+            Try::NoRoom(why) | Try::Capped(_, why) | Try::Lost(_, why) => Ended::Box(why),
         };
         let end = forget_adopted(self.feed, &self.b, &self.root, Ok(ended));
         if let Some(done) = self.done.take() {
@@ -3616,6 +3902,14 @@ struct Ticking {
     probed: HashMap<String, Instant>,
     /// The state lookups in a row wicket didn't answer.
     probe_failures: u32,
+    /// A children lookup the ticker started is running (mf-hg1.3 review: never the reader's).
+    probe_in_flight: bool,
+    /// Queued spawns whose await_grant is running on a short thread of its own.
+    queued_asking: HashSet<String>,
+    /// Answers that arrived while the ticker had the boxes out to step them (mf-hg1.3 review
+    /// round 2): applied once the boxes are back, never dropped.
+    pending_queued: Vec<(String, Result<String>)>,
+    pending_probe: Option<Result<(usize, HashMap<String, NamedBox>)>>,
 }
 
 static TICKERS: Mutex<Vec<Arc<Ticker>>> = Mutex::new(Vec::new());
@@ -3692,6 +3986,52 @@ pub(crate) fn watched_now(gateway: &str) -> usize {
     ticker_for(gateway).watching()
 }
 
+/// Applies a queued spawn's answer to its watch under the ticker's lock (mf-hg1.3 review round
+/// 2): returns whether the ticker should look again.
+fn apply_queued(st: &mut Ticking, q: &str, said: Result<String>, done: Instant) -> bool {
+    let mut changed = false;
+    let mut late = false;
+    if let Some(w) = st.boxes.iter_mut().map(|b| b.watch_mut()).find(|w| w.queued.as_deref() == Some(q)) {
+        if queued_waiting(w) && w.no_run_by.is_none_or(|d| done < d) {
+            follow_queued(w, said, done);
+            changed = w.queued.is_none() || w.run.is_some() || w.refused.is_some() || w.lost.is_some();
+        } else {
+            late = queued_waiting(w);
+        }
+    }
+    changed || late
+}
+
+/// Applies a children lookup's answer under the ticker's lock, including its failed answer
+/// (mf-hg1.3 review round 2): returns whether the ticker should look again.
+fn apply_probe(st: &mut Ticking, res: Result<(usize, HashMap<String, NamedBox>)>, done: Instant) -> bool {
+    st.probe_in_flight = false;
+    let mut changed = false;
+    match res {
+        Ok((n, named)) => {
+            st.probe_failures = 0;
+            let found = apply_named(st.boxes.iter_mut().map(|b| b.watch_mut()), &named, done);
+            if n > 0 || found > 0 {
+                changed = true;
+            }
+        }
+        Err(e) => {
+            st.probe_failures = st.probe_failures.saturating_add(1);
+            let n = st.probe_failures;
+            if n == 1 || n.is_multiple_of(30) {
+                eprintln!("mf ci: asking the gateway for the state of job boxes that haven't fetched their payload (failure {n} in a row; each still ends by its message, status or start wait, and a box whose spawn named no run isn't asked for again before its deadline): {e:#}");
+            }
+        }
+    }
+    if st.boxes.iter().any(|b| {
+        let w = b.watch();
+        no_run_waiting(w) && done >= w.no_run_by.unwrap()
+    }) {
+        changed = true;
+    }
+    changed
+}
+
 impl Ticker {
 
     fn tick(self: Arc<Self>) {
@@ -3704,6 +4044,9 @@ impl Ticker {
                     let mut st = self.0.st.lock().unwrap_or_else(|e| e.into_inner());
                     st.ticking = false;
                     st.stepping = false;
+                    st.probe_in_flight = false;
+                    st.pending_queued.clear();
+                    st.pending_probe = None;
                 }
             }
         }
@@ -3729,7 +4072,19 @@ impl Ticker {
             {
                 let mut st = self.st.lock().unwrap();
                 st.boxes.append(&mut keep);
+                let mut changed = false;
+                let queued = std::mem::take(&mut st.pending_queued);
+                let probe = st.pending_probe.take();
                 st.stepping = false;
+                for (q, said) in queued {
+                    changed |= apply_queued(&mut st, &q, said, Instant::now());
+                }
+                if let Some(res) = probe {
+                    changed |= apply_probe(&mut st, res, Instant::now());
+                }
+                if changed {
+                    st.events = st.events.wrapping_add(1);
+                }
                 self.start_threads(&mut st);
             }
             // Reading its results and ending its job is work: a short thread of its own, never the
@@ -3747,44 +4102,175 @@ impl Ticker {
         }
     }
 
-    /// Looks up in wicket's state the runs of this gateway's boxes that haven't fetched their
-    /// payload a while after their spawn (mf-pxkb), each once a PROBE_EVERY: one it says ended is
-    /// filed as its run_finished, and its box ends at its next step. Unanswered, nothing changes:
-    /// each box still ends by its message, its status or its start wait.
-    fn probe_unfetched(&self) {
-        let Some((after, every)) = probe_times(&self.gateway) else { return };
-        let now = Instant::now();
-        let due: Vec<String> = {
-            let mut st = self.st.lock().unwrap();
-            let waiting: Vec<String> = st.boxes.iter().map(|b| b.watch()).filter(|w| probe_due(w, now, after)).filter_map(|w| w.run.clone()).collect();
-            st.probed.retain(|k, _| waiting.contains(k));
-            let due: Vec<String> = waiting.into_iter().filter(|r| st.probed.get(r).is_none_or(|t| now.saturating_duration_since(*t) >= every)).collect();
-            for r in &due {
-                st.probed.insert(r.clone(), now);
-            }
-            due
-        };
-        if due.is_empty() {
+    /// Follows a queued spawn whose await_grant finished on its own thread, and applies it to its
+    /// watch under the lock (mf-hg1.3 review: never on the end-reading thread).
+    fn queued_done(self: Arc<Self>, q: String, said: Result<String>) {
+        let done = Instant::now();
+        let mut st = self.st.lock().unwrap();
+        st.queued_asking.remove(&q);
+        if st.stepping {
+            st.pending_queued.push((q, said));
             return;
         }
-        match probe_ends(&self.gateway, &due) {
-            Ok(n) => {
-                let mut st = self.st.lock().unwrap();
-                st.probe_failures = 0;
-                if n > 0 {
-                    st.events = st.events.wrapping_add(1);
-                    self.cv.notify_all();
+        if apply_queued(&mut st, &q, said, done) {
+            st.events = st.events.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Applies a children lookup that finished on its own thread (mf-hg1.3 review).
+    fn probe_done(self: Arc<Self>, res: Result<(usize, HashMap<String, NamedBox>)>) {
+        let done = Instant::now();
+        let mut st = self.st.lock().unwrap();
+        if st.stepping {
+            st.pending_probe = Some(res);
+            return;
+        }
+        if apply_probe(&mut st, res, done) {
+            st.events = st.events.wrapping_add(1);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Looks up in wicket's state the runs of this gateway's boxes that haven't fetched their
+    /// payload a while after their spawn (mf-pxkb), each once a PROBE_EVERY: one it says ended is
+    /// filed as its run_finished, and its box ends at its next step. Before its no-run deadline, a
+    /// box whose spawn named no run is looked up by its name, and a queued spawn followed by its
+    /// request id (mf-hg1.3). Every call runs on a short thread of its own, with at most the time
+    /// left before the box's deadline: the end-reading thread never waits for one (mf-hg1.3 review).
+    fn probe_unfetched(self: &Arc<Self>) {
+        let Some((after, every)) = probe_times(&self.gateway) else { return };
+        let (limit, ask_every) = no_run_times(&self.gateway).unwrap_or((after, every));
+        let _ = limit;
+        let now = Instant::now();
+        let (waiting, unnamed, queued_candidates) = {
+            let st = self.st.lock().unwrap();
+            let watches: Vec<&Watch> = st.boxes.iter().map(|b| b.watch()).collect();
+            let waiting: Vec<String> = if st.probe_in_flight {
+                vec![]
+            } else {
+                watches.iter().filter(|w| probe_due(w, now, after)).filter_map(|w| w.run.clone()).collect()
+            };
+            let unnamed: Vec<(String, Duration)> = if st.probe_in_flight {
+                vec![]
+            } else {
+                watches
+                    .iter()
+                    .filter(|w| identity_unknown(w) && w.name.is_some())
+                    .filter_map(|w| {
+                        let rem = match w.no_run_by {
+                            Some(d) if now < d => d.saturating_duration_since(now),
+                            Some(_) => return None,
+                            None => children_call_timeout(&self.gateway),
+                        };
+                        Some((w.name.clone()?, rem))
+                    })
+                    .collect()
+            };
+            let queued: Vec<(String, Duration)> = watches
+                .iter()
+                .filter(|w| queued_waiting(w))
+                .filter_map(|w| {
+                    let q = w.queued.clone()?;
+                    let rem = match w.no_run_by {
+                        Some(d) if now < d => d.saturating_duration_since(now),
+                        Some(_) => return None,
+                        None => Duration::from_secs(QUEUED_ASK_WAIT_S + 1),
+                    };
+                    (!st.queued_asking.contains(&q)).then_some((q, rem))
+                })
+                .collect();
+            (waiting, unnamed, queued)
+        };
+        let mut due_queued: Vec<(String, Duration)> = Vec::new();
+        let mut probe_launch = None;
+        {
+            let mut st = self.st.lock().unwrap();
+            let current: HashSet<String> = st
+                .boxes
+                .iter()
+                .flat_map(|b| {
+                    let w = b.watch();
+                    [w.run.clone(), w.queued.clone(), w.name.clone()]
+                })
+                .flatten()
+                .collect();
+            st.probed.retain(|k, _| current.contains(k));
+            if !st.probe_in_flight {
+                let due: Vec<String> = waiting.into_iter().filter(|r| st.probed.get(r).is_none_or(|t| now.saturating_duration_since(*t) >= every)).collect();
+                let names_due: Vec<(String, Duration)> = unnamed
+                    .into_iter()
+                    .filter(|(n, rem)| *rem > Duration::from_millis(10) && st.probed.get(n).is_none_or(|t| now.saturating_duration_since(*t) >= ask_every))
+                    .collect();
+                if !due.is_empty() || !names_due.is_empty() {
+                    let mut timeout = children_call_timeout(&self.gateway);
+                    for (_, rem) in &names_due {
+                        timeout = timeout.min(*rem);
+                    }
+                    timeout = timeout.saturating_sub(Duration::from_millis(5)).max(Duration::from_millis(1));
+                    let names: Vec<String> = names_due.iter().map(|(n, _)| n.clone()).collect();
+                    for r in &due {
+                        st.probed.insert(r.clone(), now);
+                    }
+                    for n in &names_due {
+                        st.probed.insert(n.0.clone(), now);
+                    }
+                    st.probe_in_flight = true;
+                    probe_launch = Some((due, names, timeout));
                 }
             }
-            Err(e) => {
-                let n = {
-                    let mut st = self.st.lock().unwrap();
-                    st.probe_failures = st.probe_failures.saturating_add(1);
-                    st.probe_failures
-                };
-                if n == 1 || n % 30 == 0 {
-                    eprintln!("mf ci: asking the gateway for the state of job boxes that haven't fetched their payload (failure {n} in a row; each still ends by its message, status or start wait): {e:#}");
+            for (q, rem) in queued_candidates {
+                if st.queued_asking.contains(&q)
+                    || rem <= Duration::from_millis(10)
+                    || st.probed.get(&q).is_some_and(|t| now.saturating_duration_since(*t) < ask_every)
+                {
+                    continue;
                 }
+                st.probed.insert(q.clone(), now);
+                st.queued_asking.insert(q.clone());
+                due_queued.push((q, rem));
+            }
+        }
+        // Each queued spawn's answer, asked with no lock held and all at once, on its own thread.
+        for (q, rem) in due_queued {
+            let ticker = Arc::clone(self);
+            let gw = self.gateway.clone();
+            let q_answer = q.clone();
+            let q_clean = q.clone();
+            if std::thread::Builder::new()
+                .name("a queued spawn's follow".into())
+                .spawn(move || {
+                    let said = ask_queued(&gw, &q_answer, rem);
+                    ticker.queued_done(q, said);
+                })
+                .is_err()
+            {
+                let mut st = self.st.lock().unwrap();
+                st.queued_asking.remove(&q_clean);
+                st.probed.remove(&q_clean);
+                st.events = st.events.wrapping_add(1);
+                self.cv.notify_all();
+            }
+        }
+        if let Some((runs, names, timeout)) = probe_launch {
+            let ticker = Arc::clone(self);
+            let gw = self.gateway.clone();
+            let keys: Vec<String> = runs.iter().chain(names.iter()).cloned().collect();
+            if std::thread::Builder::new()
+                .name("a probe of job boxes".into())
+                .spawn(move || {
+                    let res = probe_state(&gw, &runs, &names, timeout);
+                    ticker.probe_done(res);
+                })
+                .is_err()
+            {
+                let mut st = self.st.lock().unwrap();
+                st.probe_in_flight = false;
+                for k in keys {
+                    st.probed.remove(&k);
+                }
+                st.events = st.events.wrapping_add(1);
+                self.cv.notify_all();
             }
         }
     }
@@ -3803,7 +4289,7 @@ impl Ticker {
                 }
             }
             self.probe_unfetched();
-            match read_ends(&self.gateway, "its running job boxes") {
+            match read_ends(&self.gateway, "its running job boxes", None) {
                 Ok(()) => {
                     let mut st = self.st.lock().unwrap();
                     if st.failures > 0 {
@@ -3819,7 +4305,7 @@ impl Ticker {
                         st.failures = st.failures.saturating_add(1);
                         st.failures
                     };
-                    if n == 1 || n % 30 == 0 {
+                    if n == 1 || n.is_multiple_of(30) {
                         eprintln!("mf ci: reading the running job boxes' ends from the gateway (failure {n} in a row; each box still ends by its status, deadline or start timeout): {e:#}");
                     }
                     std::thread::sleep(Duration::from_secs(1u64 << n.min(5)).min(READ_BACKOFF_MAX));
@@ -3833,6 +4319,8 @@ impl Ticker {
 const CHILD_FILES_RETENTION: &str = "1h";
 
 /// What asking wicket for a box came to.
+// One per spawn, moved once into the ticker: its size is no matter (mf-hg1.3 made Watch larger).
+#[allow(clippy::large_enum_variant)]
 enum Asked {
     /// It started: what to watch for its end.
     Running(Watch),
@@ -3845,8 +4333,35 @@ enum Asked {
 /// box or a canary).
 struct Watch {
     secret: String,
-    /// Its wicket run, if spawn's answer named one: its run_finished is filed under it.
+    /// The secret its box knows (the slot's current secret): its record in the store is under
+    /// this, whatever its slot key, so a restart finds the run learned later (mf-hg1.3 review).
+    box_secret: String,
+    /// The job this box is a child of, if any: its record is kept as its run is learned.
+    record: Option<BoxRecord>,
+    /// Its wicket run, if spawn's answer named one, or wicket's children named it since (by its
+    /// `name`, mf-hg1.3): its run_finished is filed under it.
     run: Option<String>,
+    /// The name it was spawned under (None for a box a restart adopted, which has its run).
+    name: Option<String>,
+    /// wicket's children answered without a box of its name (mf-hg1.3), saying this: a spawn whose
+    /// answer was lost and that never started. Its step asks for it again unless it has fetched.
+    lost: Option<String>,
+    /// The request (q-…) wicket's node made of its spawn while the control host was away
+    /// (mf-hg1.3): wicket makes the call itself once it is back, and its answer is await_grant's.
+    /// Followed, not asked again, while it is: asking again would start a second box.
+    queued: Option<String>,
+    /// When this attempt decides, after a spawn answer naming no run (mf-hg1.3 review): its own
+    /// deadline, at most NO_RUN_LIMIT from the spawn. Before it, its name is looked up and a queued
+    /// spawn is followed; at it, a box that hasn't fetched is asked for again under a new secret.
+    no_run_by: Option<Instant>,
+    /// What wicket's children last said about its name before the deadline: a miss or why the
+    /// answer couldn't be read, for the lost reason at the deadline.
+    name_said: Option<String>,
+    /// The answer of a queued spawn that wicket made and refused for room: the job's place in line.
+    refused: Option<String>,
+    /// The job (repo, run, job) whose run's summary says its spawn's answer named no run, till
+    /// this watch learns more or ends (mf-hg1.3).
+    pending: Option<(String, u64, String)>,
     log: Arc<Mutex<File>>,
     job_box: bool,
     /// Past this its job has timed out: its timeout and GRACE (`limit`) from its box's start, the
@@ -3867,6 +4382,8 @@ struct Watch {
     /// When spawn answered (None for a box a restart adopted): the box start's length is measured
     /// from it (mf-sa6t).
     spawned: Option<Instant>,
+    /// The unix second spawn answered (the adopted box's recorded start): the row's `started`.
+    spawned_unix: i64,
 }
 
 /// How many start timeouts a box that hasn't fetched its payload, and that wicket hasn't ended, is
@@ -3876,7 +4393,20 @@ const START_WAIT_FACTOR: u32 = 6;
 /// How long after a box's end is known mf waits for the status it may still be posting.
 const STATUS_AFTER_END: Duration = Duration::from_secs(5);
 
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.unpend();
+    }
+}
+
 impl Watch {
+    /// Its run's summary no longer says its spawn is pending without a run (mf-hg1.3).
+    fn unpend(&mut self) {
+        if let Some((repo, run, job)) = self.pending.take() {
+            crate::ci_line::set_pending(&repo, run, &job, None);
+        }
+    }
+
     fn kind(&self) -> &'static str {
         if self.job_box { "job" } else { "fetch" }
     }
@@ -3885,11 +4415,38 @@ impl Watch {
     fn awaits_end(&self) -> bool {
         self.ended_at.is_none()
     }
+
+    /// Its run's id was learned (from a queued spawn's answer or wicket's children): record it
+    /// under the secret its box knows before watching it, so a restart between this and the
+    /// box's end adopts the box instead of starting another (mf-hg1.3 review).
+    fn learned_run(&mut self, run: String) {
+        if let Some(rec) = &self.record {
+            rec.learned(&self.box_secret, &run, self.name.as_deref(), self.spawned_unix, self.started);
+            #[cfg(test)]
+            if tests::crash_after_spawn(&rec.job.sha) {
+                panic!("test: the server stops after its box's run is learned");
+            }
+        }
+        self.run = Some(run);
+        self.queued = None;
+        // Until the box fetches its payload the no-run deadline stays (mf-hg1.3 review 2): learning
+        // its run early must not let an unfetched box wait for the start cap.
+        if self.started {
+            self.no_run_by = None;
+            self.name_said = None;
+        }
+    }
 }
 
 /// One look at a started box at `now`: Some(what it came to) once it is over, None while it runs.
 /// `on_started` runs once, when a job box is first seen to have fetched its payload. It reads the
 /// feed and the box ends filed from wicket's messages; it never waits.
+fn forget_step_row(w: &Watch) {
+    if let Some(rec) = &w.record {
+        rec.ended(&w.box_secret);
+    }
+}
+
 fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) -> Option<Try> {
     let fetched = feed.fetched(&w.secret);
     // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
@@ -3897,6 +4454,14 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
     if fetched && !w.started {
         w.started = true;
         w.deadline = now + w.limit;
+        // Its payload is fetched, so an unfetched box's no-run deadline and start cap no longer
+        // apply (mf-hg1.3 review 2). A queued answer with no run yet is still followed, and its
+        // name still looked up, until its run is learned (review round 2 finding 1).
+        w.no_run_by = None;
+        w.name_said = None;
+        if w.run.is_some() {
+            w.queued = None;
+        }
         {
             let mut f = w.log.lock().unwrap();
             append_log_best_effort(&mut f, &format!("microforge: {} box fetched its payload at {}: it runs from here\n", w.kind(), crate::base::now()));
@@ -3914,7 +4479,39 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         }
     }
     if let Some(c) = feed.exit(&w.secret) {
+        forget_step_row(w);
         return Some(Try::Ended(Ended::Exited(c)));
+    }
+    if fetched || w.run.is_some() {
+        w.unpend();
+    }
+    // A queued spawn that wicket made once its control host was back, and refused for room
+    // (mf-hg1.3): no box was started, and the job takes its place in line again.
+    if let Some(why) = w.refused.take()
+        && !fetched
+    {
+        forget_step_row(w);
+        return Some(Try::NoRoom(why));
+    }
+    // Its spawn's answer named no run, and its own deadline passed (mf-hg1.3 review): decide now.
+    // A box that fetched in the meantime runs the job (above); one that hasn't is asked for again,
+    // and its old secret is revoked just below so it can never fetch it after that. This holds even
+    // if wicket's children already listed its run (review round 2 finding 2).
+    if w.lost.is_none()
+        && no_run_waiting(w)
+        && now >= w.no_run_by.unwrap()
+    {
+        expire_no_run(w, now);
+    }
+    // wicket listed no box of its name, or its deadline passed (mf-hg1.3): ask again, unless it
+    // fetched in the meantime (then it runs the job, and the lookup was early). A late box of it
+    // is refused from here on.
+    if let Some(why) = w.lost.take()
+        && !fetched
+        && feed.revoke_unfetched(&w.secret)
+    {
+        forget_step_row(w);
+        return Some(Try::Lost(w.run.clone(), why));
     }
     // Only this box's own end: whichever thread reads a message files a run_finished under the runs
     // it names, and each box looks for its own. Without a run id from spawn, mf waits for the
@@ -3927,15 +4524,18 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
     }
     if let Some((at, why)) = &w.ended_at {
         if !fetched && no_room(why) {
+            forget_step_row(w);
             return Some(Try::NoRoom(why.clone()));
         }
         // Its status may still be on its way after the box's end is known.
         if now.saturating_duration_since(*at) > STATUS_AFTER_END {
             // Ended before it had its job (mf-pxkb): none of the job ran.
+            forget_step_row(w);
             return Some(Try::Ended(Ended::Box(if fetched { why.clone() } else { unfetched_end(why) })));
         }
     }
     if w.started && now >= w.deadline {
+        forget_step_row(w);
         return Some(Try::Ended(Ended::TimedOut));
     }
     if w.ended_at.is_none() && !fetched && now >= w.start_by {
@@ -3950,7 +4550,10 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
             let mut f = w.log.lock().unwrap();
             append_log_best_effort(&mut f, &format!("microforge: its {} box ({}) hasn't fetched its payload in {}s and wicket hasn't said it ended: it may be held for room. Waiting for wicket's word, up to {}s in all (mf-kqun)\n", w.kind(), w.run.as_deref().unwrap_or("no run id"), w.start_timeout.as_secs(), cap.as_secs()));
         }
-        if now >= w.start_by + cap.saturating_sub(w.start_timeout) {
+        // Its slot moves on first (mf-hg1.3), so the box this gives up on can't fetch the job once
+        // it is asked again; one that fetched in the gap runs it.
+        if now >= w.start_by + cap.saturating_sub(w.start_timeout) && feed.revoke_unfetched(&w.secret) {
+            forget_step_row(w);
             return Some(Try::Capped(
                 w.run.clone(),
                 format!(
@@ -3963,11 +4566,20 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
     }
     None
 }
-
 /// Reads wicket's next message for this box's children for up to two seconds, filing a
-/// run_finished under the runs it names. Err: the gateway didn't answer.
-fn read_ends(gateway: &str, waiting_for: &str) -> Result<()> {
-    let m = call(gateway, "await_message", json!({ "timeout_seconds": 2 }), Duration::from_secs(15))?;
+/// run_finished under the runs it names. With `budget`, no call outlasts it (a box's no-run
+/// deadline, mf-hg1.3 review). Err: the gateway didn't answer.
+fn read_ends(gateway: &str, waiting_for: &str, budget: Option<Duration>) -> Result<()> {
+    let (wait_s, timeout) = match budget {
+        Some(b) => {
+            if b <= Duration::from_millis(1) {
+                return Ok(());
+            }
+            (b.as_secs().clamp(1, 2), b.min(Duration::from_secs(15)))
+        }
+        None => (2, Duration::from_secs(15)),
+    };
+    let m = call(gateway, "await_message", json!({ "timeout_seconds": wait_s }), timeout)?;
     if m.contains("run_finished") {
         file_ended(&m);
     } else if m.contains("message_id") {
@@ -3981,6 +4593,240 @@ fn read_ends(gateway: &str, waiting_for: &str) -> Result<()> {
 fn probe_due(w: &Watch, now: Instant, after: Duration) -> bool {
     let spawned = w.start_by.checked_sub(w.start_timeout).unwrap_or(w.start_by);
     w.awaits_end() && !w.started && w.run.is_some() && now.saturating_duration_since(spawned) >= after
+}
+
+/// How long a box whose spawn's answer named no run is waited for (mf-hg1.3), and how often a
+/// queued one's request is asked about meanwhile: past the limit, one lookup by its name in wicket's
+/// children decides (its run, or ask again), so no such box waits for the 1800 s start cap.
+fn no_run_times(gateway: &str) -> Option<(Duration, Duration)> {
+    #[cfg(test)]
+    return probe_times(gateway);
+    #[cfg(not(test))]
+    {
+        let _ = gateway;
+        Some((NO_RUN_LIMIT, QUEUED_ASK_EVERY))
+    }
+}
+
+/// A wicket deploy should cost a job a minute at most (mf-hg1.3).
+#[cfg_attr(test, allow(dead_code))]
+const NO_RUN_LIMIT: Duration = Duration::from_secs(60);
+/// Each ask waits up to QUEUED_ASK_WAIT_S itself: a queued spawn's answer is known within seconds.
+#[cfg_attr(test, allow(dead_code))]
+const QUEUED_ASK_EVERY: Duration = Duration::from_secs(5);
+
+/// Whether a box whose spawn's answer named no run (or whose run was listed early) is still
+/// waiting for its no-run deadline: it hasn't fetched its payload, no end or verdict, and its
+/// deadline still stands (mf-hg1.3 review round 2: learning the run cancels nothing until fetch).
+fn no_run_waiting(w: &Watch) -> bool {
+    w.no_run_by.is_some() && !w.started && w.awaits_end() && w.refused.is_none() && w.lost.is_none()
+}
+
+/// Whether a box's run is still unknown: its identity is looked up by name, or its queued spawn
+/// followed, until its run is recorded, even after it fetched its payload (review round 2
+/// finding 1).
+fn identity_unknown(w: &Watch) -> bool {
+    w.run.is_none() && w.awaits_end() && w.refused.is_none() && w.lost.is_none()
+}
+
+/// Whether a queued spawn is still to be followed: until its run is learned or its deadline, even
+/// after the box fetched (review round 2 finding 1).
+fn queued_waiting(w: &Watch) -> bool {
+    w.queued.is_some() && identity_unknown(w)
+}
+
+/// Its spawn's answer named no run and its deadline passed without a fetch (mf-hg1.3 review):
+/// mark it lost with what was last learned about it, so its step revokes its secret and asks
+/// again. Whatever wicket answered by then, one decision is made at the deadline.
+fn expire_no_run(w: &mut Watch, now: Instant) {
+    let spawned = w.start_by.checked_sub(w.start_timeout).unwrap_or(w.start_by);
+    let secs = now.saturating_duration_since(spawned).as_secs();
+    let q = w.queued.take();
+    let miss = w.name_said.take();
+    let why = if let Some(run) = w.run.as_deref() {
+        format!("its box was listed as {run} by wicket's children, but it hasn't fetched its payload in {secs}s")
+    } else {
+        match (q, miss) {
+            (Some(q), Some(m)) => format!("its spawn's answer named no run (queued as {q}, and not answered by then); wicket's children, asked {secs}s after it, {m}"),
+            (Some(q), None) => format!("its spawn's answer named no run (queued as {q}, and not answered by then), and nothing settled it in {secs}s"),
+            (None, Some(m)) => format!("its spawn's answer named no run, and wicket's children, asked {secs}s after it, {m}"),
+            (None, None) => format!("its spawn's answer named no run, and nothing settled it in {secs}s"),
+        }
+    };
+    w.lost = Some(why);
+    w.no_run_by = None;
+}
+
+/// What wicket's children said about one name (mf-hg1.3 review).
+#[derive(Debug, Clone, PartialEq)]
+enum NamedBox {
+    /// It lists a box of that name: its run, and its end message if it already ended.
+    Listed { run: String, ended: Option<String> },
+    /// A whole answer listed no box of that name.
+    Absent,
+    /// The answer couldn't be read as a whole list, so it proves nothing about the name.
+    Unreadable(String),
+}
+
+/// What a lookup by name found (`named`, from probe_state) for the boxes it was about: a box
+/// wicket lists takes its run (and its end, if already ended); a whole answer without it records
+/// the miss for the deadline; an answer that couldn't be read is recorded as such and proves
+/// nothing before the deadline. How many watches changed (adopted or ended).
+fn apply_named<'a>(watches: impl Iterator<Item = &'a mut Watch>, named: &HashMap<String, NamedBox>, now: Instant) -> usize {
+    let mut n = 0;
+    for w in watches {
+        if w.run.is_some() {
+            continue;
+        }
+        let Some(name) = w.name.clone() else { continue };
+        let Some(found) = named.get(&name) else { continue };
+        // A late answer doesn't decide a box past its deadline: its step asks again.
+        if no_run_waiting(w) && now >= w.no_run_by.unwrap() {
+            continue;
+        }
+        let spawned = w.start_by.checked_sub(w.start_timeout).unwrap_or(w.start_by);
+        let secs = now.saturating_duration_since(spawned).as_secs();
+        match found {
+            NamedBox::Listed { run, ended } => {
+                let mut f = w.log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("microforge: its {} box's spawn answer named no run; wicket's children list {name} as {run} ({secs}s after the spawn): watching that run (mf-hg1.3)\n", if w.job_box { "job" } else { "fetch" }));
+                drop(f);
+                w.learned_run(run.clone());
+                if let Some(m) = ended
+                    && !ended_filed(run)
+                {
+                    file_ended(m);
+                }
+                n += 1;
+            }
+            NamedBox::Absent => {
+                w.name_said = Some(format!("list no box {name}"));
+            }
+            NamedBox::Unreadable(why) => {
+                w.name_said = Some(format!("couldn't be read: {why}"));
+            }
+        }
+    }
+    n
+}
+
+/// The request id in an answer of wicket's node that queued a call while its control host was
+/// away (mf-hg1.3): "queued: spawn needs approval, and wicket's control host is unreachable from
+/// your node. It is made as q-… when the control host is back; call await_grant with request_id
+/// q-… to follow it." (wicket-node's queue_call, read at c2e529c).
+fn queued_request(said: &str) -> Option<String> {
+    if !said.trim_start().starts_with("queued") && !said.contains("await_grant") {
+        return None;
+    }
+    let mut rest = said;
+    while let Some(i) = rest.find("q-") {
+        let before = rest[..i].chars().last();
+        let id: String = rest[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        if before.is_none_or(|c| !c.is_ascii_alphanumeric()) && id.len() > 2 {
+            return Some(id);
+        }
+        rest = &rest[i + 2..];
+    }
+    None
+}
+
+/// How long one await_grant waits for a queued spawn's answer: short, as each is asked from the
+/// ticker, which watches every box.
+const QUEUED_ASK_WAIT_S: u64 = if cfg!(test) { 1 } else { 5 };
+
+/// What became of a queued spawn, from await_grant's answer `said` (mf-hg1.3).
+#[derive(Debug, PartialEq)]
+enum Queued {
+    /// wicket made it and started the box: its run.
+    Started(String),
+    /// wicket made it and had no room: the refusal, for the job's place in line.
+    NoRoom(String),
+    /// Not answered yet.
+    Pending,
+    /// wicket made it, or gave it up, and no box came of it: why.
+    Gone(String),
+    /// Decided, with no run named: what wicket's children list under its name settles it.
+    Unknown,
+}
+
+/// wicket-node's await_grant answers about a queued spawn (nodegw.rs at f7bb46f4): "<q> was made
+/// when the control host came back: <the spawn's own answer>", with that answer's isError (a
+/// refusal for room is an error); "pending: <q> is queued on your node, ..." while it waits; and
+/// "no request <q> for this run" (an error) for one it doesn't know, which the lookup by name
+/// settles. `is_error`: wicket's isError.
+fn queued_said(said: &str, is_error: bool) -> Queued {
+    const MADE: &str = "when the control host came back: ";
+    if let Some(i) = said.find(MADE) {
+        let answer = said[i + MADE.len()..].trim();
+        return match (is_error, first_run_id(answer)) {
+            (false, Some(run)) => Queued::Started(run),
+            (false, None) => Queued::Unknown,
+            (true, _) if no_room(answer) => Queued::NoRoom(answer.to_string()),
+            (true, _) => Queued::Gone(answer.chars().take(400).collect()),
+        };
+    }
+    if said.trim_start().starts_with("pending") {
+        return Queued::Pending;
+    }
+    Queued::Unknown
+}
+
+/// Asks wicket what came of a queued spawn `q`, and applies it to its watch `w` (mf-hg1.3): a run
+/// to watch, a refusal for room, lost (asked again), or still waiting, till the no-run limit's
+/// lookup by name decides. Err from wicket proves nothing.
+fn follow_queued(w: &mut Watch, said: Result<String>, now: Instant) {
+    let Some(q) = w.queued.clone() else { return };
+    if !queued_waiting(w) || w.no_run_by.is_some_and(|d| now >= d) {
+        return;
+    }
+    let spawned = w.start_by.checked_sub(w.start_timeout).unwrap_or(w.start_by);
+    let secs = now.saturating_duration_since(spawned).as_secs();
+    // An answer with isError comes as an Err of call()'s, "gateway await_grant: <its text>"; any
+    // other Err (wicket not reached) says nothing.
+    let what = match &said {
+        Ok(s) => queued_said(s, false),
+        Err(e) => match format!("{e:#}").split_once("gateway await_grant: ") {
+            Some((_, text)) => queued_said(text, true),
+            None => Queued::Pending,
+        },
+    };
+    let say = |line: String| {
+        let mut f = w.log.lock().unwrap();
+        append_log_best_effort(&mut f, &format!("microforge: {line}\n"));
+    };
+    match what {
+        Queued::Started(run) => {
+            say(format!("wicket made its queued spawn {q} once its control host was back: {run} ({secs}s after the spawn), watched from here"));
+            w.learned_run(run);
+        }
+        Queued::NoRoom(why) => {
+            say(format!("wicket made its queued spawn {q} once its control host was back and had no room ({secs}s after the spawn): it takes its place in line again"));
+            w.refused = Some(why);
+            w.queued = None;
+            w.no_run_by = None;
+        }
+        Queued::Gone(why) => {
+            w.lost = Some(format!("wicket's queued spawn {q} came to no box ({secs}s after the spawn): {why}"));
+            w.queued = None;
+            w.no_run_by = None;
+        }
+        Queued::Unknown => {
+            say(format!("wicket's answer about its queued spawn {q} names no run: its box is looked for by name"));
+            w.queued = None;
+        }
+        Queued::Pending => {}
+    }
+}
+
+/// Asks wicket's await_grant about queued spawn `q`, within `budget` (its box's no-run deadline;
+/// mf-hg1.3 review): no call outlasts the time left.
+fn ask_queued(gateway: &str, q: &str, budget: Duration) -> Result<String> {
+    if budget <= Duration::from_millis(1) {
+        return Err(anyhow::anyhow!("gateway await_grant: no time left before the box's deadline"));
+    }
+    let left = budget.saturating_sub(Duration::from_millis(5)).max(Duration::from_millis(1));
+    let wait_s = left.as_secs().clamp(1, QUEUED_ASK_WAIT_S);
+    call(gateway, "await_grant", json!({ "request_id": q, "timeout_seconds": wait_s }), left)
 }
 
 /// Records a job box's start attempt (mf-pxkb, for mf-pg06.17): what `t` came to, how mf learned
@@ -4001,6 +4847,7 @@ fn record_attempt(record: Option<&BoxRecord>, w: &Watch, t: &Try, node: Option<S
         Try::Ended(_) => ("ended", from_wicket()),
         Try::NoRoom(_) => ("no-room", from_wicket()),
         Try::Capped(..) => ("capped", "wait"),
+        Try::Lost(..) => ("lost", "state"),
     };
     let a = crate::store::StartAttempt {
         repo: rec.job.repo.clone(),
@@ -4080,10 +4927,12 @@ fn keep_attempt(rec: &BoxRecord, a: &crate::store::StartAttempt) {
     }
 }
 
-/// Waits on this thread for a started box to be over (a fetch box's, a canary's).
+/// Waits on this thread for a started box to be over (a fetch box's, a canary's). Its no-run
+/// deadline bounds every call it makes (mf-hg1.3 review): lookups, queued follows and reading ends.
 fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
     let probe = probe_times(&r.gateway);
     let mut probed: Option<Instant> = None;
+    let mut queued_asked: Option<Instant> = None;
     let job_box = w.job_box;
     let mut on_started = || {
         if job_box {
@@ -4094,20 +4943,65 @@ fn watch_here(r: &SpawnRunner, feed: &Feed, w: &mut Watch) -> Try {
         if let Some(t) = step(w, feed, Instant::now(), &mut on_started) {
             return t;
         }
-        // Its run's state, when it hasn't fetched its payload a while after its spawn (mf-pxkb).
         let now = Instant::now();
-        if let Some((after, every)) = probe
-            && probe_due(w, now, after)
-            && probed.is_none_or(|t| now.saturating_duration_since(t) >= every)
+        let no_run = no_run_times(&r.gateway);
+        let (_, ask_every) = no_run.unwrap_or((NO_RUN_LIMIT, QUEUED_ASK_EVERY));
+        // A queued spawn is followed by its request id until its run is learned, even after the
+        // box fetched (finding 1), with what time is left before the deadline if one still stands.
+        if queued_waiting(w)
+            && let Some(q) = w.queued.clone()
+            && queued_asked.is_none_or(|t| now.saturating_duration_since(t) >= ask_every)
         {
-            probed = Some(now);
-            if let Err(e) = probe_ends(&r.gateway, &w.run.clone().into_iter().collect::<Vec<_>>()) {
-                eprintln!("mf ci: asking the gateway for the state of box {} (it still ends by its message, status or start wait): {e:#}", w.run.as_deref().unwrap_or_default());
+            queued_asked = Some(now);
+            let deadline = w.no_run_by;
+            let left = deadline.map_or(Duration::from_secs(QUEUED_ASK_WAIT_S + 1), |d| d.saturating_duration_since(now));
+            if left > Duration::from_millis(10) {
+                let said = ask_queued(&r.gateway, &q, left);
+                let done = Instant::now();
+                if deadline.is_none_or(|d| done < d) {
+                    follow_queued(w, said, done);
+                }
+            }
+        }
+        let now = Instant::now();
+        // Its run's state, when it hasn't fetched its payload a while after its spawn (mf-pxkb),
+        // or its name, before its no-run deadline (mf-hg1.3 review), in one children call.
+        let run_due = probe.is_some_and(|(after, every)| {
+            probe_due(w, now, after) && probed.is_none_or(|t| now.saturating_duration_since(t) >= every)
+        });
+        let name_due = identity_unknown(w)
+            && w.name.is_some()
+            && w.no_run_by.is_none_or(|d| now < d)
+            && probed.is_none_or(|t| now.saturating_duration_since(t) >= ask_every);
+        if run_due || name_due {
+            let left = if name_due { w.no_run_by.map_or(children_call_timeout(&r.gateway), |d| d.saturating_duration_since(now)) } else { children_call_timeout(&r.gateway) };
+            if left > Duration::from_millis(10) {
+                probed = Some(now);
+                let runs: Vec<String> = if run_due { w.run.clone().into_iter().collect() } else { vec![] };
+                let names: Vec<String> = if name_due { w.name.clone().into_iter().collect() } else { vec![] };
+                let timeout = children_call_timeout(&r.gateway).min(left).saturating_sub(Duration::from_millis(5)).max(Duration::from_millis(1));
+                match probe_state(&r.gateway, &runs, &names, timeout) {
+                    Ok((_, named)) => {
+                        apply_named(std::iter::once(&mut *w), &named, Instant::now());
+                    }
+                    Err(e) => eprintln!("mf ci: asking the gateway for the state of box {} (it still ends by its message, status or start wait): {e:#}", w.run.as_deref().or(w.name.as_deref()).unwrap_or_default()),
+                }
             }
         }
         if w.awaits_end() {
-            if read_ends(&r.gateway, w.run.as_deref().unwrap_or("its box")).is_err() {
-                std::thread::sleep(Duration::from_secs(2));
+            let budget = no_run_waiting(w).then(|| w.no_run_by.unwrap().saturating_duration_since(Instant::now()));
+            if budget.is_some_and(|b| b <= Duration::from_millis(1)) {
+                continue;
+            }
+            if read_ends(&r.gateway, w.run.as_deref().unwrap_or("its box"), budget).is_err() {
+                // Never past its deadline: its next step decides it.
+                let pause = match no_run_waiting(w) {
+                    true => Duration::from_secs(2).min(w.no_run_by.unwrap().saturating_duration_since(Instant::now())),
+                    false => Duration::from_secs(2),
+                };
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
             }
         } else {
             std::thread::sleep(Duration::from_millis(200));
@@ -4127,7 +5021,14 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     let deadline = Instant::now() + limit;
     let kind = box_kind(child);
     let box_timeout = timeout + Duration::from_secs(60);
-    let mut args = spawn_args(&r.gateway, feed.port, child, secret, box_timeout);
+    // This spawn's own name and secret (mf-hg1.3): a spawn whose answer names no run is looked up
+    // in wicket's children by its name, and one asked again after it gets the next generation's.
+    // A GitHub box (mf-200p) keeps its own name: its queued answer is mf-200p's (its job runs here),
+    // and it is never looked up by name.
+    let (box_secret, id) = feed.current_box(secret);
+    let name = if child.zone.is_some() { child.name.to_string() } else { spawn_name(child.name, &id) };
+    let mut args = spawn_args(&r.gateway, feed.port, child, &box_secret, box_timeout);
+    args["name"] = json!(name);
     let asked: Vec<Warm> = child.warm.to_vec();
     let said = loop {
         match call(&r.gateway, "spawn", args.clone(), SPAWN_CALL_TIMEOUT) {
@@ -4175,18 +5076,22 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         }
     };
     seat.started();
+    let spawned_at = Instant::now();
+    let spawned_unix = chrono::Utc::now().timestamp();
     let run = first_run_id(&said);
-    if let (Some(rec), Some(id)) = (record, run.as_deref()) {
-        rec.spawned(secret, id);
+    if let Some(rec) = record {
+        // Under the secret its box uses, with '' while no run is known: a restart adopting it
+        // makes its slot under that, or finds it by name (mf-hg1.3 review round 2).
+        rec.spawned(feed, &box_secret, run.as_deref().unwrap_or(""), Some(&name), spawned_unix);
         #[cfg(test)]
-        if tests::crash_after_spawn(&rec.job.sha) {
+        if run.is_some() && tests::crash_after_spawn(&rec.job.sha) {
             panic!("test: the server stops after its box's spawn");
         }
     }
     if child.job_box {
         feed.set_warm(secret, &asked, child.warm);
         let line = warm_report(&asked, child.warm, &said);
-        eprintln!("mf ci: job box {}: {}", child.name, line.replace('\n', " | "));
+        eprintln!("mf ci: job box {name}: {}", line.replace('\n', " | "));
         let mut f = log.lock().unwrap();
         append_log_best_effort(&mut f, &format!("{line}\n"));
     }
@@ -4196,9 +5101,42 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         let mut f = log.lock().unwrap();
         let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
         append_log_best_effort(&mut f, &format!("microforge: got room for its {kind} box at {} after waiting {}s: {kind} box {}{on}\n", crate::base::now(), room_since.elapsed().as_secs(), run.as_deref().unwrap_or("(no run id in the answer)")));
+        // What wicket said, when it named no run (mf-hg1.3: seven spawns in one second of a
+        // wicket deploy were answered so, and nothing kept the answer). Its secrets left out.
+        if run.is_none() {
+            append_log_best_effort(&mut f, &format!("microforge: wicket's answer to the spawn of {name}, which names no run: {}\n", answer_excerpt(&said, &[secret, &box_secret])));
+        }
     }
+    // An answer naming no run (mf-hg1.3): a spawn wicket's node queued while its control host was
+    // away is followed by its request id; any other is looked up by name in wicket's children.
+    let queued = run.is_none().then(|| queued_request(&said)).flatten();
+    let pending = run.is_none().then(|| seat.label.clone()).flatten();
+    if let Some((repo, n, job)) = &pending {
+        let said = match &queued {
+            Some(q) => format!("wicket queued its box's spawn while its control host was away ({q}); mf follows it"),
+            None => format!("wicket answered its box's spawn without a run; mf looks for {name} among wicket's boxes"),
+        };
+        crate::ci_line::set_pending(repo, *n, job, Some(&said));
+    }
+    if run.is_none() {
+        let how = match &queued {
+            Some(q) => format!("queued as {q} by wicket's node"),
+            None => "no run in the answer".to_string(),
+        };
+        record_spawn_attempt(record, "no-run", &format!("{how}: {}", answer_excerpt(&said, &[secret, &box_secret])));
+    }
+    let deadline_no_run = run.is_none().then(|| Instant::now() + no_run_times(&r.gateway).map_or(NO_RUN_LIMIT, |(limit, _)| limit));
     Ok(Asked::Running(Watch {
         secret: secret.to_string(),
+        box_secret: box_secret.clone(),
+        record: record.cloned(),
+        name: child.zone.is_none().then_some(name),
+        lost: None,
+        queued,
+        refused: None,
+        no_run_by: deadline_no_run,
+        name_said: None,
+        pending,
         run,
         log: Arc::clone(log),
         job_box: child.job_box,
@@ -4209,21 +5147,57 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         start_said: false,
         ended_at: None,
         started: false,
-        spawned: Some(Instant::now()),
+        spawned: Some(spawned_at),
+        spawned_unix,
     }))
 }
 
-/// The children wicket says this run still has, by run id: true while a box runs, false once it
-/// has ended (with its exit). A run wicket doesn't name has ended (or was never its child).
-pub fn children_running(r: &SpawnRunner) -> Result<HashMap<String, bool>> {
-    let said = call(&r.gateway, "children", json!({}), Duration::from_secs(30))?;
-    Ok(parse_children(&said))
+/// Wicket's `children` answer as a restart uses it (mf-hg1.3 review round 2): running by run id,
+/// run by name for records that name both, and whether every record was mappable (only then does
+/// a missing name prove absence).
+#[derive(Debug, Default)]
+pub(crate) struct ChildrenAnswer {
+    pub running: HashMap<String, bool>,
+    pub named: HashMap<String, String>,
+    pub complete: bool,
+}
+
+/// Asks wicket for its children, keeping names and whether the list was complete.
+pub(crate) fn children_state(r: &SpawnRunner) -> Result<ChildrenAnswer> {
+    let said = call(&r.gateway, "children", json!({}), children_call_timeout(&r.gateway))?;
+    let running = parse_children(&said);
+    let (named, complete) = match children_by_name(&said) {
+        Some(ch) => (ch.records.into_iter().map(|(name, run, _)| (name, run)).collect(), ch.complete),
+        None => (HashMap::new(), false),
+    };
+    Ok(ChildrenAnswer { running, named, complete })
+}
+
+
+/// A `children` record's run_finished message, when it says its run ended (mf-pxkb). Only a
+/// record that says it ended counts: one wicket holds for room can show "starting" or "waiting"
+/// for ten minutes and more (mf-kqun).
+fn ended_message_of_child(c: &Value, id: &str) -> Option<String> {
+    let state = c.get("state").or_else(|| c.get("status")).and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+    let named = ["ended_at", "ended_ms", "exit_status"].iter().any(|k| c.get(*k).is_some_and(|x| !x.is_null()));
+    if !(named || matches!(state.as_str(), "ended" | "exited" | "failed" | "finished" | "stopped" | "refused" | "done" | "error")) {
+        return None;
+    }
+    let mut m = json!({ "kind": "run_finished", "run": id, "via": "children" });
+    for k in ["status", "state", "cause", "note", "exit_status", "node", "refused_for_room"] {
+        if let Some(x) = c.get(k).filter(|x| !x.is_null()) {
+            m[k] = x.clone();
+        }
+    }
+    if m.get("status").is_none() {
+        m["status"] = json!(state);
+    }
+    Some(m.to_string())
 }
 
 /// The runs wicket's `children` answer says have ended (mf-pxkb), each with a run_finished made of
 /// its record (status, cause, note, exit_status, node; `via: children`), so that its end is read as
-/// a message's is. Only a record that says it ended counts: one wicket holds for room can show
-/// "starting" or "waiting" for ten minutes and more (mf-kqun), and a run it doesn't name is unknown.
+/// a message's is. Only a record that says it ended counts; a run it doesn't name is unknown.
 fn ended_children(said: &str) -> Vec<(String, String)> {
     let mut out = vec![];
     let Ok(v) = serde_json::from_str::<Value>(said.trim()) else {
@@ -4241,31 +5215,22 @@ fn ended_children(said: &str) -> Vec<(String, String)> {
     let list = v.as_array().cloned().or_else(|| v.get("children").and_then(Value::as_array).cloned()).unwrap_or_default();
     for c in list {
         let Some(id) = ["run", "id", "run_id"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()) else { continue };
-        let state = c.get("state").or_else(|| c.get("status")).and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
-        let named = ["ended_at", "ended_ms", "exit_status"].iter().any(|k| c.get(*k).is_some_and(|x| !x.is_null()));
-        if !(named || matches!(state.as_str(), "ended" | "exited" | "failed" | "finished" | "stopped" | "refused" | "done" | "error")) {
-            continue;
+        if let Some(m) = ended_message_of_child(&c, id) {
+            out.push((id.to_string(), m));
         }
-        let mut m = json!({ "kind": "run_finished", "run": id, "via": "children" });
-        for k in ["status", "state", "cause", "note", "exit_status", "node", "refused_for_room"] {
-            if let Some(x) = c.get(k).filter(|x| !x.is_null()) {
-                m[k] = x.clone();
-            }
-        }
-        if m.get("status").is_none() {
-            m["status"] = json!(state);
-        }
-        out.push((id.to_string(), m.to_string()));
     }
     out
 }
 
-/// Asks wicket for its runs' state and files the end of each of `runs` it says ended, as its
-/// run_finished would be (mf-pxkb): a box that ended before fetching its payload is then known in
-/// a minute, not when mf's own start wait runs out. How many it found ended; Err: wicket didn't
-/// answer, and the box's own wait stands.
-fn probe_ends(gateway: &str, runs: &[String]) -> Result<usize> {
-    let said = call(gateway, "children", json!({}), Duration::from_secs(30))?;
+/// One `children` call for a gateway's boxes (mf-pxkb, mf-hg1.3): files the end of each of `runs`
+/// it says ended, as its run_finished would be (how many: a box that ended before fetching its
+/// payload is then known in a minute, not when mf's own start wait runs out), and looks up each of
+/// `names`, spawns whose answer named no run: its run if listed (with its end if ended), or a miss
+/// only if the answer is a whole list; an answer it can't read proves nothing. `timeout`: no call
+/// outlasts a box's no-run deadline (mf-hg1.3 review). Err: wicket didn't answer, which also
+/// proves nothing either way.
+fn probe_state(gateway: &str, runs: &[String], names: &[String], timeout: Duration) -> Result<(usize, HashMap<String, NamedBox>)> {
+    let said = call(gateway, "children", json!({}), timeout)?;
     let mut n = 0;
     for (id, m) in ended_children(&said) {
         if runs.contains(&id) && !ended_filed(&id) {
@@ -4273,7 +5238,47 @@ fn probe_ends(gateway: &str, runs: &[String]) -> Result<usize> {
             n += 1;
         }
     }
-    Ok(n)
+    let named = match children_by_name(&said) {
+        Some(ch) => names
+            .iter()
+            .map(|name| {
+                let found = match ch.records.iter().find(|(n, _, _)| n == name) {
+                    Some((_, run, ended)) => NamedBox::Listed { run: run.clone(), ended: ended.clone() },
+                    None if ch.complete => NamedBox::Absent,
+                    None => NamedBox::Unreadable("the answer has a record without a name or run".into()),
+                };
+                (name.clone(), found)
+            })
+            .collect(),
+        None => names.iter().map(|name| (name.clone(), NamedBox::Unreadable("the answer wasn't a list of boxes it could read".into()))).collect(),
+    };
+    Ok((n, named))
+}
+
+struct ChildrenByName {
+    records: Vec<(String, String, Option<String>)>,
+    /// Whether every record could be mapped to its box and run: only then is a missing name absent.
+    complete: bool,
+}
+
+/// wicket's children by name (mf-hg1.3): (name, run, end message if ended) for records it can map.
+/// A whole list still maps the records it can, and says whether it was complete; an older wicket's
+/// lines or any other answer is None. (mf-hg1.3 review: a partial answer must not look like absence,
+/// and one it can read shouldn't be discarded whole.)
+fn children_by_name(said: &str) -> Option<ChildrenByName> {
+    let v = serde_json::from_str::<Value>(said.trim()).ok()?;
+    let list = v.as_array().cloned().or_else(|| v.get("children").and_then(Value::as_array).cloned())?;
+    let mut records = vec![];
+    let mut complete = true;
+    for c in list {
+        let name = c.get("name").and_then(Value::as_str);
+        let run = ["run", "id", "run_id"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty());
+        match (name, run) {
+            (Some(name), Some(run)) => records.push((name.to_string(), run.to_string(), ended_message_of_child(&c, run))),
+            _ => complete = false,
+        }
+    }
+    Some(ChildrenByName { records, complete })
 }
 
 /// Whether a run's end is filed and not yet read by its box.
@@ -4345,8 +5350,27 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
     let timeout = Duration::from_secs(b.timeout_s.max(0) as u64);
     let limit = timeout + grace(&r.gateway);
     let deadline = adopted_deadline(b.started, limit, chrono::Utc::now().timestamp(), Instant::now());
+    let record = BoxRecord {
+        job: BoxJob { root: root.to_path_buf(), repo: b.repo.clone(), git_ref: b.git_ref.clone(), sha: b.sha.clone(), run: b.run.max(0) as u64, job: b.job.clone() },
+        job_box: b.job_box,
+        boxdir: std::path::PathBuf::from(&b.dir),
+        log: std::path::PathBuf::from(&b.log),
+        timeout,
+        result: b.result.as_ref().map(std::path::PathBuf::from),
+        out: b.out.as_ref().map(std::path::PathBuf::from),
+        recorded: Arc::new(Mutex::new(vec![b.secret.clone()])),
+    };
     let watch = Watch {
         secret: b.secret.clone(),
+        box_secret: b.secret.clone(),
+        record: Some(record),
+        name: b.name.clone(),
+        lost: None,
+        queued: None,
+        refused: None,
+        no_run_by: None,
+        name_said: None,
+        pending: None,
         run: (!b.run_id.is_empty()).then(|| b.run_id.clone()),
         log,
         job_box: true,
@@ -4357,8 +5381,9 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         start_timeout: r.start_timeout,
         start_said: false,
         ended_at: None,
-        started: true,
+        started: b.fetched,
         spawned: None,
+        spawned_unix: b.started,
     };
     ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), root: root.to_path_buf(), watch, done: Some(done) }));
 }
@@ -4386,11 +5411,11 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
     // Its log may have been partly streamed before the restart: it is asked what mf has, and
     // starts from zero here so a broken stream sends the whole job log again rather than losing
     // its tail. A little duplication is better than a log with a hole in it.
-    feed.slots.lock().unwrap().insert(b.secret.clone(), Slot {
+    feed.slots.lock().unwrap().insert(b.secret.clone(), Slot { generation: 0, current: None, name_id: name_id(),
         payload: Arc::new(payload),
         log: Arc::clone(&log),
         exit: None,
-        fetched: true,
+        fetched: b.fetched,
         result: b.result.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
         out: b.out.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
         node: None,
@@ -4407,7 +5432,8 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
     });
     {
         let mut f = log.lock().unwrap();
-        append_log_best_effort(&mut f, &format!("microforge: adopted its job's box {} after a restart at {}: it is still running\n", b.run_id, crate::base::now()));
+        let id = if b.run_id.is_empty() { b.name.as_deref().unwrap_or("(run unknown)") } else { b.run_id.as_str() };
+        append_log_best_effort(&mut f, &format!("microforge: adopted its job's box {id} after a restart at {}: it is still running\n", crate::base::now()));
     }
     Ok(log)
 }
@@ -4432,3 +5458,5 @@ pub(crate) use tests::{BoxPlan, box_gateway, capacity_gateway, crash_next_spawn,
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod lost_tests;

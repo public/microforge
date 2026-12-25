@@ -3,7 +3,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 fn item(id: u64, class: u8, age: u64, since: Instant) -> Item {
-    Item { id, class, age, since, size: String::new(), reserve: None, blocked_since: None, last: None, no_room: false, prepared: false, label: None, first: 0 }
+    Item { id, class, age, since, size: String::new(), reserve: None, blocked_since: None, last: None, last_at: None, no_room: false, prepared: false, label: None, first: 0 }
 }
 
 fn no_room() -> Answer {
@@ -682,4 +682,23 @@ fn a_list_of_nodes_each_refusing_for_a_lasting_reason_is_told_from_one_with_room
     // Revoked nodes after ";" are no node to wait for; anything but the list is not one.
     assert!(l(&n(&format!("{ca}; node build10 is revoked"))));
     assert!(!l("gateway spawn: no room on this node for the box"));
+}
+
+
+#[test]
+fn a_new_refusal_advances_when_it_was_asked() {
+    // mf-hg1.3 review: the "(asked HH:MM:SSZ)" in a refusal must be the new refusal's time, not
+    // the one before it.
+    let t = Instant::now();
+    let mut o = Order { items: vec![item(1, 0, 1, t)] };
+    o.items[0].last_at = Some(0);
+    o.note(1, "no room on this node", true);
+    let first = o.items[0].last_at.unwrap();
+    assert!(first > 0, "noting a refusal records when it was asked");
+    o.items[0].last_at = Some(first - 60);
+    o.note(1, "no room on this node again", true);
+    let second = o.items[0].last_at.unwrap();
+    assert!(second > first - 60, "a new refusal takes the new time");
+    assert_eq!(asked_at(first), chrono::DateTime::from_timestamp(first, 0).map(|t| t.format("%H:%M:%SZ").to_string()).unwrap_or_default());
+    assert_eq!(o.items[0].last.as_deref(), Some("no room on this node again"));
 }

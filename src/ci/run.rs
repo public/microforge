@@ -983,7 +983,17 @@ pub(super) fn mark_box_started(n: &mut CiNote, i: usize) -> bool {
 /// While a run is queued, its summary says where its first job stands in the line ("3rd in line:
 /// needs 4 CPUs, 4 GB; ...") and the last refusal in words (mf-8o9.2, mf-8h24). True when the note changed.
 pub(super) fn say_place(n: &mut CiNote, repo: &str, run: u64, local: Option<&str>) -> bool {
-    let Some((place, size, last)) = crate::ci_line::waiting_for(repo, run) else { return false };
+    let Some((place, size, last)) = crate::ci_line::waiting_for(repo, run) else {
+        // Out of the line with a spawn wicket answered without a run (mf-hg1.3): that, not the
+        // place and refusal from before the ask, which the summary would otherwise keep.
+        let Some((said, at)) = crate::ci_line::pending(repo, run) else { return false };
+        let text = format!("{said} (asked {})", crate::ci_line::asked_at(at));
+        if n.summary.as_deref() == Some(text.as_str()) {
+            return false;
+        }
+        n.summary = Some(text);
+        return true;
+    };
     let ord = match (place % 100, place % 10) {
         (11..=13, _) => "th",
         (_, 1) => "st",
@@ -992,7 +1002,7 @@ pub(super) fn say_place(n: &mut CiNote, repo: &str, run: u64, local: Option<&str
         _ => "th",
     };
     let text = match last {
-        Some(l) => format!("{place}{ord} in line: {}; {}", crate::ci_line::words::needs(&size), crate::ci_line::words::refusal(&l, local).chars().take(300).collect::<String>()),
+        Some((l, at)) => format!("{place}{ord} in line: {}; {} (asked {})", crate::ci_line::words::needs(&size), crate::ci_line::words::refusal(&l, local).chars().take(300).collect::<String>(), crate::ci_line::asked_at(at)),
         None => format!("{place}{ord} in line: {}", crate::ci_line::words::needs(&size)),
     };
     if n.summary.as_deref() == Some(text.as_str()) {
