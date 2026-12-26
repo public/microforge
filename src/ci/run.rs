@@ -103,7 +103,7 @@ impl Machine {
             }
             if let Some(why) = &gate.stopped {
                 n.jobs[i].status = "skipped".into();
-                n.jobs[i].summary = Some(why.clone());
+                n.jobs[i].summary = Some(pj.summed_up(why.clone()));
                 self.started[i] = true;
                 step.dirty = true;
                 continue;
@@ -112,7 +112,7 @@ impl Machine {
             let states: Vec<(String, Option<String>)> = if shape.builds_alongside[i] { vec![] } else { pj.needs.iter().map(|x| (x.clone(), need(x))).collect() };
             if let Some((x, _)) = states.iter().find(|(_, st)| !matches!(st.as_deref(), Some("pass") | Some("queued") | Some("running"))) {
                 n.jobs[i].status = "skipped".into();
-                n.jobs[i].summary = Some(format!("needs {x}, which did not pass"));
+                n.jobs[i].summary = Some(pj.summed_up(format!("needs {x}, which did not pass")));
                 self.started[i] = true;
                 step.dirty = true;
                 continue;
@@ -130,7 +130,7 @@ impl Machine {
                     }
                     Ready::Never(why) => {
                         n.jobs[i].status = "error".into();
-                        n.jobs[i].summary = Some(why);
+                        n.jobs[i].summary = Some(pj.summed_up(why));
                         self.started[i] = true;
                         step.dirty = true;
                         continue;
@@ -151,7 +151,7 @@ impl Machine {
             for i in 0..shape.plan.len() {
                 if !self.started[i] {
                     n.jobs[i].status = "skipped".into();
-                    n.jobs[i].summary = Some("its needs never ran".into());
+                    n.jobs[i].summary = Some(shape.plan[i].summed_up("its needs never ran".into()));
                     step.dirty = true;
                 }
             }
@@ -604,7 +604,7 @@ impl Run {
             let JobVerdict { status, summary, steps, mf_setup, infra, warnings, facts, cause } = v;
             n.jobs[i].status = status.into();
             n.jobs[i].cause = cause.map(str::to_string);
-            n.jobs[i].summary = Some(summary);
+            n.jobs[i].summary = Some(self.plan[i].summed_up(summary));
             n.jobs[i].steps = steps;
             n.jobs[i].mf_setup = mf_setup.then_some(true);
             n.jobs[i].infra = infra.map(String::from);

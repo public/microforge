@@ -751,7 +751,10 @@ git config --global credential.https://home1.local:20000.helper \
   (mf-spl.6; `mf merge` records main before in `refs/mf/base/<sha>`): a branch that changes
   what a job builds or signs takes effect from the next merge, never its own. A publishing job
   main didn't have before publishes nothing that time, and nor does a commit merged before mf
-  kept that record (except a repo's first). A publishing job on main builds alongside the
+  kept that record (except a repo's first). A scheduled run is held to what main's same
+  workflows ran on a schedule before (by file name, so a new cron changes nothing): a job that
+  gets its schedule in the merge publishes nothing from it until a later one. A job whose
+  publish block was taken away this way says why at the end of its summary (`mf ci status`). A publishing job on main builds alongside the
   run's gating jobs instead of waiting for its `needs`: its `needs` on main only gate when its
   files are released, never its build, so a job that reads data produced by a `needs` job must
   not rely on that ordering on main. Its files wait until every gating job

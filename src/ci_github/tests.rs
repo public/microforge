@@ -160,6 +160,7 @@ fn setup_with(config: &str) -> T {
         publish: None,
         warm: None,
         notice: None,
+        unpublished: None,
     };
     let log = f.d.path().join("job.log");
     T { f, job, main, queue: vec![], log }

@@ -4,7 +4,7 @@
 use super::*;
 
 fn pj(id: &str, needs: &[&str]) -> PlannedJob {
-    PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: needs.iter().map(|s| s.to_string()).collect(), env: Default::default(), timeout_minutes: None, continue_on_error: false, publish: None, warm: None, steps: vec![], notice: None }
+    PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: needs.iter().map(|s| s.to_string()).collect(), env: Default::default(), timeout_minutes: None, continue_on_error: false, publish: None, warm: None, steps: vec![], notice: None, unpublished: None }
 }
 
 fn note(plan: &[PlannedJob]) -> CiNote {

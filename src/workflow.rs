@@ -334,6 +334,20 @@ pub struct PlannedJob {
     pub warm: Option<Vec<WarmDir>>,
     /// What mf says at the top of the job's log: why it runs as it does (mf-spl.6).
     pub notice: Option<String>,
+    /// Why mf took its publish block away (mf-spl.6): the job's summary ends with it.
+    pub unpublished: Option<String>,
+}
+
+impl PlannedJob {
+    /// `summary`, the job's end in its note, and that it publishes nothing where mf took its
+    /// publish block away, so the run says it, not only the log (mf-k72x). After the verdict's own
+    /// words: readers of a summary match how it begins, or a part of it.
+    pub fn summed_up(&self, summary: String) -> String {
+        match &self.unpublished {
+            Some(why) => format!("{summary}; publishes nothing: {why}"),
+            None => summary,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -460,6 +474,7 @@ pub fn plan_for(files: &[(String, String)], branch: &str, trigger: Trigger) -> R
                     Some(w) => Some(check_warm(w).with_context(|| format!("{DIR}/{stem}.yml: job {id:?}: warm"))?),
                 },
                 notice: None,
+                unpublished: None,
                 steps: j
                     .steps
                     .iter()

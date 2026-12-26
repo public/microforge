@@ -567,7 +567,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
         Err(e) => return fail_early(&mut note, format!("{e:#}")),
     };
     if job.git_ref == MAIN {
-        publish_from_main_before(&repo, &job.sha, &mut plan);
+        publish_from_main_before(&repo, &job.sha, trigger, &mut plan);
     }
     if let Some(j) = plan.iter().find(|j| !settings.profiles.contains_key(&j.runs_on)) {
         return fail_early(&mut note, format!("job {}: runs-on {:?} is not a runner profile on this server", j.id, j.runs_on));
@@ -3761,6 +3761,102 @@ mod tests {
         store
     }
 
+    /// mf-k72x: a job only a schedule runs, which main already had, publishes from its scheduled run.
+    #[test]
+    fn a_schedule_only_publisher_that_main_had_publishes_from_its_scheduled_run() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let flow = "on:\n  schedule:\n    - cron: '0 3 * * *'\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: nightly-report\n      version: ${MF_SHA}\n      files: [out]\n";
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/nightly.yml", flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        let job = Job { pushed_by: "schedule".into(), scheduled: vec!["nightly".into()], ..push_job(MAIN, &sha) };
+        run_commit(&f.forge, &job, None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert!(f.forge.package_version("r", "nightly-report", &sha).is_ok(), "{n:?}");
+    }
+
+    /// mf-k72x: a scheduled run is held to what main's same schedules planned before the merge,
+    /// no less strictly than a push's run to what a push did.
+    #[test]
+    fn a_scheduled_publisher_is_held_to_what_its_schedule_planned_before_the_merge() {
+        let f = crate::testfx::fx();
+        const NIGHTLY: &str = "schedule: [{cron: '0 3 * * *'}]";
+        const PUSH: &str = "push: {branches: [main]}";
+        let flow = |on: &str, runs_on: &str, step: &str, publish: &str| format!("on: {{{on}}}\njobs:\n  b:\n    runs-on: {runs_on}\n    steps:\n      - run: {step}\n{publish}");
+        let block = |package: &str, sign: &str| format!("    publish:\n      package: {package}\n      version: v\n      files: [a]\n      sign: [{sign}]\n");
+        let was = flow(NIGHTLY, "default", "echo one", &block("report", ""));
+        let case = std::cell::Cell::new(0);
+        // The plan of a commit that changed the workflow from `before` to `after`.
+        let planned = |before: &str, after: &str, scheduled: bool| {
+            case.set(case.get() + 1);
+            // (The comments make each commit change the file.)
+            let base = f.commit_file("main", Some("main"), ".mf/workflows/n.yml", &format!("{before}# before {}\n", case.get()));
+            let sha = f.commit_file("main", None, ".mf/workflows/n.yml", &format!("{after}# after {}\n", case.get()));
+            git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &base, git::ZERO, "test").unwrap();
+            let fired = vec!["n".to_string()];
+            let trigger = if scheduled { workflow::Trigger::Schedule(&fired) } else { workflow::Trigger::Push };
+            let mut p = workflow::plan_for(&workflow_files(&f.bare, &sha).unwrap(), "main", trigger).unwrap();
+            publish_from_main_before(&f.bare, &sha, trigger, &mut p);
+            p.remove(0)
+        };
+        let package = |j: &PlannedJob| j.publish.as_ref().map(|p| (p.package.clone(), p.sign.clone()));
+        let report = Some(("report".to_string(), vec![]));
+        // Unchanged, or only its cron string changed: it publishes.
+        for after in [was.clone(), was.replace("0 3 * * *", "30 4 * * *")] {
+            let j = planned(&was, &after, true);
+            assert_eq!((package(&j), &j.unpublished), (report.clone(), &None), "{after}");
+        }
+        // Its publish block, what it signs or where it runs changed: main before's job, whole.
+        for after in [
+            flow(NIGHTLY, "default", "echo one", &block("other", "")),
+            flow(NIGHTLY, "default", "echo one", &block("report", "a")),
+            flow(NIGHTLY, "host", "echo one", &block("report", "")),
+            flow(NIGHTLY, "default", "echo two", &block("report", "")),
+        ] {
+            let j = planned(&was, &after, true);
+            assert_eq!((package(&j), j.runs_on.as_str(), j.steps[0].run.as_str(), &j.unpublished), (report.clone(), "default", "echo one", &None), "{after}");
+        }
+        // Main before's schedule didn't plan it as a publisher: it was a push's only, gets its
+        // schedule in this merge; or it published nothing then.
+        for before in [flow(PUSH, "default", "echo one", &block("report", "")), flow(NIGHTLY, "default", "echo one", "")] {
+            let j = planned(&before, &was, true);
+            assert!(j.publish.is_none() && j.unpublished.as_deref().unwrap().contains("had no such scheduled publishing job"), "{before}: {j:?}");
+        }
+        // Main before's workflows can't be read: nothing is published.
+        let j = planned("jobs: [", &was, true);
+        assert!(j.publish.is_none() && j.unpublished.as_deref().unwrap().contains("can't be read"), "{j:?}");
+        // A push's run reads a push's plan, as before.
+        let both = format!("{PUSH}, {NIGHTLY}");
+        let pushed = flow(PUSH, "default", "echo one", &block("report", ""));
+        let j = planned(&pushed, &flow(&both, "default", "echo one", &block("report", "")), false);
+        assert_eq!(package(&j), report);
+        let j = planned(&was, &pushed, false);
+        assert!(j.publish.is_none() && j.unpublished.as_deref().unwrap().contains("had no such publishing job"), "{j:?}");
+    }
+
+    /// mf-k72x: a publish mf took away shows in the job's summary, however the job ended.
+    #[test]
+    fn a_job_whose_publish_block_was_taken_away_says_so_in_its_summary() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let publish = "    publish:\n      package: nightly-report\n      version: ${MF_SHA}\n      files: [out]\n";
+        let flow = format!("on:\n  schedule: [{{cron: '0 3 * * *'}}]\njobs:\n  good:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n{publish}  bad:\n    runs-on: default\n    steps:\n      - run: exit 3\n{publish}  after:\n    runs-on: default\n    needs: bad\n    steps:\n      - run: 'true'\n{publish}");
+        let before = f.commit_file("main", Some("main"), "older", "x");
+        let sha = f.commit_file("main", None, ".mf/workflows/nightly.yml", &flow);
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        let job = Job { pushed_by: "schedule".into(), scheduled: vec!["nightly".into()], ..push_job(MAIN, &sha) };
+        run_commit(&f.forge, &job, None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        let why = format!("; publishes nothing: main before this merge ({}) had no such scheduled publishing job", &before[..12]);
+        let said = |name: &str| n.jobs.iter().find(|j| j.job == name).and_then(|j| j.summary.clone()).unwrap();
+        assert_eq!(said("nightly/good"), format!("exit 0{why}"), "{n:?}");
+        assert_eq!(said("nightly/bad"), format!("exit 3{why}"), "{n:?}");
+        assert_eq!(said("nightly/after"), format!("needs nightly/bad, which did not pass{why}"), "{n:?}");
+        assert!(f.forge.package_version("r", "nightly-report", &sha).is_err(), "{n:?}");
+    }
+
     /// Publishes `out` and `out2`, both signed, as run `run` of `sha`.
     fn publish_two(f: &crate::testfx::Fx, run: u64, sha: &str) -> Result<()> {
         publish_two_as(f, "build/build", run, sha)
@@ -5118,7 +5214,7 @@ mod tests {
         };
         let plan_of = |sha: &str| {
             let mut p = workflow::plan(&workflow_files(&repo, sha).unwrap(), "main").unwrap();
-            publish_from_main_before(&repo, sha, &mut p);
+            publish_from_main_before(&repo, sha, workflow::Trigger::Push, &mut p);
             p
         };
         // A repo's first commit publishes from its own workflows.
@@ -10017,7 +10113,7 @@ test -z "$(git ls-remote origin)"
     use crate::ci_workers::{REQUEUE_MAX, REQUEUED, adopt_boxes, interrupted, owner_gone, recover, sweep_work, take};
 
     fn job(id: &str) -> PlannedJob {
-        PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, warm: None, steps: vec![], notice: None }
+        PlannedJob { id: id.into(), runs_on: "default".into(), lfs: false, needs: vec![], env: BTreeMap::new(), timeout_minutes: None, continue_on_error: false, publish: None, warm: None, steps: vec![], notice: None, unpublished: None }
     }
 
     #[test]

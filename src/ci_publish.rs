@@ -104,7 +104,7 @@ pub(crate) fn recheck_publishers(forge: &Forge, repo: &Path, job: &Job, prior: &
         }
     };
     // What the run itself will plan: a publish block main didn't have before the merge is not run.
-    publish_from_main_before(repo, &job.sha, &mut plan);
+    publish_from_main_before(repo, &job.sha, workflow::Trigger::Push, &mut plan);
     let on_main = match git::resolve(repo, MAIN).and_then(|m| match m {
         Some(m) => Ok(m == job.sha || git::is_ancestor(repo, &job.sha, &m)?),
         None => Ok(false),
@@ -268,9 +268,11 @@ pub fn base_ref(sha: &str) -> String {
 
 /// On main, a job that publishes (and so may sign) runs as main's workflows had it before this
 /// commit was merged, never as the merged commit says (mf-spl.6): a branch can't change what
-/// gets signed by merging. One main didn't have as a publishing job publishes nothing this time,
-/// and so does every publishing job of a commit mf has no record of main before (one merged by
-/// an older mf), except a repo's first commit.
+/// gets signed by merging. A scheduled run is held to what main's same schedules planned before,
+/// any other run to what a push planned. One main didn't have so as a publishing job publishes
+/// nothing this time, and so does every publishing job of a commit mf has no record of main
+/// before (one merged by an older mf), except a repo's first commit. Each says why in
+/// `unpublished`, which the job's summary shows.
 /// Whether `now` is `was` but publishing a subset of its files, each signed exactly as before:
 /// trusted, as it can only publish less.
 pub(crate) fn only_narrows(now: &PlannedJob, was: &PlannedJob) -> bool {
@@ -286,7 +288,7 @@ pub(crate) fn only_narrows(now: &PlannedJob, was: &PlannedJob) -> bool {
         && np.sign.iter().all(|s| np.files.contains(s))
 }
 
-pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob]) {
+pub fn publish_from_main_before(repo: &Path, sha: &str, trigger: workflow::Trigger, plan: &mut [PlannedJob]) {
     if !plan.iter().any(|j| j.publish.is_some()) {
         return;
     }
@@ -304,8 +306,13 @@ pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob])
             false
         }
     };
+    // A schedule-only workflow is in no push's plan (mf-k72x).
+    let (planned, such) = match trigger {
+        workflow::Trigger::Schedule(_) => (trigger, "scheduled publishing job"),
+        workflow::Trigger::Push | workflow::Trigger::Queue => (workflow::Trigger::Push, "publishing job"),
+    };
     let before: Option<Vec<PlannedJob>> = match &base {
-        Some(b) => match workflow_files(repo, b).and_then(|f| workflow::plan(&f, "main")) {
+        Some(b) => match workflow_files(repo, b).and_then(|f| workflow::plan_for(&f, "main", planned)) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("mf ci: {}@{}: reading main's workflows before the merge ({b}): {e:#}", repo.display(), &sha[..12.min(sha.len())]);
@@ -330,13 +337,19 @@ pub fn publish_from_main_before(repo: &Path, sha: &str, plan: &mut [PlannedJob])
                 }
                 None => {
                     j.publish = None;
-                    j.notice = Some(format!("microforge: main before this merge ({}) had no publishing job {}: it publishes nothing until a later merge", &b[..12], j.id));
+                    j.notice = Some(format!("microforge: main before this merge ({}) had no {such} {}: it publishes nothing until a later merge", &b[..12], j.id));
+                    j.unpublished = Some(format!("main before this merge ({}) had no such {such}", &b[..12]));
                 }
             },
             _ if root => {}
             _ => {
                 j.publish = None;
                 j.notice = Some("microforge: mf has no record of main before this commit was merged, so this job publishes nothing (mf-spl.6)".into());
+                // Also where there is a record but main's workflows there can't be read.
+                j.unpublished = Some(match &base {
+                    Some(b) => format!("main's workflows before this merge ({}) can't be read", &b[..12]),
+                    None => "mf has no record of main before this merge".into(),
+                });
             }
         }
     }
