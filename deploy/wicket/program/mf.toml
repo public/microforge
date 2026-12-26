@@ -139,14 +139,16 @@ memory = "3g"
 # against 747 s on home1, so mf loses less by moving (footprint loses more: 266 s against 424 s,
 # which is why it stays on `rust`). Both nodes are listed so that, whether wicket reads prefer as an
 # order or as a set, ovh (25 minutes, Wicket 2026-12-10) never comes before home1. 2700 s is
-# 2.8 times mf's n2 run. The limits and reservations are `rust`'s.
+# 2.8 times mf's n2 run. The cpus and reservations are `rust`'s; the memory is more.
 [ci.profile.mf-rust]
 fetch = true
 prefer = ["wicket-n2", "local"]
 timeout_s = 2700
 warm_target = true
 cpus = 4
-memory = "3g"
+# 3g leaves mf's own tests too little room (mf-bo6c): run 11425 passed on home1 but peaked at 2938 of
+# 3072 MiB.
+memory = "4g"
 
 # runs-on: web (mf-xxc; repo ma, a Lit design system). Node and Chromium (CHROME_PATH), no Rust; the
 # fetch box npm-installs each package-lock.json into a cache the job reads offline (npm ci --offline).
