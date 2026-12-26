@@ -770,7 +770,20 @@ git config --global credential.https://home1.local:20000.helper \
   starts nothing, and `mf ci drain --wait` doesn't wait for it (a restarted server goes on with
   it). When the tries run out, or at once for a fault that can't pass by itself (no file matched,
   a bad key), the job is an error, `publish failed: <why>`, the half-made version is removed and
-  `mf ci run main` builds again. A `continue-on-error` job given up on is an error like any other
+  `mf ci run main` builds again. A later run of the commit on main keeps a publishing job's
+  earlier pass only while its package is there: published whole, still held for a publish that
+  is due, or never to be published (a signed one on a server with no `[release]` key).
+  Otherwise, as after a gating job failed and the held files were dropped, the run builds it
+  again and a job needing it waits for it; a job that needed it and passed (a deploy) is not
+  run twice, and main's newer head doesn't supersede a commit that had passed (mf-hvgm). A
+  version someone deleted is not built again until a person runs `mf ci run main` (a scheduled
+  run of its own job publishes it as before); one retention expired is built again only for a
+  job still to run that needs it. A version of that name that CI didn't publish for the commit
+  is never replaced: the job publishing it is an error, and so is one needing it. A package
+  store that can't be read for about a minute makes the run, or the job needing the package, an
+  error: it is not taken for a missing package. A commit that had passed, with nothing else to
+  run, stays passed, and the next run looks again. A run that drops an older run's held files says
+  on that job that it was built, not published. A `continue-on-error` job given up on is an error like any other
   failure of such a job: it doesn't decide the run's verdict, but a job needing its package never
   starts, and the release of the run's held files waits for such a job to end where another job
   needs its package. A scheduled run can't be planned again after a restart: one with only its

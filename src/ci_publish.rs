@@ -3,11 +3,12 @@
 //! the merge (mf-spl.6), and the packages and release names forge and the tags ask about. It
 //! changes with release signing, not with how a run is planned or a job executed.
 
-use crate::base::{CiNote, Error, MAIN};
-use crate::ci::{JobCtx, has_dependent, remove_dir_best_effort, workflow_files};
+use crate::base::{CiNote, Error, JobResult, MAIN};
+use crate::ci::{JobCtx, depends_on, has_dependent, remove_dir_best_effort, workflow_files};
 use crate::ci_worker::{Worker, publish_matches};
 use crate::forge::{Forge, PublishFail};
 use crate::git;
+use crate::hooks::Job;
 use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -18,29 +19,205 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Whether a publishing job's files wait for the run's gating jobs: always when signed (mf-3mx),
 /// and when unsigned unless another planned job needs its package as soon as it passes (mf-1l4,
 /// as mf's own deploy needs mf-main from the run that builds it).
-/// Whether the signed publishers a consumer needs are already usable without waiting for this
-/// run's release: each is kept from an earlier run (status pass, `run` naming another run), or
-/// its package version is already in the store, or it passed in this run with nothing held to
-/// release (it published nothing, e.g. no [release] key). A publisher still queued/running, or
-/// whose files are held for release in this run, is not ready.
-pub(crate) fn signed_publish_ready(forge: &Forge, repo: &str, sha: &str, run: u64, n: &CiNote, plan: &[PlannedJob], publishers: &[usize]) -> bool {
-    publishers.iter().all(|&pi| {
+/// What the store has of one publishing job's package for a commit (mf-hvgm).
+#[derive(Debug)]
+pub(crate) enum Stored {
+    /// CI's, finished, with its signatures.
+    Whole,
+    /// CI's publish of it began and never finished.
+    Unfinished,
+    /// A version of that name that CI didn't publish for this commit: whose it is. Never ours.
+    Foreign(String),
+    Missing,
+    /// The store couldn't be asked: nobody knows.
+    Unreadable(String),
+}
+
+/// One look at the store, which takes no lock and never waits.
+pub(crate) fn stored(forge: &Forge, repo: &str, sha: &str, job: &str, p: &workflow::Publish) -> Stored {
+    let v = match forge.package_version(repo, &p.package, &p.version_for(sha)) {
+        Ok(v) => v,
+        Err(Error::NotFound(_)) => return Stored::Missing,
+        Err(e) => return Stored::Unreadable(format!("{e:?}")),
+    };
+    if v.created_by != crate::ci_worker::CI_PUBLISHER {
+        return Stored::Foreign(format!("uploaded by {}, not by CI", v.created_by));
+    }
+    if let Some(of) = v.commit.as_deref().filter(|c| *c != sha) {
+        return Stored::Foreign(format!("published by CI for commit {}", &of[..12.min(of.len())]));
+    }
+    // One before mf-6k3t may be half-made and not say so: each pattern it signs has a signature.
+    let has = |name: &str| v.files.iter().any(|f| f.name == name);
+    let signed = p.sign.iter().all(|s| {
+        let last = s.rsplit('/').next().unwrap_or(s);
+        v.files.iter().any(|f| workflow::path_match(last, &f.name) && has(&format!("{}.sig", f.name)))
+    });
+    match v.unfinished || !signed || v.job.as_deref().is_some_and(|j| j != job) {
+        true => Stored::Unfinished,
+        false => Stored::Whole,
+    }
+}
+
+/// Why a commit's version that isn't in the store is meant not to be: someone deleted it, or
+/// retention expired it.
+enum Removed {
+    No,
+    Deleted,
+    Expired,
+}
+
+fn removed(forge: &Forge, repo: &str, package: &str, version: &str) -> Result<Removed> {
+    let c = crate::store::open(&forge.root.dir)?;
+    Ok(match () {
+        () if crate::store::deleted_get(&c, repo, package, version)? => Removed::Deleted,
+        () if crate::store::expired_get(&c, repo, package, version)?.is_some() => Removed::Expired,
+        () => Removed::No,
+    })
+}
+
+/// A signing publish on a server with no [release] key publishes nothing, and its job passes.
+fn publishes_nothing(forge: &Forge, p: &workflow::Publish) -> bool {
+    !p.sign.is_empty() && matches!(crate::release::ReleaseConfig::load(&forge.root), Ok(None))
+}
+
+/// The jobs a run keeps from the commit's last note, and what was found of their packages.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    pub(crate) jobs: Vec<JobResult>,
+    /// Why the store couldn't say whether a kept job's package is there: the job stays kept.
+    pub(crate) unread: Vec<String>,
+    /// A publishing job that passed on main isn't kept, as its package is lost: it runs again.
+    pub(crate) lost: bool,
+}
+
+/// A main run keeps a publishing job's pass only if its package is there, or is still owed, or was
+/// never to be (mf-hvgm): a run that failed after the job passed dropped its held files, and a
+/// pass kept from it would publish nothing, ever.
+pub(crate) fn recheck_publishers(forge: &Forge, repo: &Path, job: &Job, prior: &CiNote, kept: &mut Kept) {
+    let short = &job.sha[..12.min(job.sha.len())];
+    let branch_prior = prior.git_ref != MAIN;
+    let mut plan = match workflow_files(repo, &job.sha).and_then(|f| workflow::plan(&f, "main")) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mf ci: {}@{short}: reading publishing workflows: {e:#}", job.repo);
+            return;
+        }
+    };
+    // What the run itself will plan: a publish block main didn't have before the merge is not run.
+    publish_from_main_before(repo, &job.sha, &mut plan);
+    let on_main = match git::resolve(repo, MAIN).and_then(|m| match m {
+        Some(m) => Ok(m == job.sha || git::is_ancestor(repo, &job.sha, &m)?),
+        None => Ok(false),
+    }) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("mf ci: {}@{short}: checking whether it is on main: {e:#}", job.repo);
+            true
+        }
+    };
+    // Files are held until their publish is over. A run that ended otherwise than in a pass, or
+    // whose gating jobs main's head took, is about to drop them (it writes its verdict first).
+    let still_due = !branch_prior && matches!(prior.status.as_str(), "pass" | "running" | "queued" | "pending") && !prior.jobs.iter().any(crate::ci::handed_to_head);
+    let held = held_dir(forge, &job.repo, &job.sha);
+    let mut drop = vec![];
+    let mut expired = vec![];
+    for j in &plan {
+        let Some(p) = &j.publish else { continue };
+        let Some(k) = kept.jobs.iter().find(|k| k.job == j.id) else { continue };
+        if !on_main || publishes_nothing(forge, p) {
+            if branch_prior {
+                drop.push(j.id.clone());
+            }
+            continue;
+        }
+        // Held before the store: a publish lets its files go only once its version is whole.
+        if still_due && held_meta(&held.join(j.id.replace('/', "__"))).is_ok_and(|m| m["run"].as_u64() == k.run) {
+            continue;
+        }
+        let version = p.version_for(&job.sha);
+        let found = match stored(forge, &job.repo, &job.sha, &j.id, p) {
+            Stored::Whole => continue,
+            Stored::Missing => removed(forge, &job.repo, &p.package, &version).map_err(|e| format!("{e:#}")),
+            Stored::Unfinished | Stored::Foreign(_) => Ok(Removed::No),
+            Stored::Unreadable(why) => Err(why),
+        };
+        match found {
+            // Deleted on purpose: no automatic run brings it back.
+            Ok(Removed::Deleted) => {}
+            Ok(Removed::Expired) => expired.push(j.id.clone()),
+            Ok(Removed::No) => {
+                drop.push(j.id.clone());
+                kept.lost |= !branch_prior;
+            }
+            // A branch's pass is never enough for main: publish, which looks again.
+            Err(_) if branch_prior => drop.push(j.id.clone()),
+            Err(why) => {
+                eprintln!("mf ci: {}@{short}: {}: reading whether {} {version} is published: {why}", job.repo, j.id, p.package);
+                kept.unread.push(format!("{} {version}: {why}", p.package));
+            }
+        }
+    }
+    // What retention expired is built again only for a job still to run that needs it.
+    for id in expired {
+        if plan.iter().any(|d| depends_on(&plan, &d.id, &id) && (drop.contains(&d.id) || !kept.jobs.iter().any(|k| k.job == d.id))) {
+            drop.push(id);
+            kept.lost |= !branch_prior;
+        }
+    }
+    kept.jobs.retain(|k| !drop.contains(&k.job));
+}
+
+/// Whether the signed publishers a consumer needs have their packages ready for it.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Ready {
+    Yes,
+    /// Still at work, or their files are held for this run's release.
+    Wait,
+    /// The store couldn't be asked: ask again, for a while.
+    Unreadable(String),
+    /// The package isn't coming: the consumer can't run.
+    Never(String),
+}
+
+pub(crate) fn signed_publish_ready(forge: &Forge, repo: &str, sha: &str, n: &CiNote, plan: &[PlannedJob], publishers: &[usize]) -> Ready {
+    let mut all = Ready::Yes;
+    for &pi in publishers {
         let j = &plan[pi];
-        let Some(p) = &j.publish else { return true };
-        let Some(st) = n.jobs.iter().find(|r| r.job == j.id) else { return false };
+        let Some(p) = &j.publish else { continue };
+        let Some(st) = n.jobs.iter().find(|r| r.job == j.id) else { return Ready::Wait };
         // Held first: files are held until their publish is over, tries and all, and a publisher
         // kept from the run a restart cut off may still have its own to publish (mf-6k3t).
         if held_dir(forge, repo, sha).join(j.id.replace('/', "__")).exists() {
-            return false;
+            all = Ready::Wait;
+            continue;
         }
-        if st.status == "pass" && st.run.is_some_and(|r| r != run) {
-            return true;
+        if publishes_nothing(forge, p) {
+            continue;
         }
-        match forge.package_version(repo, &p.package, &p.version_for(sha)) {
-            Ok(v) => !v.unfinished,
-            Err(_) => st.status == "pass",
+        let version = p.version_for(sha);
+        let what = format!("{} {version}", p.package);
+        let one = match stored(forge, repo, sha, &j.id, p) {
+            Stored::Whole => continue,
+            Stored::Unreadable(why) => Ready::Unreadable(format!("can't read the package store to see whether {what} is published: {why}")),
+            _ if st.status != "pass" => Ready::Wait,
+            // It passed and nothing is held, so no publish of it is to come: waiting wouldn't end.
+            Stored::Unfinished => Ready::Never(format!("{what} isn't published whole by {} and nothing is left to finish it: `mf package delete {} {version}`, then `mf ci run main` builds it again", j.id, p.package)),
+            Stored::Foreign(whose) => Ready::Never(format!("{what} was {whose}")),
+            Stored::Missing => match removed(forge, repo, &p.package, &version) {
+                Ok(Removed::Deleted) => Ready::Never(format!("{what} was deleted: `mf ci run main` builds it again")),
+                Ok(Removed::Expired) => Ready::Never(format!("{what} expired (retention): `mf ci run main` builds it again")),
+                Ok(Removed::No) => Ready::Never(format!("{what} isn't published: `mf ci run main` builds it again")),
+                Err(e) => Ready::Unreadable(format!("can't tell why {what} is missing: {e:#}")),
+            },
+        };
+        match one {
+            Ready::Never(_) => return one,
+            Ready::Unreadable(_) => all = one,
+            _ if all == Ready::Yes => all = one,
+            _ => {}
         }
-    })
+    }
+    all
 }
 
 pub(crate) fn hold_publish(plan: &[PlannedJob], job: &PlannedJob) -> bool {
@@ -472,6 +649,7 @@ pub(crate) fn drop_held(forge: &Forge, repo_name: &str, sha: &str, run: u64, onl
     let dir = held_dir(forge, repo_name, sha);
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
     let worker = crate::forge::InProcess::new(forge);
+    let mut older = vec![];
     for e in entries.flatten() {
         let held = e.path();
         if only.is_some_and(|jobs| !jobs.iter().any(|(j, _)| j.replace('/', "__") == e.file_name().to_string_lossy())) {
@@ -480,15 +658,42 @@ pub(crate) fn drop_held(forge: &Forge, repo_name: &str, sha: &str, run: u64, onl
         if held_meta(&held).is_ok_and(|m| m["run"].as_u64().is_some_and(|r| r > run)) || !remove_half_made(forge, repo_name, sha, &held) {
             continue;
         }
-        if let Ok(m) = held_meta(&held)
-            && let Some(log) = m["log"].as_str()
-            && let Err(e) = worker.append_log(Path::new(log), format!("microforge: publish: {why}: nothing signed or published\n").as_bytes())
-        {
-            eprintln!("mf ci: {repo_name}@{}: logging dropped publish: {e:#}", &sha[..12.min(sha.len())]);
+        if let Ok(m) = held_meta(&held) {
+            let mut line = format!("publish: {why}: nothing signed or published");
+            // An older run's files, which its note still says it built (mf-hvgm).
+            if let (Some(of), Some(package), Some(job)) = (m["run"].as_u64().filter(|r| *r < run), m["publish"]["package"].as_str(), m["job"].as_str()) {
+                line = format!("publish: {why}: run {of}'s {package} was built, not published");
+                eprintln!("mf ci: {repo_name}@{}: {line}", &sha[..12.min(sha.len())]);
+                older.push((of, job.to_string(), format!("built, not published: {why}")));
+            }
+            if let Some(log) = m["log"].as_str()
+                && let Err(e) = worker.append_log(Path::new(log), format!("microforge: {line}\n").as_bytes())
+            {
+                eprintln!("mf ci: {repo_name}@{}: logging dropped publish: {e:#}", &sha[..12.min(sha.len())]);
+            }
         }
         remove_dir_best_effort(&held);
     }
     let _ = std::fs::remove_dir(&dir);
+    drop(_g);
+    if older.is_empty() {
+        return;
+    }
+    let noted = forge.repo(repo_name).and_then(|repo| {
+        forge.update_ci_note(&repo, sha, |n| {
+            let mut changed = false;
+            for (of, job, said) in &older {
+                if let Some(j) = n.jobs.iter_mut().find(|j| &j.job == job && j.run == Some(*of)) {
+                    j.summary = Some(said.clone());
+                    changed = true;
+                }
+            }
+            changed
+        })
+    });
+    if let Err(e) = noted {
+        eprintln!("mf ci: {repo_name}@{}: noting the dropped publish: {e:?}", &sha[..12.min(sha.len())]);
+    }
 }
 
 /// Says on the note that a job's publish was given up on. The caller writes it, and only then

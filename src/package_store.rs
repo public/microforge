@@ -198,7 +198,7 @@ impl PackageStore for LocalPackageStore {
 pub struct CountingStore {
     inner: LocalPackageStore,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    /// Writes to refuse: (operation, calls of it to let by first, then how many to refuse).
+    /// Writes (and `version`, a read) to refuse: (operation, calls of it to let by first, then how many to refuse).
     refuse: std::sync::Mutex<Vec<(&'static str, usize, usize)>>,
     /// `stage` (an upload's start, no lock held) waits until this path exists.
     pub stall: std::sync::Mutex<Option<PathBuf>>,
@@ -264,7 +264,7 @@ impl PackageStore for CountingStore {
     }
 
     fn version(&self, repo: &str, package: &str, version: &str) -> Result<Option<VersionInfo>> {
-        self.hit("version");
+        self.write("version")?;
         self.inner.version(repo, package, version)
     }
 

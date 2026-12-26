@@ -102,6 +102,7 @@ pub fn open(root: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS package_gone (rel TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS package_fetched (repo TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, package, version));
          CREATE TABLE IF NOT EXISTS package_expired (repo TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL, at INTEGER NOT NULL, replaced_by TEXT, PRIMARY KEY (repo, package, version));
+         CREATE TABLE IF NOT EXISTS package_deleted (repo TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL, commit_sha TEXT NOT NULL, PRIMARY KEY (repo, package, version));
          CREATE TABLE IF NOT EXISTS package_hashes (key TEXT PRIMARY KEY, size INTEGER NOT NULL, sha256 TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS workers (id TEXT PRIMARY KEY, beat INTEGER NOT NULL, serve TEXT);
          CREATE TABLE IF NOT EXISTS passkeys (
@@ -2915,6 +2916,22 @@ pub fn expired_add(c: &Connection, repo: &str, package: &str, version: &str, at:
 /// Whether retention expired this version: when, and what replaced it.
 pub fn expired_get(c: &Connection, repo: &str, package: &str, version: &str) -> Result<Option<(i64, Option<String>)>> {
     Ok(c.query_row("SELECT at, replaced_by FROM package_expired WHERE repo = ?1 AND package = ?2 AND version = ?3", [repo, package, version], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+}
+
+/// Someone deleted this version, built from `commit`: no automatic run publishes it again.
+pub fn deleted_add(c: &Connection, repo: &str, package: &str, version: &str, commit: &str) -> Result<()> {
+    c.execute("INSERT OR REPLACE INTO package_deleted (repo, package, version, commit_sha) VALUES (?1, ?2, ?3, ?4)", params![repo, package, version, commit])?;
+    Ok(())
+}
+
+pub fn deleted_get(c: &Connection, repo: &str, package: &str, version: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT 1 FROM package_deleted WHERE repo = ?1 AND package = ?2 AND version = ?3", [repo, package, version], |_| Ok(())).optional()?.is_some())
+}
+
+/// A person asked for the commit's run again: its deleted versions may be built.
+pub fn deleted_forget(c: &Connection, repo: &str, commit: &str) -> Result<()> {
+    c.execute("DELETE FROM package_deleted WHERE repo = ?1 AND commit_sha = ?2", [repo, commit])?;
+    Ok(())
 }
 
 /// Package files (paths under MF_ROOT/packages) whose version was deleted or expired: the next

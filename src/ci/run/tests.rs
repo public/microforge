@@ -35,7 +35,7 @@ impl Fake {
 
     fn advance(&mut self) -> Step {
         let ready = self.publisher_ready;
-        let signed_ready = move |_: usize, _: &CiNote| ready;
+        let signed_ready = move |_: usize, _: &CiNote| if ready { Ready::Yes } else { Ready::Wait };
         let gate = Gate { stopped: self.stopped.clone(), may_publish: true, released: self.released, signed_ready: &signed_ready };
         let shape = Shape { plan: &self.plan, builds_alongside: &self.alongside, consumes_signed: &self.signed };
         let threads = self.threads;

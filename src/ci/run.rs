@@ -13,7 +13,7 @@
 //! of jobs that are running.
 
 use super::*;
-use crate::ci_publish::{drop_held, mark_publish_failed, owed_summary, publish_pass};
+use crate::ci_publish::{Ready, drop_held, mark_publish_failed, owed_summary, publish_pass};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Weak;
 
@@ -36,7 +36,7 @@ pub(super) struct Gate<'a> {
     /// Whether the held signed files have gone out (mf-3mx).
     pub(super) released: bool,
     /// Whether job `i`'s signed publisher has been released, for the jobs that consume one.
-    pub(super) signed_ready: &'a dyn Fn(usize, &CiNote) -> bool,
+    pub(super) signed_ready: &'a dyn Fn(usize, &CiNote) -> Ready,
 }
 
 /// What a step did, for its caller to act on.
@@ -120,8 +120,22 @@ impl Machine {
             if !states.iter().all(|(_, st)| st.as_deref() == Some("pass")) {
                 continue; // waits on a need still queued or running
             }
-            if gate.may_publish && shape.consumes_signed[i] && !gate.released && !(gate.signed_ready)(i, n) {
-                continue; // waits for the signed package it needs to be released
+            if gate.may_publish && shape.consumes_signed[i] && !gate.released {
+                match (gate.signed_ready)(i, n) {
+                    Ready::Yes => {}
+                    Ready::Wait => continue, // waits for the signed package it needs to be released
+                    Ready::Unreadable(_) => {
+                        step.deferred = true;
+                        continue;
+                    }
+                    Ready::Never(why) => {
+                        n.jobs[i].status = "error".into();
+                        n.jobs[i].summary = Some(why);
+                        self.started[i] = true;
+                        step.dirty = true;
+                        continue;
+                    }
+                }
             }
             if !start(i) {
                 step.deferred = true;
@@ -173,6 +187,8 @@ struct State {
     waiting: HashMap<usize, Waiting>,
     /// Why the run's publish was given up on (mf-6k3t).
     publish_failed: Option<String>,
+    /// Since when a consumer's package couldn't be looked for (mf-hvgm).
+    unread_since: Option<Instant>,
 }
 
 /// A job that waits in the line to prepare its box.
@@ -247,6 +263,8 @@ pub(super) struct Planned {
     pub(super) signed_consumers: Vec<String>,
     pub(super) not_gating: Vec<String>,
     pub(super) queue_run: bool,
+    /// The run rebuilds a package a passed commit lost: main's head doesn't take it over.
+    pub(super) rebuilds: bool,
     pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
     pub(super) resume_ends: HashMap<String, ci_spawn::BoxEnd>,
     pub(super) cancelled: Option<String>,
@@ -281,7 +299,7 @@ impl Run {
         let hard_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // A push's run on main: the jobs it runs (not those kept from an earlier run), for the sweep
         // to stop it once main's head covers them (mf-myo.4).
-        let main_jobs: Option<Vec<String>> = (p.job.git_ref == MAIN && p.job.scheduled.is_empty())
+        let main_jobs: Option<Vec<String>> = (p.job.git_ref == MAIN && p.job.scheduled.is_empty() && !p.rebuilds)
             .then(|| p.plan.iter().zip(&p.note.jobs).filter(|(_, r)| r.run.is_none()).map(|(j, _)| j.id.clone()).collect::<Vec<_>>())
             .filter(|j| !j.is_empty());
         // The jobs a newer main head's stop lets finish once they run.
@@ -326,7 +344,7 @@ impl Run {
             resume_ends: p.resume_ends,
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
-            st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, publish_failed: None, said_at: None, waiting: HashMap::new() }),
+            st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, publish_failed: None, unread_since: None, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
             done: Mutex::new(None),
             regrant: Mutex::new(Vec::new()),
@@ -402,12 +420,25 @@ impl Run {
             return false;
         }
         let stopped = self.stop.load(SeqCst).then(|| self.stopped_summary());
-        let ready = |i: usize, n: &CiNote| signed_publish_ready(&self.forge, &self.job.repo, &self.job.sha, self.run, n, &self.plan, &self.consumer_publishers[i]);
+        let unread_since = std::cell::Cell::new(st.unread_since);
+        let ready = |i: usize, n: &CiNote| match signed_publish_ready(&self.forge, &self.job.repo, &self.job.sha, n, &self.plan, &self.consumer_publishers[i]) {
+            // A store fault may pass: asked again for a while, then it is the consumer's error.
+            Ready::Unreadable(why) => {
+                let since = unread_since.get().unwrap_or_else(Instant::now);
+                unread_since.set(Some(since));
+                match since.elapsed() < self.forge.store_patience {
+                    true => Ready::Unreadable(why),
+                    false => Ready::Never(why),
+                }
+            }
+            other => other,
+        };
         let gate = Gate { stopped, may_publish: self.may_publish, released: st.released, signed_ready: &ready };
         let shape = Shape { plan: &self.plan, builds_alongside: &self.builds_alongside, consumes_signed: &self.consumes_signed };
         let me = Arc::clone(self);
         let State { note, machine, waiting, .. } = st;
         let mut step = machine.advance(&shape, note, &gate, &mut |i| me.launch(i, waiting));
+        st.unread_since = unread_since.get();
         // A job that waits in the line has started, as far as its note goes (the thread of the
         // others says so when it begins).
         for &i in &step.started {

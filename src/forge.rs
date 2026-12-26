@@ -537,12 +537,16 @@ pub struct Forge {
     pub(crate) publish_unread: Mutex<std::collections::HashMap<PathBuf, (u32, u64)>>,
     /// The waits between the later tries of a held publish (mf-6k3t); after the last, it gives up.
     pub(crate) publish_later: Vec<Duration>,
+    /// How long a run asks a package store it can't read before it says so (mf-hvgm).
+    pub(crate) store_patience: Duration,
     /// `[serve]`'s limits; the defaults outside `mf serve`.
     pub limits: crate::config::serve::Limits,
     /// Requests being handled now, against `limits.max_requests`.
     pub(crate) busy: std::sync::atomic::AtomicUsize,
 }
 
+
+const STORE_PATIENCE: Duration = Duration::from_secs(60);
 
 type HeldLocks = Arc<Mutex<std::collections::HashMap<(String, String), Arc<Mutex<()>>>>>;
 
@@ -561,13 +565,13 @@ struct TagRelease {
 impl Forge {
     pub fn new(root: Root) -> Forge {
         let packages = Arc::new(crate::package_store::LocalPackageStore::new(&root.dir));
-        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), limits: Default::default(), busy: Default::default() }
+        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), store_patience: STORE_PATIENCE, limits: Default::default(), busy: Default::default() }
     }
 
     /// A Forge on `root` with a store other than the local directory, for tests of the seam (mf-chb.6).
     #[cfg(test)]
     pub(crate) fn with_package_store(root: Root, packages: Arc<dyn crate::package_store::PackageStore>) -> Forge {
-        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), limits: Default::default(), busy: Default::default() }
+        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), store_patience: STORE_PATIENCE, limits: Default::default(), busy: Default::default() }
     }
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {
@@ -1439,7 +1443,7 @@ impl Forge {
     /// A detached handle for a background board build: shares the data root, not this `Forge`'s
     /// write lock or request counter.
     fn detached(&self) -> Forge {
-        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), releasing: self.releasing.clone(), publish_unread: Default::default(), publish_later: self.publish_later.clone(), limits: self.limits, busy: Default::default() }
+        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), releasing: self.releasing.clone(), publish_unread: Default::default(), publish_later: self.publish_later.clone(), store_patience: self.store_patience, limits: self.limits, busy: Default::default() }
     }
 
     /// Builds one repo's whole board into its cache. Takes its dirty mark before building so a
@@ -2316,6 +2320,11 @@ impl Forge {
             _ => self.spooled()?.contains(&(repo_name.to_string(), sha.clone())),
         };
         if !busy {
+            // A person asking for main's run may build again what was deleted (mf-hvgm).
+            if full == MAIN {
+                let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+                crate::store::deleted_forget(&c, repo_name, &sha).map_err(Error::Internal)?;
+            }
             let job = crate::hooks::Job { repo: repo_name.into(), git_ref: full.clone(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![], candidate: None };
             crate::hooks::spool_job(&self.root.dir, &job)?;
         }
@@ -3217,10 +3226,12 @@ impl Forge {
     /// naming the package's newest version (mf-3em2).
     pub(crate) fn expire_version(&self, repo: &str, package: &str, version: &str) -> Result<VersionInfo> {
         let newest = self.package_versions(repo, package)?.into_iter().find(|v| v.version != version).map(|v| v.version);
-        let gone = self.remove_version(repo, package, version)?;
+        self.package_version(repo, package, version)?;
+        // Recorded first (mf-hvgm): a version gone with no record looks lost, and CI builds it
+        // again. A record beside a version the removal left is read by nobody.
         let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
         crate::store::expired_add(&c, repo, package, version, now_secs(), newest.as_deref()).map_err(Error::Internal)?;
-        Ok(gone)
+        self.remove_version(repo, package, version)
     }
 
     /// A package's versions, newest first. One CI hasn't finished publishing isn't among them.
@@ -3456,6 +3467,11 @@ impl Forge {
                 "error": format!("{package} {version} is pinned (by {}, {}): unpin it first (mf package unpin)", pin.by, pin.at),
             })));
         }
+        // Recorded first: a server stopped between the two must not take it for one that was
+        // lost, and build it again (mf-hvgm).
+        let was = self.package_version(repo, package, version)?;
+        let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
+        crate::store::deleted_add(&c, repo, package, version, was.commit.as_deref().unwrap_or(version)).map_err(Error::Internal)?;
         let v = self.remove_version(repo, package, version)?;
         self.audit(&self.repo(repo)?, p, "package_delete", serde_json::json!({ "package": package, "version": version, "files": files_json(&v) }));
         Ok(serde_json::json!({ "deleted": v }))
@@ -3713,6 +3729,9 @@ fn publish_once(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> std::result
         Ok(v) if published_by_another_run(&v, req, &files, &signing) => {
             say(format!("{} {version} was published by run {} already; left as it is", p.package, v.run.unwrap_or_default()));
             return Ok(());
+        }
+        Ok(v) if v.created_by != CI_PUBLISHER => {
+            return Err(PublishFail::Lasting(anyhow::anyhow!("publish: {} {version} exists already, uploaded by {}, not by CI: not replaced (delete it to publish CI's)", p.package, v.created_by)));
         }
         Ok(v) => {
             let half = if v.unfinished { ", half-made by an earlier run" } else { "" };

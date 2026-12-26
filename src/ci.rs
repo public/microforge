@@ -12,7 +12,7 @@
 use crate::ci_drain::{IN_FLIGHT, InFlight, Stage, cancel_unneeded, in_flight_stage};
 mod run;
 pub(crate) use run::{kick_deferred, refresh_queued};
-use crate::ci_publish::{held_dir, hold_publish, publish_from_main_before, publish_or_hold, release_held, signed_publish_ready};
+use crate::ci_publish::{Kept, held_dir, hold_publish, publish_from_main_before, publish_or_hold, recheck_publishers, release_held, signed_publish_ready};
 use crate::ci_settings::{BoxSpec, Profile, Sandbox, Settings};
 use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started};
 pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running_since};
@@ -124,7 +124,7 @@ pub(crate) fn has_dependent(plan: &[PlannedJob], id: &str) -> bool {
 }
 
 /// Whether any job in `plan` depends on `job`'s package (directly or through a chain of needs).
-fn depends_on(plan: &[PlannedJob], job: &str, ancestor: &str) -> bool {
+pub(crate) fn depends_on(plan: &[PlannedJob], job: &str, ancestor: &str) -> bool {
     let mut seen = vec![];
     let mut todo = vec![job.to_string()];
     while let Some(cur) = todo.pop() {
@@ -144,30 +144,27 @@ fn depends_on(plan: &[PlannedJob], job: &str, ancestor: &str) -> bool {
 
 /// The jobs a run of `job` keeps from the commit's last note: those that passed, except a
 /// publishing job (mf-22u) that passed on a branch, which runs again on main (only a run on
-/// main publishes, so keeping its branch pass would publish nothing).
-fn kept_jobs(repo: &Path, job: &Job, prior: Option<&CiNote>) -> Vec<JobResult> {
-    let branch = job.git_ref.trim_start_matches("refs/heads/");
+/// main publishes, so keeping its branch pass would publish nothing) unless its package is there,
+/// and on main one whose package is lost (mf-hvgm).
+fn kept_jobs(forge: &Forge, repo: &Path, job: &Job, prior: Option<&CiNote>) -> Kept {
     // A scheduled run keeps every result of the commit's own run, whatever it was, and runs its
     // workflows again: the commit's verdict is then both.
     if !job.scheduled.is_empty() {
-        return prior
+        let jobs = prior
             .iter()
             .flat_map(|n| n.jobs.iter().filter(|j| !job.scheduled.iter().any(|s| j.job.starts_with(&format!("{s}/")))).map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
             .collect();
+        return Kept { jobs, ..Kept::default() };
     }
-    let mut kept: Vec<JobResult> = prior
+    let jobs = prior
         .iter()
         .flat_map(|n| n.jobs.iter().filter(|j| j.status == "pass").map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() }))
         .collect();
-    if job.git_ref == MAIN && prior.is_some_and(|n| n.git_ref != MAIN) {
-        let publishing: Vec<String> = match workflow_files(repo, &job.sha).and_then(|f| workflow::plan(&f, branch)) {
-            Ok(p) => p.into_iter().filter(|j| j.publish.is_some()).map(|j| j.id).collect(),
-            Err(e) => {
-                eprintln!("mf ci: {}@{}: reading publishing workflows: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
-                vec![]
-            }
-        };
-        kept.retain(|k| !publishing.contains(&k.job));
+    let mut kept = Kept { jobs, ..Kept::default() };
+    if job.git_ref == MAIN
+        && let Some(prior) = prior
+    {
+        recheck_publishers(forge, repo, job, prior, &mut kept);
     }
     kept
 }
@@ -199,8 +196,9 @@ pub fn would_run(forge: &Forge, job: &Job) -> bool {
             None
         }
     };
-    let kept = kept_jobs(&repo, job, prior.as_ref());
-    runs_anything(&repo, job, prior.as_ref(), &kept)
+    let kept = kept_jobs(forge, &repo, job, prior.as_ref());
+    // A store that can't be read says nothing: the run waits for it, not this look.
+    !kept.unread.is_empty() || runs_anything(&repo, job, prior.as_ref(), &kept.jobs)
 }
 
 /// The ids of the jobs a push to main of `sha` plans (its workflows as a push to main reads them).
@@ -421,6 +419,10 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
     // The commit's note before this run's (read once, before this run writes its own over it):
     // what passed is kept and each job's attempt counts on from it. None when resuming.
     let mut before: Option<(Option<CiNote>, Vec<JobResult>)> = None;
+    // Why a kept job's package couldn't be looked for, and whether this run rebuilds what a
+    // commit that passed has lost: main's head covering it must not take that over.
+    let mut unread = vec![];
+    let mut rebuilds = false;
     let (run, mut note, resume_boxes, resume_ends, resume_cancelled, t0) = match resume {
         Some(r) => {
             let note = r.note;
@@ -448,15 +450,29 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
                 in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
                 return Ok(None);
             }
-            let kept = kept_jobs(&repo, job, prior.as_ref());
+            let mut kept = kept_jobs(forge, &repo, job, prior.as_ref());
+            // A store fault may pass. This is the run's own thread, holding no lock.
+            let asked = Instant::now();
+            while !kept.unread.is_empty() && asked.elapsed() < forge.store_patience {
+                std::thread::sleep((forge.store_patience / 10).min(Duration::from_secs(2)));
+                kept = kept_jobs(forge, &repo, job, prior.as_ref());
+            }
+            unread = std::mem::take(&mut kept.unread);
+            rebuilds = kept.lost && prior.as_ref().is_some_and(|n| n.status == "pass");
+            let kept = kept.jobs;
+            // Only a commit that passed can have nothing to run. A store that can't be read
+            // doesn't turn it red (a red main stops the merge queue): the next run looks again.
             if !runs_anything(&repo, job, prior.as_ref(), &kept) {
+                if !unread.is_empty() {
+                    eprintln!("mf ci: {}@{}: passed, left as it is: can't read the package store to see what is published ({})", job.repo, &job.sha[..12.min(job.sha.len())], unread.join("; "));
+                }
                 // It writes no note, so its flight ends here: a status read isn't a run waiting for it.
                 in_flight_stage(&job.repo, &job.sha, Stage::Nothing);
                 return Ok(None);
             }
             // A main run of a commit main has already moved past, whose head's run covers every job
             // this one would run, runs nothing (mf-myo.4).
-            if covered_by_main_head(forge, job, spool, &repo, &logs, &kept)? {
+            if unread.is_empty() && !rebuilds && covered_by_main_head(forge, job, spool, &repo, &logs, &kept)? {
                 return Ok(None);
             }
             let run = next_run(forge)?;
@@ -503,6 +519,21 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
         }
         Ok(None)
     };
+
+    // Nothing runs on a guess: what ran stays on the note, and the next run looks again. A commit
+    // that passed isn't made an error: what it has to run besides runs, and what couldn't be looked
+    // for stays kept.
+    if !unread.is_empty()
+        && let Some((prior, kept)) = &before
+        && !prior.as_ref().is_some_and(|n| n.status == "pass")
+    {
+        note.jobs = kept.clone();
+        note.jobs.extend(prior.iter().flat_map(|n| {
+            let ended = |j: &&JobResult| !matches!(j.status.as_str(), "pass" | "queued" | "running" | "pending") && !kept.iter().any(|k| k.job == j.job);
+            n.jobs.iter().filter(ended).map(|j| JobResult { run: j.run.or(Some(n.run)), ..j.clone() })
+        }));
+        return fail_early(&mut note, format!("can't read the package store to see what is published ({}): run `mf ci run {branch}` again", unread.join("; ")));
+    }
 
     let settings = match Settings::load(&forge.root) {
         Ok(s) => s,
@@ -669,6 +700,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
         signed_consumers,
         not_gating,
         queue_run,
+        rebuilds,
         resume_boxes,
         resume_ends,
         cancelled: resume_cancelled,
@@ -3980,11 +4012,17 @@ mod tests {
         let (sha, _ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(100); 100_000]);
         let t = run_on_a_thread(&f, &sha);
         until("a publish to be owed", || summary_of(&f, &sha).contains("publishing: p: "));
-        // Every note write fails from here: git finds the notes ref locked. Then the fault is one
-        // that lasts (no file matches), and the publish is given up on.
-        let lock = f.bare.join(format!("{}.lock", crate::base::CI_NOTES));
-        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
-        std::fs::write(&lock, "").unwrap();
+        // Every note write fails from here, at once and however long the run takes: a hook refuses
+        // the private ref a write begins with. (A planted notes.lock was removed as stale once
+        // the run took a minute.) Then the fault is one that lasts (no file matches), and the
+        // publish is given up on.
+        let hooks = f.d.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("reference-transaction");
+        std::fs::write(&hook, "#!/bin/sh\nwhile read -r old new ref; do case \"$ref $new\" in refs/notes/mf-tmp/*\" \"*[!0]*) exit 1;; esac; done\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&f.bare).args(["config", "core.hooksPath"]).arg(&hooks).status().unwrap().success());
+        assert!(git::note_write(&f.bare, crate::base::CI_NOTES, &sha, "x").is_err(), "the hook runs");
         let held = crate::ci_publish::held_dir(&f.forge, "r", &sha).join("build__build");
         std::fs::rename(held.join("files"), held.join("files.gone")).unwrap();
         assert!(t.join().unwrap().is_err(), "the run's end can't write either");
@@ -4334,6 +4372,398 @@ mod tests {
 
     fn summary_of(f: &crate::testfx::Fx, sha: &str) -> String {
         f.forge.ci_note(&f.bare, sha).ok().flatten().and_then(|n| n.summary).unwrap_or_default()
+    }
+
+    /// Main's head with a signed publisher `build` and, per `rest`, other jobs: `check` passes once
+    /// `gate` exists, `use` needs the build's signature and says it ran in `ran`.
+    struct Gated {
+        sha: String,
+        gate: PathBuf,
+        ran: PathBuf,
+    }
+
+    fn gated_publisher(f: &crate::testfx::Fx, rest: &[&str]) -> Gated {
+        let (gate, ran) = (f.d.path().join("gate"), f.d.path().join("ran"));
+        let sig = f.forge.root.dir.join("packages/r/p/$MF_SHA/out.sig").display().to_string().replace('"', "");
+        let mut flow = "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: p\n      version: ${MF_SHA}\n      files: [out]\n      sign: [out]\n".to_string();
+        if rest.contains(&"check") {
+            flow += &format!("  check:\n    runs-on: default\n    steps:\n      - run: test -e '{}'\n", gate.display());
+        }
+        if rest.contains(&"use") {
+            flow += &format!("  use:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: test -f \"{sig}\" && echo ran >> '{}'\n", ran.display());
+        }
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        Gated { sha, gate, ran }
+    }
+
+    fn run_main(f: &crate::testfx::Fx, sha: &str) -> CiNote {
+        run_commit(&f.forge, &push_job(MAIN, sha), None).unwrap();
+        f.forge.ci_note(&f.bare, sha).unwrap().unwrap()
+    }
+
+    fn change_note(f: &crate::testfx::Fx, sha: &str, change: impl FnOnce(&mut CiNote)) -> CiNote {
+        let n = f.forge.update_ci_note(&f.bare, sha, |n| {
+            change(n);
+            true
+        });
+        n.unwrap().unwrap().0
+    }
+
+    /// Whether a main run keeps `build/build`'s pass.
+    fn keeps_build(f: &crate::testfx::Fx, sha: &str) -> bool {
+        let n = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
+        kept_jobs(&f.forge, &f.bare, &push_job(MAIN, sha), Some(&n)).jobs.iter().any(|j| j.job == "build/build")
+    }
+
+    fn set_patience(f: &mut crate::testfx::Fx) {
+        Arc::get_mut(&mut f.forge).unwrap().store_patience = Duration::from_millis(400);
+    }
+
+    #[test]
+    fn a_rerun_after_a_failed_gate_publishes_before_the_consumer_starts() {
+        // mf-hvgm: the rerun kept the build's pass, so nothing published and `use` ran without it.
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &["check", "use"]);
+        assert_eq!(run_main(&f, &g.sha).status, "fail");
+        assert!(f.forge.package_version("r", "p", &g.sha).is_err());
+        assert!(!g.ran.exists());
+        std::fs::write(&g.gate, "").unwrap();
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        let v = f.forge.package_version("r", "p", &g.sha).unwrap();
+        assert_eq!((v.run, file_names(&v), v.unfinished), (Some(n.run), vec!["out", "out.sig"], false));
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n");
+    }
+
+    #[test]
+    fn a_rerun_keeps_a_build_that_is_published() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        std::fs::write(f.d.path().join("gate"), "").unwrap();
+        let g = gated_publisher(&f, &["check"]);
+        let first = run_main(&f, &g.sha);
+        assert_eq!(first.status, "pass", "{first:?}");
+        change_note(&f, &g.sha, |n| {
+            n.status = "fail".into();
+            n.jobs.iter_mut().find(|j| j.job == "build/check").unwrap().status = "fail".into();
+        });
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(main_job(&f, &g.sha, "build/build").run, Some(first.run));
+        assert_eq!(f.forge.package_version("r", "p", &g.sha).unwrap().run, Some(first.run));
+    }
+
+    #[test]
+    fn a_version_without_its_signature_is_built_again() {
+        // One half-made before mf-6k3t doesn't say it is unfinished.
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        assert!(keeps_build(&f, &g.sha));
+        let mut v = f.forge.package_version("r", "p", &g.sha).unwrap();
+        v.files.retain(|x| x.name != "out.sig");
+        f.forge.packages.save_version("r", "p", &g.sha, &v).unwrap();
+        assert!(!keeps_build(&f, &g.sha));
+    }
+
+    #[test]
+    fn held_files_keep_a_build_only_while_their_publish_is_still_due() {
+        // A failed run writes its verdict first and drops its held files after.
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        hold_out(&f, &g.sha);
+        ended_note(&f, &g.sha, "pass");
+        for (status, kept) in [("pass", true), ("running", true), ("fail", false), ("error", false), ("superseded", false)] {
+            change_note(&f, &g.sha, |n| n.status = status.into());
+            assert_eq!(keeps_build(&f, &g.sha), kept, "{status}");
+        }
+        // Another run's files are not this pass's.
+        change_note(&f, &g.sha, |n| {
+            n.status = "pass".into();
+            n.run = 9;
+        });
+        assert!(!keeps_build(&f, &g.sha));
+    }
+
+    #[test]
+    fn a_server_with_no_release_keeps_the_build_and_starts_its_consumer() {
+        let f = crate::testfx::fx();
+        moved_on_config(&f);
+        let g = gated_publisher(&f, &["check", "use"]);
+        // `use` needs no signature here: nothing is signed or published.
+        let flow = format!("on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [out]\n      sign: [out]\n  check:\n    runs-on: default\n    steps:\n      - run: test -e '{}'\n  use:\n    runs-on: default\n    needs: [build, check]\n    steps:\n      - run: echo ran >> '{}'\n", g.gate.display(), g.ran.display());
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older2", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        let first = run_main(&f, &sha);
+        assert_eq!(first.status, "fail", "{first:?}");
+        std::fs::write(&g.gate, "").unwrap();
+        let n = run_main(&f, &sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(main_job(&f, &sha, "build/build").run, Some(first.run), "not built again");
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n");
+    }
+
+    #[test]
+    fn a_deleted_version_comes_back_only_when_a_person_asks() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        f.forge.package_delete(&f.owner, "r", "p", &g.sha).unwrap();
+        // A respool at a restart, or a merge spooling main's head.
+        assert!(!would_run(&f.forge, &push_job(MAIN, &g.sha)));
+        run_main(&f, &g.sha);
+        assert!(f.forge.package_version("r", "p", &g.sha).is_err());
+        f.forge.ci_run(&f.owner, "r", "main", false).unwrap();
+        assert!(would_run(&f.forge, &push_job(MAIN, &g.sha)));
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        assert!(!f.forge.package_version("r", "p", &g.sha).unwrap().unfinished);
+    }
+
+    #[test]
+    fn an_expired_version_is_built_again_only_for_a_job_that_needs_it() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &["use"]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        f.forge.expire_version("r", "p", &g.sha).unwrap();
+        assert!(!would_run(&f.forge, &push_job(MAIN, &g.sha)), "nothing still to run needs it");
+        change_note(&f, &g.sha, |n| {
+            n.status = "fail".into();
+            n.jobs.iter_mut().find(|j| j.job == "build/use").unwrap().status = "fail".into();
+        });
+        assert!(!keeps_build(&f, &g.sha));
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\nran\n");
+    }
+
+    #[test]
+    fn a_store_that_cant_be_read_is_an_error_and_not_a_missing_package() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        set_patience(&mut f);
+        let g = gated_publisher(&f, &["use"]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        // Nothing is left to run, but a store that can't be read can't say so.
+        assert!(!would_run(&f.forge, &push_job(MAIN, &g.sha)));
+        store.refuse("version", 0, usize::MAX);
+        assert!(would_run(&f.forge, &push_job(MAIN, &g.sha)));
+        change_note(&f, &g.sha, |n| {
+            n.status = "fail".into();
+            n.jobs.iter_mut().find(|j| j.job == "build/use").unwrap().status = "fail".into();
+        });
+        // One look, for status and the workers: it would run.
+        let t0 = Instant::now();
+        assert!(would_run(&f.forge, &push_job(MAIN, &g.sha)));
+        assert!(t0.elapsed() < f.forge.store_patience, "{:?}", t0.elapsed());
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "error", "{n:?}");
+        assert!(summary_of(&f, &g.sha).starts_with("can't read the package store"), "{n:?}");
+        // The job that failed is still on the note.
+        assert_eq!(n.jobs.iter().map(|j| (j.job.as_str(), j.status.as_str())).collect::<Vec<_>>(), [("build/build", "pass"), ("build/use", "fail")]);
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n", "no job ran");
+        store.heal();
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\nran\n");
+    }
+
+    #[test]
+    fn a_store_that_cant_be_read_doesnt_turn_a_passed_commit_red() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        set_patience(&mut f);
+        let g = gated_publisher(&f, &["use"]);
+        let passed = run_main(&f, &g.sha);
+        assert_eq!(passed.status, "pass");
+        store.refuse("version", 0, usize::MAX);
+        let n = run_main(&f, &g.sha);
+        assert_eq!((n.status.as_str(), n.run), ("pass", passed.run), "{n:?}");
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n", "no job ran again");
+    }
+
+    #[test]
+    fn a_passed_commit_still_runs_its_other_jobs_while_the_store_cant_be_read() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        set_patience(&mut f);
+        let g = gated_publisher(&f, &["check"]);
+        std::fs::write(&g.gate, "").unwrap();
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        // As after a merge: a job of main's this note hasn't run.
+        change_note(&f, &g.sha, |n| n.jobs.retain(|j| j.job != "build/check"));
+        store.refuse("version", 0, usize::MAX);
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(main_job(&f, &g.sha, "build/check").status, "pass");
+        assert_eq!(main_job(&f, &g.sha, "build/build").status, "pass");
+    }
+
+    /// What a job needing `build`'s signature is told of its package now.
+    fn build_ready(f: &crate::testfx::Fx, sha: &str) -> crate::ci_publish::Ready {
+        let plan = workflow::plan(&workflow_files(&f.bare, sha).unwrap(), "main").unwrap();
+        let build = plan.iter().position(|j| j.id == "build/build").unwrap();
+        let note = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
+        crate::ci_publish::signed_publish_ready(&f.forge, "r", sha, &note, &plan, &[build])
+    }
+
+    #[test]
+    fn a_half_made_version_nothing_is_left_to_finish_is_not_waited_for() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        let mut v = f.forge.package_version("r", "p", &g.sha).unwrap();
+        v.unfinished = true;
+        f.forge.packages.save_version("r", "p", &g.sha, &v).unwrap();
+        let ready = build_ready(&f, &g.sha);
+        assert!(matches!(&ready, crate::ci_publish::Ready::Never(why) if why.contains("nothing is left to finish it")), "{ready:?}");
+    }
+
+    #[test]
+    fn cis_version_of_another_commit_is_not_called_an_upload() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        let mut v = f.forge.package_version("r", "p", &g.sha).unwrap();
+        v.commit = Some("0".repeat(40));
+        f.forge.packages.save_version("r", "p", &g.sha, &v).unwrap();
+        let why = format!("p {} was published by CI for commit 000000000000", g.sha);
+        assert_eq!(build_ready(&f, &g.sha), crate::ci_publish::Ready::Never(why));
+    }
+
+    #[test]
+    fn an_expiry_whose_removal_fails_is_recorded_all_the_same() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        store.refuse("remove_version", 0, 1);
+        assert!(f.forge.expire_version("r", "p", &g.sha).is_err());
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::expired_get(&c, "r", "p", &g.sha).unwrap().is_some());
+        assert!(keeps_build(&f, &g.sha), "the version is still there");
+        f.forge.expire_version("r", "p", &g.sha).unwrap();
+    }
+
+    #[test]
+    fn a_consumer_whose_package_cant_be_looked_for_ends_as_an_error() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        set_patience(&mut f);
+        let g = gated_publisher(&f, &["use"]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        change_note(&f, &g.sha, |n| {
+            n.status = "fail".into();
+            n.jobs.iter_mut().find(|j| j.job == "build/use").unwrap().status = "fail".into();
+        });
+        // The plan's look succeeds; the consumer's gate can't.
+        store.refuse("version", 1, usize::MAX);
+        let n = run_main(&f, &g.sha);
+        let used = main_job(&f, &g.sha, "build/use");
+        assert_eq!(used.status, "error", "{n:?}");
+        assert!(used.summary.as_deref().unwrap_or("").starts_with("can't read the package store"), "{used:?}");
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n");
+    }
+
+    #[test]
+    fn a_passed_commit_that_lost_its_package_is_not_superseded_by_mains_head() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        f.commit_file("main", None, "head", "x");
+        f.forge.remove_version("r", "p", &g.sha).unwrap();
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert!(!f.forge.package_version("r", "p", &g.sha).unwrap().unfinished);
+    }
+
+    #[test]
+    fn the_sweep_leaves_a_rebuild_of_a_passed_commit_to_finish() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        moved_on_config(&f);
+        let gate = f.d.path().join("gate");
+        std::fs::write(&gate, "").unwrap();
+        // `more` waits for `build`, as `last` needs its package: a job the sweep could skip.
+        let flow = format!("on:\n  push:\n    branches: [main]\njobs:\n{}    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [out]\n  more:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: echo hi > out\n    publish:\n      package: q\n      version: ${{MF_SHA}}\n      files: [out]\n  last:\n    runs-on: default\n    needs: [more]\n    steps:\n      - run: 'true'\n", gated_job("build", &gate));
+        let sha = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &sha, git::ZERO, "test").unwrap();
+        assert_eq!(run_main(&f, &sha).status, "pass");
+        f.forge.remove_version("r", "p", &sha).unwrap();
+        f.forge.remove_version("r", "q", &sha).unwrap();
+        std::fs::remove_file(&gate).unwrap();
+        let t = main_run_running(&f, &sha, &["build/build"]);
+        f.commit_file("main", None, "head", "x");
+        assert_eq!(cancel_unneeded(&f.forge), 0);
+        std::fs::write(&gate, "").unwrap();
+        t.join().unwrap().unwrap();
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass");
+        assert!(!f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        assert!(!f.forge.package_version("r", "q", &sha).unwrap().unfinished);
+    }
+
+    #[test]
+    fn a_build_done_again_for_a_lost_package_starts_no_second_deploy() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &["use"]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        f.forge.remove_version("r", "p", &g.sha).unwrap();
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(f.forge.package_version("r", "p", &g.sha).unwrap().run, Some(n.run));
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n");
+    }
+
+    #[test]
+    fn a_version_uploaded_by_hand_is_not_replaced_nor_taken_for_cis() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &["use"]);
+        assert_eq!(run_main(&f, &g.sha).status, "pass");
+        // One put up by hand before main's workflows published the package (CI's are its alone now).
+        let mut v = f.forge.package_version("r", "p", &g.sha).unwrap();
+        v.created_by = "alex".into();
+        f.forge.packages.save_version("r", "p", &g.sha, &v).unwrap();
+        assert!(!keeps_build(&f, &g.sha));
+        change_note(&f, &g.sha, |n| {
+            n.status = "fail".into();
+            n.jobs.iter_mut().find(|j| j.job == "build/use").unwrap().status = "fail".into();
+        });
+        let n = run_main(&f, &g.sha);
+        assert_eq!(n.status, "error", "{n:?}");
+        assert!(summary_of(&f, &g.sha).contains("uploaded by alex, not by CI"), "{n:?}");
+        assert_eq!(std::fs::read_to_string(&g.ran).unwrap(), "ran\n", "no consumer takes it");
+        let after = f.forge.package_version("r", "p", &g.sha).unwrap();
+        assert_eq!((after.created_by.as_str(), after.run), ("alex", v.run));
+    }
+
+    #[test]
+    fn an_older_runs_held_publish_dropped_by_a_later_one_says_so() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let g = gated_publisher(&f, &[]);
+        hold_out(&f, &g.sha);
+        ended_note(&f, &g.sha, "pass");
+        change_note(&f, &g.sha, |n| {
+            n.run = 8;
+            n.status = "fail".into();
+            n.jobs[0].run = Some(7);
+        });
+        crate::ci_publish::drop_held(&f.forge, "r", &g.sha, 8, None, "run 8 ended fail");
+        let log = std::fs::read_to_string(f.d.path().join("publish.log")).unwrap();
+        assert!(log.contains("run 8 ended fail: run 7's p was built, not published"), "{log}");
+        assert_eq!(main_job(&f, &g.sha, "build/build").summary.as_deref(), Some("built, not published: run 8 ended fail"));
     }
 
     #[test]
