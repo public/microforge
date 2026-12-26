@@ -745,6 +745,12 @@ git config --global credential.https://home1.local:20000.helper \
   and isn't itself a gate holding that release — otherwise a dependent job would wait for a
   package released only after it passed. An unsigned publish that another planned job needs
   waits for its `needs` as usual and publishes as soon as it passes, so that job can fetch it.
+  A publish that fails for what may pass (mf.db locked, a full disk, a lost connection) is tried
+  again for about a minute, going on from the files already up (mf-6k3t). Until a version is
+  whole it is in no list and is no package's newest; asking for it by its version still shows
+  it, but none of its files can be downloaded. If the tries run out, a half-made version stays: only the
+  run that began it may finish it, and otherwise it has to be deleted (`mf package delete`)
+  before that version can be published again.
   `mf release verify <artifact> <artifact.sig> --pubkey <pinned public key>
   [--claim-repo <repo>] [--ref <ref>] [--environment <env>] [--commit <sha>]` checks a signature
   against a pinned key (a PEM SubjectPublicKeyInfo or the base64url line `mf release pubkey`

@@ -1576,7 +1576,7 @@ fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_an
     ok(&mf(&s, &owner, &["-R", "microforge", "ci", "wait", "agent/mf-smm-build", "--timeout", "180"]));
     ok(&mf(&s, &owner, &["-R", "microforge", "merge", "agent/mf-smm-build"]));
     wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
-        let published = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{sha}")).is_some_and(|v| v.to_string().contains("mf.sig"));
+        let published = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{sha}")).is_some_and(|v| v["unfinished"] != true && v.to_string().contains("mf.sig"));
         if published {
             Ok(())
         } else {
@@ -1683,7 +1683,7 @@ fn the_signed_mf_cli_is_served_with_no_token_and_verifies_with_the_pinned_key_an
         wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
             let ready = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{version}")).is_some_and(|v| {
                 let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
-                files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed
+                v["unfinished"] != true && files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed
             });
             if ready { Ok(()) } else { Err(format!("mf-main {version} never published (signed={signed})")) }
         });
@@ -1753,7 +1753,7 @@ fn build_sh_requires_a_signature_only_when_the_commit_declares_one() {
         wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
             let ready = api_get(&s, &owner, &format!("/api/repos/microforge/packages/mf-main/{version}")).is_some_and(|v| {
                 let files: Vec<&str> = v["files"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
-                files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed
+                v["unfinished"] != true && files.contains(&"mf.sha256") && files.contains(&"mf.sig") == signed
             });
             if ready { Ok(()) } else { Err(format!("mf-main {version} never published (signed={signed})")) }
         });
@@ -2854,7 +2854,7 @@ fn a_signed_build_waits_for_the_whole_run_and_a_superseded_run_takes_the_newer_o
     let published = |sha: &str| mf(&s, &owner, &["-R", "sg", "package", "show", "w-main", sha, "--json"]).status.success();
     let api_note = |sha: &str| api_get(&s, &owner, &format!("/api/repos/sg/commits/{sha}")).unwrap_or_default();
     let api_suite = |sha: &str| api_note(sha)["ci"]["jobs"].as_array().into_iter().flatten().find(|j| j["job"] == "e2e/suite").cloned().unwrap_or_default();
-    let api_published = |sha: &str| api_get(&s, &owner, &format!("/api/repos/sg/packages/w-main/{sha}")).is_some();
+    let api_published = |sha: &str| api_get(&s, &owner, &format!("/api/repos/sg/packages/w-main/{sha}")).is_some_and(|v| v["unfinished"] != true);
     let wait_for = |what: &str, f: &dyn Fn() -> bool| {
         crate::wait_for(Duration::from_secs(60), Duration::from_millis(100), || f().then_some(()).ok_or_else(|| format!("never: {what}")));
     };
@@ -4180,7 +4180,7 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     // Merged: main's run builds again and publishes the version, the archive signed.
     ok(&a(&["merge", "agent/mf-70-build"]));
     wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
-        let published = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{sha}")).is_some_and(|v| v["files"].as_array().is_some_and(|f| f.len() == 3));
+        let published = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{sha}")).is_some_and(|v| v["unfinished"] != true && v["files"].as_array().is_some_and(|f| f.len() == 3));
         if published { Ok(()) } else { Err(format!("main's run never published w-main {sha}")) }
     });
     let info = json(&a(&["package", "show", "w-main", &sha, "--json"]));
@@ -4221,7 +4221,7 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
     assert!(a(&["ci", "wait", "agent/mf-72-steer", "--timeout", "180"]).status.success(), "agent/mf-72-steer\'s CI didn\'t pass in time (mf-8db: under load it can take minutes)");
     ok(&a(&["merge", "agent/mf-72-steer"]));
     wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
-        let published = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{steer}")).is_some_and(|v| v["files"].as_array().is_some_and(|f| f.len() == 3));
+        let published = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{steer}")).is_some_and(|v| v["unfinished"] != true && v["files"].as_array().is_some_and(|f| f.len() == 3));
         if published { Ok(()) } else { Err(format!("main's run never published w-main {steer}")) }
     });
     let info = json(&a(&["package", "show", "w-main", &steer, "--json"]));
@@ -4303,7 +4303,7 @@ fn a_main_run_publishes_and_signs_and_a_branch_run_publishes_nothing() {
         ok(&a(&["merge", branch]));
         // Signed, not only begun: the version appears with its first file, its .sig comes last.
         wait_for(Duration::from_secs(180), Duration::from_millis(100), || {
-            let signed = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{c}")).is_some_and(|v| v.to_string().contains(".sig"));
+            let signed = api_get(&s, &tok, &format!("/api/repos/rel/packages/w-main/{c}")).is_some_and(|v| v["unfinished"] != true && v.to_string().contains(".sig"));
             if signed {
                 Ok(())
             } else {

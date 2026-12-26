@@ -8,12 +8,13 @@ use crate::ci_worker::{CI_PUBLISHER, PublishRequest, Worker, append_log, publish
 use crate::git;
 use crate::hooks::Job;
 use crate::packages::{FileInfo, MAX_FILE, VersionInfo, check, files_json, valid_name};
-use anyhow::{Context, bail};
+use anyhow::Context;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// What `run_artifact` found: a listing, or one file and its size.
 pub enum ArtifactAnswer {
@@ -2402,7 +2403,7 @@ impl Forge {
             // Signed, and (for a tag naming a version) that version's build (mf-wgx.13, Wicket).
             let built = signed.iter().all(|p| {
                 self.package_version(repo_name, &p.package, &p.version_for(&sha)).is_ok_and(|v| {
-                    v.files.iter().any(|f| f.name.ends_with(".sig")) && crate::policy::tag_version(name).is_none_or(|x| v.files.iter().filter(|f| f.name.ends_with(".sig")).all(|f| crate::policy::file_is_version(&f.name, x)))
+                    !v.unfinished && v.files.iter().any(|f| f.name.ends_with(".sig")) && crate::policy::tag_version(name).is_none_or(|x| v.files.iter().filter(|f| f.name.ends_with(".sig")).all(|f| crate::policy::file_is_version(&f.name, x)))
                 })
             });
             if built {
@@ -2442,7 +2443,7 @@ impl Forge {
         for publish in crate::ci_publish::signed_publishes(&repo) {
             let built = publish.version_for(sha);
             let v = match self.package_version(repo_name, &publish.package, &built) {
-                Ok(v) if v.files.iter().any(|f| f.name.ends_with(".sig")) => v,
+                Ok(v) if !v.unfinished && v.files.iter().any(|f| f.name.ends_with(".sig")) => v,
                 _ => {
                     return Err(Error::Refused(json!({
                         "error": format!("{} has no signed {} build: tag a commit whose run passed (its build is signed and published only then)", &sha[..12.min(sha.len())], publish.package),
@@ -3203,8 +3204,7 @@ impl Forge {
             if !valid_name(&name) {
                 continue;
             }
-            let mut versions = self.packages.versions(repo, &name)?;
-            versions.sort_by_key(|a| std::cmp::Reverse(a.id));
+            let versions = self.listed_versions(repo, &name)?;
             let pinned = pins.iter().filter(|p| p.package == name).count();
             out.push(serde_json::json!({
                 "package": name,
@@ -3228,10 +3228,18 @@ impl Forge {
         Ok(gone)
     }
 
-    /// A package's versions, newest first.
+    /// A package's versions, newest first. One CI hasn't finished publishing isn't among them.
     pub fn package_versions(&self, repo: &str, package: &str) -> Result<Vec<VersionInfo>> {
         self.check_package(repo, Some(package), None)?;
+        self.listed_versions(repo, package)
+    }
+
+    /// The finished versions, newest first. Read under the packages lock: `finish_publish` gives
+    /// several fresh ids, and a reader between its saves would take an older one for the newest.
+    fn listed_versions(&self, repo: &str, package: &str) -> Result<Vec<VersionInfo>> {
+        let _lock = self.packages.lock_repo(repo)?;
         let mut out = self.packages.versions(repo, package)?;
+        out.retain(|v| !v.unfinished);
         out.sort_by_key(|a| std::cmp::Reverse(a.id));
         Ok(out)
     }
@@ -3274,6 +3282,10 @@ impl Forge {
             Err(Error::NotFound(m)) => return Err(self.expired_or(repo, package, version, m)),
             r => r?,
         };
+        // Half there: `mf update` would install a build whose signature isn't up yet as unsigned.
+        if v.unfinished {
+            return Err(Error::Refused(json!({ "error": format!("{package} {version} isn't finished yet: CI is still publishing it, or its publish failed") })));
+        }
         // A fetch keeps the version from retention for its window (mf-3em2).
         if let Ok(c) = crate::store::open(&self.root.dir) {
             let _ = crate::store::fetched_mark(&c, repo, package, version, now_secs());
@@ -3372,6 +3384,8 @@ impl Forge {
                 run,
                 commit: commit.map(str::to_string),
                 files: vec![],
+                // Only CI's publish of a run gives one: it says when it is whole (`finish_publish`).
+                unfinished: p.user == CI_PUBLISHER && run.is_some(),
             },
         };
         if v.files.iter().any(|f| f.name == file) {
@@ -3383,6 +3397,52 @@ impl Forge {
         v.files.push(info.clone());
         self.packages.save_version(repo, package, version, &v)?;
         Ok(info)
+    }
+
+    /// CI's publish of a version is whole (mf-6k3t): lists show it from now. A publish that was
+    /// tried again can finish after a newer main commit's, so ids, by which the newest is chosen
+    /// (by older clients too), are put back in the commits' order: versions of newer commits that
+    /// came first all get fresh ones, saved from the newest commit down, so that wherever this
+    /// stops the newest listed is still the newest commit's. The version turns whole last, so a
+    /// failed try is done again.
+    fn finish_publish(&self, repo: &str, package: &str, version: &str) -> Result<()> {
+        let path = self.repo(repo)?;
+        let _g = self.write.lock().unwrap();
+        let _lock = self.packages.lock_repo(repo)?;
+        let mut v = self.packages.version(repo, package, version)?.ok_or_else(|| Error::NotFound(format!("no version {version} of package {package}")))?;
+        let mut others = self.packages.versions(repo, package)?;
+        others.retain(|o| !o.unfinished && o.version != v.version);
+        if let Some(commit) = v.commit.clone() {
+            // A failure here must fail the publish too. A commit the repo no longer has (an upload
+            // may name any) is nobody's ancestor.
+            for o in others.iter().filter(|o| o.id > v.id) {
+                if let Some(c) = o.commit.as_ref().filter(|c| **c != commit)
+                    && git::resolve(&path, c)?.is_some()
+                    && git::is_ancestor(&path, c, &commit)?
+                {
+                    v.id = self.next_package_id()?;
+                    break;
+                }
+            }
+            // How far behind main's head each newer commit is: 0 is the head. A failure here must
+            // fail the publish, or an older build stays newest. git from 2.4x on rejects a count
+            // that no int holds.
+            let newer = if others.is_empty() { vec![] } else { git::rev_list(&path, MAIN, Some(&commit), i32::MAX as usize)? };
+            let behind: std::collections::HashMap<&str, usize> = newer.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
+            let mut above: Vec<(usize, VersionInfo)> = others.into_iter().filter_map(|o| Some((*behind.get(o.commit.as_deref()?)?, o))).collect();
+            if above.iter().any(|(_, o)| o.id < v.id) {
+                // Oldest commit first. All the ids before the first save.
+                above.sort_by_key(|(i, o)| (std::cmp::Reverse(*i), o.id));
+                for (_, o) in &mut above {
+                    o.id = self.next_package_id()?;
+                }
+                for (_, o) in above.iter().rev() {
+                    self.packages.save_version(repo, package, &o.version, o)?;
+                }
+            }
+        }
+        v.unfinished = false;
+        self.packages.save_version(repo, package, version, &v)
     }
 
     /// Delete a whole version (an upload cut short, a wrong build). A pinned one stays until
@@ -3538,9 +3598,57 @@ pub fn enqueue(forge: &Forge, job: &Job) -> anyhow::Result<()> {
     crate::hooks::spool_job(&forge.root.dir, job)
 }
 
+/// The waits between tries of a publish that failed for what may pass (mf-6k3t): a locked
+/// database, a full disk. About a minute in all.
+#[cfg(not(test))]
+const PUBLISH_WAITS: [Duration; 4] = [Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(15), Duration::from_secs(40)];
+#[cfg(test)]
+const PUBLISH_WAITS: [Duration; 4] = [Duration::from_millis(10); 4];
+
+/// Why a try at publishing failed: `Passing` is tried again.
+enum PublishFail {
+    Passing(anyhow::Error),
+    Lasting(anyhow::Error),
+}
+
+impl From<anyhow::Error> for PublishFail {
+    fn from(e: anyhow::Error) -> Self {
+        PublishFail::Passing(e)
+    }
+}
+
+impl From<std::io::Error> for PublishFail {
+    fn from(e: std::io::Error) -> Self {
+        PublishFail::Passing(e.into())
+    }
+}
+
+/// Anything but a refusal or a bad request may pass.
+fn publish_fail(what: &str, e: Error) -> PublishFail {
+    let lasting = matches!(e, Error::Refused(_) | Error::BadRequest(_));
+    let e = anyhow::anyhow!("publish: {what}: {e:?}");
+    if lasting { PublishFail::Lasting(e) } else { PublishFail::Passing(e) }
+}
+
 /// Publish a passed job's files on main as a package version (mf-22u), signing the files `sign`
-/// names with [release]'s key, signatures last. Called by the forge side of [`Worker`].
+/// names with [release]'s key, signatures last. A try that fails for what may pass is made again,
+/// going on from what it put up (mf-6k3t). Called by the forge side of [`Worker`].
 fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Result<()> {
+    let mut waits = PUBLISH_WAITS.iter();
+    loop {
+        match publish_once(worker, req) {
+            Ok(()) => return Ok(()),
+            Err(PublishFail::Lasting(e)) => return Err(e),
+            Err(PublishFail::Passing(e)) => {
+                let Some(wait) = waits.next() else { return Err(e) };
+                let _ = worker.append_log(req.log_path, format!("microforge: {e:#}; trying again in {} s\n", wait.as_secs()).as_bytes());
+                std::thread::sleep(*wait);
+            }
+        }
+    }
+}
+
+fn publish_once(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> std::result::Result<(), PublishFail> {
     let forge = worker.forge;
     let p = req.publish;
     let say = |s: String| {
@@ -3563,17 +3671,37 @@ fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Re
         }
     };
     let version = p.version_for(req.sha);
-    if forge.package_version(req.repo, &p.package, &version).is_ok() {
-        bail!("publish: {} {version} exists already (versions never change: delete it to publish again)", p.package);
-    }
+    // What an earlier try of this run put up, if anything.
+    let had = match forge.package_version(req.repo, &p.package, &version) {
+        Err(Error::NotFound(_)) => vec![],
+        Err(e) => return Err(publish_fail(&format!("reading {} {version}", p.package), e)),
+        Ok(v) if v.unfinished && v.run == Some(req.run) && v.commit.as_deref() == Some(req.sha) && v.created_by == CI_PUBLISHER => v.files,
+        Ok(v) => {
+            let half = if v.unfinished { ", half-made by an earlier run" } else { "" };
+            return Err(PublishFail::Lasting(anyhow::anyhow!("publish: {} {version} exists already{half} (versions never change: delete it to publish again)", p.package)));
+        }
+    };
     let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-    let up = |name: &str, body: &mut dyn Read| forge.package_upload_meta(&ci, req.repo, &p.package, &version, name, body, Some(req.run), Some(req.sha)).map_err(|e| anyhow::anyhow!("publish: {name}: {e:?}"));
+    let up = |name: &str, body: &mut dyn Read| forge.package_upload_meta(&ci, req.repo, &p.package, &version, name, body, Some(req.run), Some(req.sha)).map_err(|e| publish_fail(name, e));
     let mut sums = vec![];
     for (rel, path) in &files {
         let name = rel.rsplit('/').next().unwrap_or(rel);
-        let info = up(name, &mut std::fs::File::open(path)?)?;
-        say(format!("published {} {version}: {name} ({} bytes, sha256 {})", p.package, info.size, info.sha256));
-        sums.push((rel.clone(), name.to_string(), info.sha256));
+        let sha = match had.iter().find(|f| f.name == name) {
+            Some(f) => {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+                if hex::encode(hash.finalize()) != f.sha256 {
+                    return Err(PublishFail::Lasting(anyhow::anyhow!("publish: {} {version}, half-made, has another {name} (versions never change: delete it to publish again)", p.package)));
+                }
+                f.sha256.clone()
+            }
+            None => {
+                let info = up(name, &mut std::fs::File::open(path)?)?;
+                say(format!("published {} {version}: {name} ({} bytes, sha256 {})", p.package, info.size, info.sha256));
+                info.sha256
+            }
+        };
+        sums.push((rel.clone(), name.to_string(), sha));
     }
     if let Some((key, environment)) = key {
         let stem = req.job_id.split('/').next().unwrap_or("");
@@ -3585,7 +3713,7 @@ fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Re
         let prov = crate::release::Provenance { repo: req.repo, commit: req.sha, git_ref: req.git_ref, workflow: &workflow, run_id: req.run, run_attempt: req.attempt, environment: &environment };
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         for (rel, name, sha) in &sums {
-            if !signing.iter().any(|(r, _)| r == rel) {
+            if !signing.iter().any(|(r, _)| r == rel) || had.iter().any(|f| f.name == format!("{name}.sig")) {
                 continue;
             }
             let sig = crate::release::sign(&key, name, sha, &prov, at);
@@ -3593,7 +3721,7 @@ fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Re
             say(format!("signed {name}: {name}.sig (key {})", crate::release::public(&key).1));
         }
     }
-    Ok(())
+    forge.finish_publish(req.repo, &p.package, &version).map_err(|e| publish_fail(&format!("finishing {} {version}", p.package), e))
 }
 
 #[cfg(test)]

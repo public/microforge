@@ -198,12 +198,16 @@ impl PackageStore for LocalPackageStore {
 pub struct CountingStore {
     inner: LocalPackageStore,
     calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// Writes to refuse: (operation, calls of it to let by first, then how many to refuse).
+    refuse: std::sync::Mutex<Vec<(&'static str, usize, usize)>>,
+    /// `stage` (an upload's start, no lock held) waits until this path exists.
+    pub stall: std::sync::Mutex<Option<PathBuf>>,
 }
 
 #[cfg(test)]
 impl CountingStore {
     pub fn new(data_root: &Path) -> CountingStore {
-        CountingStore { inner: LocalPackageStore::new(data_root), calls: Default::default() }
+        CountingStore { inner: LocalPackageStore::new(data_root), calls: Default::default(), refuse: Default::default(), stall: Default::default() }
     }
 
     pub fn calls(&self) -> Vec<String> {
@@ -212,6 +216,29 @@ impl CountingStore {
 
     fn hit(&self, name: &str) {
         self.calls.lock().unwrap().push(name.into());
+    }
+
+    /// Lets `skip` calls of the write `op` by, then refuses `times` of them as a locked database.
+    pub fn refuse(&self, op: &'static str, skip: usize, times: usize) {
+        self.refuse.lock().unwrap().push((op, skip, times));
+    }
+
+    /// Refuses nothing from here on.
+    pub fn heal(&self) {
+        self.refuse.lock().unwrap().clear();
+    }
+
+    fn write(&self, op: &str) -> Result<()> {
+        self.hit(op);
+        for r in self.refuse.lock().unwrap().iter_mut().filter(|r| r.0 == op && r.2 > 0) {
+            if r.1 > 0 {
+                r.1 -= 1;
+            } else {
+                r.2 -= 1;
+                return Err(crate::base::Error::Internal(anyhow::anyhow!("database is locked")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -238,17 +265,21 @@ impl PackageStore for CountingStore {
     }
 
     fn save_version(&self, repo: &str, package: &str, version: &str, v: &VersionInfo) -> Result<()> {
-        self.hit("save_version");
+        self.write("save_version")?;
         self.inner.save_version(repo, package, version, v)
     }
 
     fn stage(&self, repo: &str) -> Result<tempfile::NamedTempFile> {
         self.hit("stage");
+        let stall = self.stall.lock().unwrap().clone();
+        while stall.as_ref().is_some_and(|p| !p.exists()) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         self.inner.stage(repo)
     }
 
     fn put_file(&self, repo: &str, package: &str, version: &str, file: &str, staged: &Path) -> Result<()> {
-        self.hit("put_file");
+        self.write("put_file")?;
         self.inner.put_file(repo, package, version, file, staged)
     }
 

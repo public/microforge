@@ -73,6 +73,11 @@ impl Machine {
         }
     }
 
+    /// Something beside the jobs that the run isn't over without: `ended` says it is done.
+    pub(super) fn hold(&mut self) {
+        self.running += 1;
+    }
+
     /// A job's box (or process) ended: one fewer is running.
     pub(super) fn ended(&mut self) {
         self.running = self.running.saturating_sub(1);
@@ -154,6 +159,8 @@ struct State {
     machine: Machine,
     /// The held signed files have gone out (mf-3mx).
     released: bool,
+    /// They are going out now, in their own thread.
+    releasing: bool,
     /// The run's verdict is being (or has been) written: once.
     concluded: bool,
     /// A job waits for a thread; the ticker asks again.
@@ -316,7 +323,7 @@ impl Run {
             resume_ends: p.resume_ends,
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
-            st: Mutex::new(State { note: p.note, machine, released: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
+            st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
             done: Mutex::new(None),
             regrant: Mutex::new(Vec::new()),
@@ -551,6 +558,7 @@ impl Run {
     /// A job's end, judged by the job-result handler: its verdict is on the note, and the run moves
     /// forward.
     fn job_ended(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>) {
+        let mut release = None;
         {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
@@ -581,16 +589,39 @@ impl Run {
             st.machine.ended();
             // Signed files held (mf-3mx) go out once every gating job passed (Wicket, 2026-12-04): a
             // continue-on-error job still running doesn't hold them.
-            if !st.released && held_dir(&self.forge, &self.job.repo, &self.job.sha).exists() && st.note.jobs.iter().filter(|j| !self.not_gating.contains(&j.job) && !(self.may_publish && self.signed_consumers.contains(&j.job))).all(|j| j.status == "pass") {
-                // Released under the run's lock: a concurrent event (another job's end, the ticker)
-                // must not see `released` and start a consumer before the files have gone out.
+            if !st.released && !st.releasing && held_dir(&self.forge, &self.job.repo, &self.job.sha).exists() && st.note.jobs.iter().filter(|j| !self.not_gating.contains(&j.job) && !(self.may_publish && self.signed_consumers.contains(&j.job))).all(|j| j.status == "pass") {
+                // The run waits for it, and no consumer starts before `released`.
+                st.releasing = true;
+                st.machine.hold();
                 let mut gates = st.note.clone();
                 gates.status = "pass".into();
-                release_held(&self.forge, &self.job.repo, &self.repo, &gates);
-                st.released = true;
+                release = Some(gates);
             }
         }
+        if let Some(gates) = release {
+            self.release(gates);
+        }
         self.event();
+    }
+
+    /// Publishes the held files in a thread of its own, outside the run's lock: a publish that is
+    /// tried again takes a minute (mf-6k3t), and the run's other jobs end meanwhile.
+    fn release(self: &Arc<Run>, gates: CiNote) {
+        let me = Arc::clone(self);
+        let go = move || {
+            release_held(&me.forge, &me.job.repo, &me.repo, &gates);
+            {
+                let mut st = me.st.lock().unwrap();
+                st.releasing = false;
+                st.released = true;
+                st.machine.ended();
+            }
+            me.event();
+        };
+        // Without a thread, here: late, and nothing lost.
+        if let Err(go) = ci_spawn::try_spawn("a publish", go) {
+            go()
+        }
     }
 
     /// One job's thread, from its start to its verdict.

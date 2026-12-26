@@ -36,6 +36,10 @@ pub struct VersionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     pub files: Vec<FileInfo>,
+    /// CI's publish of it hasn't put up all its files and signatures (mf-6k3t): no list shows it
+    /// and it is nobody's newest, though a fetch by its version finds it. An older mf ignores this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
 }
 
 /// A package, version or file name: letters, digits, `.`, `_` and `-`, not

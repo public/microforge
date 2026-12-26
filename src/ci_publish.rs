@@ -29,13 +29,14 @@ pub(crate) fn signed_publish_ready(forge: &Forge, repo: &str, sha: &str, run: u6
         if st.status == "pass" && st.run.is_some_and(|r| r != run) {
             return true;
         }
-        if forge.package_version(repo, &p.package, &p.version_for(sha)).is_ok() {
-            return true;
-        }
+        // Held first: files are held until their publish is over, tries and all (mf-6k3t).
         if held_dir(forge, repo, sha).join(j.id.replace('/', "__")).exists() {
             return false;
         }
-        st.status == "pass"
+        match forge.package_version(repo, &p.package, &p.version_for(sha)) {
+            Ok(v) => !v.unfinished,
+            Err(_) => st.status == "pass",
+        }
     })
 }
 
@@ -183,7 +184,10 @@ pub(crate) fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publ
         std::fs::copy(&path, &to).with_context(|| format!("holding {rel}"))?;
     }
     let meta = serde_json::json!({ "job": job.id, "run": ctx.run, "attempt": ctx.attempt, "log": log_path, "publish": p });
-    std::fs::write(held.join("publish.json"), serde_json::to_vec_pretty(&meta)?)?;
+    // Renamed into place: a release under way must never read half of it, and drop the files.
+    let tmp = held.join("publish.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
+    std::fs::rename(&tmp, held.join("publish.json"))?;
     let why = match p.sign.is_empty() {
         true => "so it waits for the run's gating jobs to pass (mf-1l4)",
         false => "is signed, so it waits for the run's gating jobs to pass (mf-3mx)",
@@ -211,14 +215,24 @@ pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &C
     if note.status == "pass" && handed.is_empty() {
         for e in entries.flatten() {
             let held = e.path();
+            // None yet: a job of the run is still putting its files there.
+            if !held.join("publish.json").exists() {
+                continue;
+            }
             let meta: serde_json::Value = match std::fs::read(held.join("publish.json")).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
                 Ok(m) => m,
                 Err(e) => {
                     eprintln!("mf ci: {repo_name}@{}: a held publish unreadable: {e:#}", &note.sha[..12]);
+                    remove_dir_best_effort(&held);
                     continue;
                 }
             };
-            let (Some(job_id), Ok(p), Some(log)) = (meta["job"].as_str(), serde_json::from_value::<workflow::Publish>(meta["publish"].clone()), meta["log"].as_str()) else { continue };
+            let (Some(job_id), Ok(p), Some(log)) = (meta["job"].as_str(), serde_json::from_value::<workflow::Publish>(meta["publish"].clone()), meta["log"].as_str()) else {
+                // Left behind, it would keep its consumers from ever being ready.
+                eprintln!("mf ci: {repo_name}@{}: a held publish incomplete: {}", &note.sha[..12], held.display());
+                remove_dir_best_effort(&held);
+                continue;
+            };
             let log = Path::new(log);
             let what = match p.sign.is_empty() {
                 true => "publishing",
@@ -246,7 +260,10 @@ pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &C
                     eprintln!("mf ci: {repo_name}@{}: logging publishing {}: {log_err:#}", &note.sha[..12], p.package);
                 }
             }
+            remove_dir_best_effort(&held);
         }
+        // Only what is done with goes: a job still running may be holding files beside it.
+        let _ = std::fs::remove_dir(&dir);
     } else {
         for e in entries.flatten() {
             let path = e.path().join("publish.json");
@@ -274,6 +291,6 @@ pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &C
                 eprintln!("mf ci: {repo_name}@{}: logging dropped publish: {e:#}", &note.sha[..12]);
             }
         }
+        remove_dir_best_effort(&dir);
     }
-    remove_dir_best_effort(&dir);
 }

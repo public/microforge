@@ -3710,6 +3710,207 @@ mod tests {
         assert!(owner_gone(None, true, &alive) && !owner_gone(None, false, &alive));
     }
 
+    /// A forge over `f`'s own root whose package store can refuse writes, and a release key.
+    fn refusing_store(f: &mut crate::testfx::Fx) -> std::sync::Arc<crate::package_store::CountingStore> {
+        moved_on_config(f);
+        let key = f.d.path().join("release.pem");
+        crate::release::keygen(&key).unwrap();
+        std::fs::write(f.forge.root.config.with_file_name(crate::release::FILE), format!("[release]\nkey_file = \"{}\"\nenvironment = \"mf-ci\"\n", key.display())).unwrap();
+        let store = std::sync::Arc::new(crate::package_store::CountingStore::new(&f.forge.root.dir));
+        f.forge = std::sync::Arc::new(Forge::with_package_store(f.forge.root.clone(), store.clone()));
+        store
+    }
+
+    /// Publishes `out` and `out2`, both signed, as run `run` of `sha`.
+    fn publish_two(f: &crate::testfx::Fx, run: u64, sha: &str) -> Result<()> {
+        use crate::ci_worker::{PublishRequest, Worker};
+        let dir = f.d.path().join("job");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["out", "out2"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let p = workflow::Publish { package: "p".into(), version: "${MF_SHA}".into(), files: vec!["out".into(), "out2".into()], sign: vec!["out".into(), "out2".into()] };
+        let log = f.d.path().join("publish.log");
+        crate::forge::InProcess::new(&f.forge).publish_files(&PublishRequest { repo: "r", repo_path: &f.bare, run, attempt: 1, sha, git_ref: MAIN, job_id: "build/build", publish: &p, dir: &dir, log_path: &log })
+    }
+
+    fn file_names(v: &crate::packages::VersionInfo) -> Vec<&str> {
+        v.files.iter().map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_publish_the_store_refuses_for_a_while_publishes_and_signs_each_file_once() {
+        // mf-6k3t: the first file, between files, a .sig, and the last step that makes it whole
+        // (two files, two signatures: saves 1-4, then the fifth).
+        for (op, skip) in [("put_file", 0), ("put_file", 1), ("put_file", 2), ("save_version", 3), ("save_version", 4)] {
+            let mut f = crate::testfx::fx();
+            let store = refusing_store(&mut f);
+            let sha = f.commit("main", Some("main"), "x");
+            store.refuse(op, skip, 3);
+            publish_two(&f, 7, &sha).unwrap();
+            let v = f.forge.package_version("r", "p", &sha).unwrap();
+            assert_eq!(file_names(&v), ["out", "out2", "out.sig", "out2.sig"], "{op} {skip}");
+            assert!(!v.unfinished, "{op} {skip}");
+            assert_eq!(f.forge.package_versions("r", "p").unwrap().len(), 1);
+            let log = std::fs::read_to_string(f.d.path().join("publish.log")).unwrap();
+            assert_eq!(log.matches("trying again").count(), 3, "{op} {skip}: {log}");
+            // A file or signature already up is not put up again (its line may be lost with its save).
+            assert!(log.matches("published p ").count() <= 2 && log.matches("signed out").count() <= 2, "{op} {skip}: {log}");
+        }
+    }
+
+    #[test]
+    fn a_half_made_version_is_no_packages_newest_and_only_its_own_run_finishes_it() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        store.refuse("put_file", 2, 100);
+        let e = format!("{:#}", publish_two(&f, 7, &sha).unwrap_err());
+        assert!(e.contains("database is locked"), "{e}");
+        // Found by its version, and nowhere that chooses one (mf update reads the list).
+        let v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert!(v.unfinished && file_names(&v) == ["out", "out2"], "{v:?}");
+        assert!(f.forge.package_versions("r", "p").unwrap().is_empty());
+        assert!(f.forge.package_list("r").unwrap()[0]["newest"].is_null());
+        store.heal();
+        let e = format!("{:#}", publish_two(&f, 8, &sha).unwrap_err());
+        assert!(e.contains("half-made by an earlier run") && e.contains("delete it"), "{e}");
+        publish_two(&f, 7, &sha).unwrap();
+        let done = f.forge.package_version("r", "p", &sha).unwrap();
+        assert!(!done.unfinished && done.files.len() == 4, "{done:?}");
+        // Whole: never changed again, not even by its own run.
+        let before = store.calls().len();
+        let e = format!("{:#}", publish_two(&f, 7, &sha).unwrap_err());
+        assert!(e.contains("exists already"), "{e}");
+        assert!(!store.calls()[before..].iter().any(|c| c == "put_file" || c == "save_version"));
+    }
+
+    #[test]
+    fn an_older_commits_publish_that_finishes_late_does_not_become_the_newest() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let older = f.commit("main", Some("main"), "older");
+        let newer = f.commit("main", Some("main"), "newer");
+        publish_two(&f, 8, &newer).unwrap();
+        publish_two(&f, 7, &older).unwrap();
+        let newest: Vec<String> = f.forge.package_versions("r", "p").unwrap().into_iter().map(|v| v.version).collect();
+        assert_eq!(newest, [newer.clone(), older.clone()]);
+        // And one begun before the newer one's, finished after it.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let older = f.commit("main", Some("main"), "older");
+        let newer = f.commit("main", Some("main"), "newer");
+        store.refuse("put_file", 1, 5);
+        publish_two(&f, 7, &older).unwrap_err();
+        publish_two(&f, 8, &newer).unwrap();
+        publish_two(&f, 7, &older).unwrap();
+        let newest: Vec<String> = f.forge.package_versions("r", "p").unwrap().into_iter().map(|v| v.version).collect();
+        assert_eq!(newest, [newer, older]);
+    }
+
+    #[test]
+    fn a_newer_commits_publish_tried_again_after_an_older_ones_is_the_newest() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let older = f.commit("main", Some("main"), "older");
+        let newer = f.commit("main", Some("main"), "newer");
+        // Begun before the older one's, finished after it.
+        store.refuse("put_file", 1, 5);
+        publish_two(&f, 8, &newer).unwrap_err();
+        publish_two(&f, 7, &older).unwrap();
+        publish_two(&f, 8, &newer).unwrap();
+        let newest: Vec<String> = f.forge.package_versions("r", "p").unwrap().into_iter().map(|v| v.version).collect();
+        assert_eq!(newest, [newer, older]);
+    }
+
+    #[test]
+    fn a_late_publish_that_stops_while_renumbering_leaves_the_newest_commits_version_newest() {
+        // Three newer commits are published, then an older one's publish finishes. Its finish
+        // saves C, B, A, then itself (after 4 saves of its files): each refused in turn.
+        for k in 0..4 {
+            let mut f = crate::testfx::fx();
+            let store = refusing_store(&mut f);
+            let shas: Vec<String> = ["late", "a", "b", "c"].into_iter().map(|m| f.commit("main", Some("main"), m)).collect();
+            for (run, sha) in shas.iter().enumerate().skip(1) {
+                publish_two(&f, run as u64, sha).unwrap();
+            }
+            let newest = || f.forge.package_versions("r", "p").unwrap().into_iter().map(|v| v.version).collect::<Vec<_>>();
+            store.refuse("save_version", 4 + k, 1000);
+            publish_two(&f, 9, &shas[0]).unwrap_err();
+            assert_eq!(newest(), [shas[3].clone(), shas[2].clone(), shas[1].clone()], "refused save {k}");
+            store.heal();
+            publish_two(&f, 9, &shas[0]).unwrap();
+            assert_eq!(newest(), [shas[3].clone(), shas[2].clone(), shas[1].clone(), shas[0].clone()], "healed after {k}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_version_is_neither_downloaded_nor_tagged() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let flow = "on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: p\n      version: ${MF_SHA}\n      files: [out]\n      sign: [out]\n";
+        f.commit_file("main", Some("main"), ".mf/workflows/build.yml", flow);
+        let older = f.commit("main", Some("main"), "older");
+        publish_two(&f, 7, &older).unwrap();
+        let newer = f.commit("main", Some("main"), "newer");
+        // All four files and signatures are up; only the last save, which makes it whole, fails.
+        store.refuse("save_version", 4, 1000);
+        publish_two(&f, 8, &newer).unwrap_err();
+        let e = format!("{:?}", f.forge.package_file("r", "p", &newer, "out").err().unwrap());
+        assert!(e.contains("isn't finished yet"), "{e}");
+        store.heal();
+        let owner = crate::config::Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let e = format!("{:?}", f.forge.tag_create(&owner, "r", "vnext", Some(&newer), None).unwrap_err());
+        assert!(e.contains("has no signed p build"), "{e}");
+        let tagged = f.forge.tag_create(&owner, "r", "vnext", None, None).unwrap();
+        assert_eq!(tagged["sha"], older.as_str(), "{tagged}");
+        publish_two(&f, 8, &newer).unwrap();
+        f.forge.package_file("r", "p", &newer, "out").unwrap();
+    }
+
+    #[test]
+    fn a_held_publish_that_says_too_little_is_dropped() {
+        let f = crate::testfx::fx();
+        let sha = f.commit("main", Some("main"), "x");
+        let held = crate::ci_publish::held_dir(&f.forge, "r", &sha).join("build");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("publish.json"), "{}").unwrap();
+        let note = serde_json::from_value(serde_json::json!({ "status": "pass", "run": 7, "sha": sha, "ref": MAIN, "started": "", "log": "" })).unwrap();
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+    }
+
+    #[test]
+    fn a_publish_tried_again_holds_up_neither_the_runs_other_jobs_nor_lets_a_consumer_start_early() {
+        // mf-6k3t: the signed package goes out mid-run, in its own thread.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let (built, slow, out) = (f.d.path().join("built"), f.d.path().join("slow"), f.d.path().join("publish-may-go"));
+        *store.stall.lock().unwrap() = Some(out.clone());
+        store.refuse("put_file", 0, 2);
+        let sig = f.forge.root.dir.join("packages/r/p/$MF_SHA/out.sig");
+        let flow = format!(
+            "on:\n  push:\n    branches: [main]\njobs:\n{}    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [out]\n      sign: [out]\n{}    continue-on-error: true\n  use:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: test -f \"{}\"\n",
+            gated_job("build", &built),
+            gated_job("slow", &slow),
+            sig.display().to_string().replace('"', "")
+        );
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        let t = main_run_running(&f, &sha, &["build/build", "build/slow"]);
+        std::fs::write(&built, "").unwrap();
+        until("the build to pass", || main_job(&f, &sha, "build/build").status == "pass");
+        // The publish is under way and can't end yet: another job's end is still recorded.
+        std::fs::write(&slow, "").unwrap();
+        until("the other job to end", || main_job(&f, &sha, "build/slow").status == "pass");
+        assert_eq!(main_job(&f, &sha, "build/use").status, "queued", "no package yet");
+        assert!(!t.is_finished(), "the run waits for its publish");
+        std::fs::write(&out, "").unwrap();
+        t.join().unwrap().unwrap();
+        assert_eq!(main_job(&f, &sha, "build/use").status, "pass", "{:?}", f.forge.ci_note(&f.bare, &sha));
+    }
+
     #[test]
     fn publish_files_puts_a_jobs_files_through_the_package_store() {
         // mf-chb.6: CI's publish path writes the package through the store seam too.
