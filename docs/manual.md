@@ -612,7 +612,7 @@ git config --global credential.https://home1.local:20000.helper \
   job's log, and `push_main` pushes nothing and says why in `mf mirror status` and the behind
   notice. The list is read at every use, so a change needs no restart. The shipped
   `deploy/wicket/program/github.toml` names `microforge = "public/microforge"`,
-  `ducat = "public/ducat"` and `oval = "public/oval"`. It sends
+  `ducat = "public/ducat"`, `oval = "public/oval"` and `footprint = "public/footprint"`. It sends
   those jobs of a branch or queue candidate to that GitHub repo: mf
   pushes one commit without parents, dated 1970, the tested tree with `.github/` replaced by main's
   `.mf/workflows/github/mf.yml` (the wrapper, human-only) and the job's script in `.mf-github/`, to

@@ -94,6 +94,8 @@ zone:
     - { host: api.github.com, methods: [GET], paths: ["/repos/public/ducat", "/repos/public/ducat/**"] }
     - { host: github.com, methods: [GET, POST], paths: ["/public/oval.git/info/refs", "/public/oval.git/git-receive-pack"], allow_dangerous: true }
     - { host: api.github.com, methods: [GET], paths: ["/repos/public/oval", "/repos/public/oval/**"] }
+    - { host: github.com, methods: [GET, POST], paths: ["/public/footprint.git/info/refs", "/public/footprint.git/git-receive-pack"], allow_dangerous: true }
+    - { host: api.github.com, methods: [GET], paths: ["/repos/public/footprint", "/repos/public/footprint/**"] }
     - { host: "*.blob.core.windows.net", methods: [GET] }
   # Held for the child box that does it, never applied to mf's own requests. The same repositories
   # as the GitHub reach above, in the same order and shape.
@@ -104,6 +106,8 @@ zone:
     - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/ducat", "/repos/public/ducat/**"] }
     - { host: github.com, header: Authorization, format: "Basic {basic:x-access-token}", secret: github-write-pat, paths: ["/public/oval.git/info/refs", "/public/oval.git/git-receive-pack"] }
     - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/oval", "/repos/public/oval/**"] }
+    - { host: github.com, header: Authorization, format: "Basic {basic:x-access-token}", secret: github-write-pat, paths: ["/public/footprint.git/info/refs", "/public/footprint.git/git-receive-pack"] }
+    - { host: api.github.com, header: Authorization, format: "Bearer {secret}", secret: github-write-pat, paths: ["/repos/public/footprint", "/repos/public/footprint/**"] }
   # What mf's own box has (wicket wk-avss5): B2 alone, so the secrets it holds are bound to the s3
   # host alone, and a small box. Its children may have anything within the zone.
   own:

@@ -1163,7 +1163,7 @@ fn the_shipped_github_toml_lists_the_public_repos() {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let repos = GithubRepos::parse(&text).unwrap();
     let got: Vec<(&str, &str)> = repos.repos.iter().map(|(r, gh)| (r.as_str(), gh.as_str())).collect();
-    assert_eq!(got, [("ducat", "public/ducat"), ("microforge", "public/microforge"), ("oval", "public/oval")], "{text}");
+    assert_eq!(got, [("ducat", "public/ducat"), ("footprint", "public/footprint"), ("microforge", "public/microforge"), ("oval", "public/oval")], "{text}");
 }
 
 #[test]
