@@ -3857,6 +3857,84 @@ mod tests {
         assert!(f.forge.package_version("r", "nightly-report", &sha).is_err(), "{n:?}");
     }
 
+    /// A workflow with one publishing job of `package`, started by `on`; signed if `sign`.
+    fn publishing_flow(on: &str, package: &str, sign: bool) -> String {
+        let sign = if sign { "      sign: [app-1.0.0-x]\n" } else { "" };
+        format!("on: {{{on}}}\njobs:\n  build:\n    steps:\n      - run: 'true'\n    publish:\n      package: {package}\n      version: ${{MF_SHA}}\n      files: [app-1.0.0-x]\n{sign}")
+    }
+
+    const ON_PUSH: &str = "push: {branches: [main]}";
+    const ON_SCHEDULE: &str = "schedule: [{cron: '0 3 * * *'}]";
+
+    fn upload(f: &crate::testfx::Fx, p: &crate::config::Principal, package: &str, version: &str, file: &str) -> crate::base::Result<()> {
+        f.forge.package_upload(p, "r", package, version, file, &mut file.as_bytes()).map(|_| ())
+    }
+
+    fn ci_principal() -> crate::config::Principal {
+        crate::config::Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    #[test]
+    fn the_publishers_of_every_trigger_make_their_packages_cis() {
+        let f = crate::testfx::fx();
+        // No workflows: nothing is CI's.
+        upload(&f, &f.owner, "weekly-main", "before", "a").unwrap();
+        for (file, on, package, sign) in [("app", ON_PUSH, "app-main", true), ("weekly", ON_SCHEDULE, "weekly-main", true), ("queued", "merge_queue: {}", "queue-report", false)] {
+            f.commit_file("main", Some("main"), &format!(".mf/workflows/{file}.yml"), &publishing_flow(on, package, sign));
+        }
+        assert_eq!(crate::ci_publish::ci_packages(&f.bare).unwrap(), ["app-main", "app-release", "queue-report", "weekly-main", "weekly-release"]);
+        for package in ["app-main", "app-release", "queue-report", "weekly-main", "weekly-release"] {
+            let e = upload(&f, &f.owner, package, "v", "a").unwrap_err();
+            assert!(format!("{e:?}").contains("only CI creates its versions"), "{package}: {e:?}");
+        }
+        upload(&f, &f.owner, "other", "v", "a").unwrap();
+        // What tags release is as before: a push's builds only.
+        let signed: Vec<String> = crate::ci_publish::signed_publishes(&f.bare).into_iter().map(|p| p.package).collect();
+        assert_eq!(signed, ["app-main"]);
+    }
+
+    #[test]
+    fn a_tag_and_a_release_wait_for_no_build_that_only_a_schedule_makes() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/workflows/app.yml", &publishing_flow(ON_PUSH, "app-main", true));
+        let sha = f.commit_file("main", None, ".mf/workflows/weekly.yml", &publishing_flow(ON_SCHEDULE, "weekly-main", true));
+        for file in ["app-1.0.0-x", "app-1.0.0-x.sig"] {
+            upload(&f, &ci_principal(), "app-main", &sha, file).unwrap();
+        }
+        let made = f.forge.tag_create(&f.owner, "r", "v1.0.0", None, None).unwrap();
+        assert_eq!((made["sha"].as_str(), made["released"].as_array().map(Vec::len)), (Some(sha.as_str()), Some(1)), "{made}");
+        let pushed = f.forge.tag_pushed(&f.owner, "r", "v1.0.0-again", &sha).unwrap();
+        assert_eq!(pushed["released"][0]["package"], "app-release", "{pushed}");
+        // The release holds its tag when its publisher comes to run on a schedule only.
+        f.commit_file("main", Some("main"), ".mf/workflows/app.yml", &publishing_flow(ON_SCHEDULE, "app-main", true));
+        assert!(f.forge.tag_locked("r", "v1.0.0"));
+        assert!(!f.forge.tag_locked("r", "v2.0.0"));
+    }
+
+    #[test]
+    fn unreadable_workflows_on_main_start_no_tokens_version_and_stop_no_publish_of_cis() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        upload(&f, &f.owner, "other", "mine", "a").unwrap();
+        let sha = f.commit_file("main", Some("main"), ".mf/workflows/weekly.yml", &publishing_flow(ON_SCHEDULE, "weekly-main", false));
+        f.commit_file("main", None, ".mf/workflows/zz.yml", "jobs: [");
+        // A file that doesn't read: a refusal that names it.
+        let e = upload(&f, &f.owner, "other", "v", "a").unwrap_err();
+        let said = format!("{e:?}");
+        assert!(matches!(e, crate::base::Error::Refused(_)) && said.contains("can't tell which packages CI publishes") && said.contains(".mf/workflows/zz.yml"), "{said}");
+        // One's own version still takes files, and CI publishes what it planned.
+        upload(&f, &f.owner, "other", "mine", "b").unwrap();
+        publish_two(&f, 1, &sha).unwrap();
+        assert!(f.forge.package_version("r", "p", &sha).is_ok());
+        // git failing is not the file's fault: try again.
+        let sha = f.commit_file("main", None, ".mf/workflows/zz.yml", "jobs:\n  t:\n    steps:\n      - run: 'true'\n");
+        upload(&f, &f.owner, "other", "readable", "a").unwrap();
+        let blob = f.git(&["rev-parse", &format!("{sha}:.mf/workflows/zz.yml")]);
+        std::fs::remove_file(f.bare.join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        let e = upload(&f, &f.owner, "other", "v", "a").unwrap_err();
+        assert!(matches!(&e, crate::base::Error::Unavailable(m) if m.contains("try again")), "{e:?}");
+    }
+
     /// Publishes `out` and `out2`, both signed, as run `run` of `sha`.
     fn publish_two(f: &crate::testfx::Fx, run: u64, sha: &str) -> Result<()> {
         publish_two_as(f, "build/build", run, sha)
@@ -5260,6 +5338,15 @@ mod tests {
         let other_steps = write("a", "a", "echo six");
         git::update_ref(&repo, &base_ref(&other_steps), &narrow, git::ZERO, "test").unwrap();
         assert_eq!(plan_of(&other_steps)[0].steps[0].run, "echo five", "steps changed too: main before's");
+        // Fewer files with any other key of the job changed: main before's.
+        for key in ["lfs: true", "warm: [target]"] {
+            let plan = |files: &str, more: &str| {
+                let text = format!("jobs:\n  b:\n{more}    steps:\n      - run: 'true'\n    publish:\n      package: p\n      version: v\n      files: [{files}]\n");
+                workflow::plan(&[("b".into(), text)], "main").unwrap().remove(0)
+            };
+            assert!(crate::ci_publish::only_narrows(&plan("a", ""), &plan("a, b", "")));
+            assert!(!crate::ci_publish::only_narrows(&plan("a", &format!("    {key}\n")), &plan("a, b", "")), "{key}");
+        }
     }
 
     #[test]

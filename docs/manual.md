@@ -108,7 +108,11 @@ own sha256 was checked. It writes over the running binary when a temp file besid
 and persisted (else into `$MF_BIN_DIR`, default `/workspace/bin`), prints the path, and for a
 fallback says to put it first on `PATH`.
 
-Any token publishes, e.g. a signed build of a commit on main:
+The versions of a package that any of main's workflows publishes, whatever starts it, and of a
+signed one's release package, are CI's to create. While a workflow file on main doesn't read, mf
+can't tell which packages those are, and a token starts no new version.
+
+Any token publishes other packages, e.g. a signed build of a commit on main:
 
 ```sh
 mf package upload builds <commit> dist/app.tar.gz dist/app.tar.gz.sig

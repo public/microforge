@@ -405,7 +405,7 @@ pub fn glob_match(glob: &str, name: &str) -> bool {
 /// The jobs that a push of `branch` triggers, across the commit's workflow
 /// files (`(file stem, text)`), in an order where every job comes after its
 /// needs. Errors name the file.
-fn check_publish(p: &Publish) -> Result<Publish> {
+pub(crate) fn check_publish(p: &Publish) -> Result<Publish> {
     if !crate::packages::valid_name(&p.package) {
         bail!("package {:?} isn't a package name", p.package);
     }

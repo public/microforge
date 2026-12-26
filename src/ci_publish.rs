@@ -224,7 +224,8 @@ pub(crate) fn hold_publish(plan: &[PlannedJob], job: &PlannedJob) -> bool {
     job.publish.as_ref().is_some_and(|p| !p.sign.is_empty() || !has_dependent(plan, &job.id))
 }
 
-/// The publish blocks of main's workflows that sign (mf-wgx.13): a tag releases their builds.
+/// The publish blocks that sign among what a push of main runs (mf-wgx.13): a tag releases their
+/// builds, so none that only something else makes.
 pub fn signed_publishes(repo: &Path) -> Vec<workflow::Publish> {
     let Ok(Some(main)) = git::resolve(repo, MAIN) else { return vec![] };
     let mut v: Vec<workflow::Publish> = match workflow_files(repo, &main).and_then(|f| workflow::plan(&f, "main")) {
@@ -245,25 +246,68 @@ pub fn release_package(package: &str) -> String {
     format!("{}-release", package.strip_suffix("-main").unwrap_or(package))
 }
 
-/// The packages main's workflows publish (`publish: package:`), read from main itself, never a
-/// branch (mf-gah.2): their versions are CI's.
-pub fn ci_packages(repo: &Path) -> Vec<String> {
-    let Ok(Some(main)) = git::resolve(repo, MAIN) else { return vec![] };
-    let mut v: Vec<String> = match workflow_files(repo, &main).and_then(|f| workflow::plan(&f, "main")) {
-        Ok(p) => p.into_iter().filter_map(|j| j.publish.map(|p| p.package)).collect(),
-        Err(e) => {
-            eprintln!("mf ci: {}: reading published packages on main: {e:#}", repo.display());
-            vec![]
-        }
+/// Why mf can't tell what main's workflows publish.
+#[derive(Debug)]
+pub enum Unknown {
+    /// A workflow file on main doesn't read as one: so until someone repairs it.
+    Broken { file: String, why: anyhow::Error },
+    /// git or the disk failed: it may work the next time.
+    Failed(anyhow::Error),
+}
+
+/// The publish blocks of every workflow on main, whatever starts it: push, schedule or merge
+/// queue. Empty where there is no main, or it has no workflows.
+pub fn publishers(repo: &Path) -> Result<Vec<workflow::Publish>, Unknown> {
+    let failed = |what: &str| Unknown::Failed(anyhow::anyhow!("{}: {what}", repo.display()));
+    let Some(main) = git::resolve(repo, MAIN).map_err(Unknown::Failed)? else {
+        // (`resolve` says None for a ref whose commit can't be read, too.)
+        return match git::ref_absent(repo, MAIN).map_err(Unknown::Failed)? {
+            true => Ok(vec![]),
+            false => Err(failed("main's commit can't be read")),
+        };
     };
+    let git = |args: &[&str]| match Command::new("git").arg("--git-dir").arg(repo).args(args).output() {
+        Ok(o) if o.status.success() => Ok(o.stdout),
+        Ok(o) => Err(failed(&format!("git {}: {}", args[0], String::from_utf8_lossy(&o.stderr).trim()))),
+        Err(e) => Err(failed(&format!("git {}: {e}", args[0]))),
+    };
+    let listing = git(&["ls-tree", "-z", "--name-only", &main, "--", &format!("{}/", workflow::DIR)])?;
+    let mut v = vec![];
+    for file in String::from_utf8_lossy(&listing).split_terminator('\0').filter(|f| f.ends_with(".yml") || f.ends_with(".yaml")) {
+        let text = git(&["cat-file", "blob", &format!("{main}:{file}")])?;
+        let read = || -> Result<Vec<workflow::Publish>> { workflow::parse(std::str::from_utf8(&text)?)?.jobs.values().filter_map(|j| j.publish.as_ref()).map(workflow::check_publish).collect() };
+        v.extend(read().map_err(|why| Unknown::Broken { file: file.into(), why })?);
+    }
+    Ok(v)
+}
+
+/// The packages whose versions are CI's alone to create, read from main itself, never a branch
+/// (mf-gah.2): those any of its workflows publishes, and the release package of each that signs.
+pub fn ci_packages(repo: &Path) -> Result<Vec<String>, Unknown> {
+    let mut v: Vec<String> = publishers(repo)?.into_iter().flat_map(|p| [(!p.sign.is_empty()).then(|| release_package(&p.package)), Some(p.package)]).flatten().collect();
     v.sort();
     v.dedup();
-    v
+    Ok(v)
 }
 
 /// Where mf records main as it was before a commit was merged onto it (mf-spl.6).
 pub fn base_ref(sha: &str) -> String {
     format!("refs/mf/base/{sha}")
+}
+
+/// Whether `now` is `was` but publishing a subset of its files, each signed exactly as before:
+/// trusted, as it can only publish less.
+pub(crate) fn only_narrows(now: &PlannedJob, was: &PlannedJob) -> bool {
+    let (Some(np), Some(wp)) = (&now.publish, &was.publish) else { return false };
+    // The whole job but its publish block, so that a new field of it is compared too.
+    let rest = |j: &PlannedJob| format!("{:?}", PlannedJob { publish: None, ..j.clone() });
+    rest(now) == rest(was)
+        && np.package == wp.package
+        && np.version == wp.version
+        && !np.files.is_empty()
+        && np.files.iter().all(|f| wp.files.contains(f))
+        && np.files.iter().all(|f| np.sign.contains(f) == wp.sign.contains(f))
+        && np.sign.iter().all(|s| np.files.contains(s))
 }
 
 /// On main, a job that publishes (and so may sign) runs as main's workflows had it before this
@@ -273,21 +317,6 @@ pub fn base_ref(sha: &str) -> String {
 /// nothing this time, and so does every publishing job of a commit mf has no record of main
 /// before (one merged by an older mf), except a repo's first commit. Each says why in
 /// `unpublished`, which the job's summary shows.
-/// Whether `now` is `was` but publishing a subset of its files, each signed exactly as before:
-/// trusted, as it can only publish less.
-pub(crate) fn only_narrows(now: &PlannedJob, was: &PlannedJob) -> bool {
-    let (Some(np), Some(wp)) = (&now.publish, &was.publish) else { return false };
-    let same_job = format!("{:?}", (&now.runs_on, &now.needs, &now.env, &now.timeout_minutes, now.continue_on_error, &now.steps))
-        == format!("{:?}", (&was.runs_on, &was.needs, &was.env, &was.timeout_minutes, was.continue_on_error, &was.steps));
-    same_job
-        && np.package == wp.package
-        && np.version == wp.version
-        && !np.files.is_empty()
-        && np.files.iter().all(|f| wp.files.contains(f))
-        && np.files.iter().all(|f| np.sign.contains(f) == wp.sign.contains(f))
-        && np.sign.iter().all(|s| np.files.contains(s))
-}
-
 pub fn publish_from_main_before(repo: &Path, sha: &str, trigger: workflow::Trigger, plan: &mut [PlannedJob]) {
     if !plan.iter().any(|j| j.publish.is_some()) {
         return;

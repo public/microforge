@@ -2495,7 +2495,9 @@ impl Forge {
     /// its name never reused.
     pub fn tag_locked(&self, repo_name: &str, name: &str) -> bool {
         let Ok(repo) = self.repo(repo_name) else { return true };
-        crate::ci_publish::signed_publishes(&repo).iter().any(|p| self.package_version(repo_name, &crate::ci_publish::release_package(&p.package), name).is_ok())
+        // Every trigger's: a release made by a push holds its tag when the workflow changes.
+        let signed = crate::ci_publish::publishers(&repo).unwrap_or_else(|_| crate::ci_publish::signed_publishes(&repo));
+        signed.iter().filter(|p| !p.sign.is_empty()).any(|p| self.package_version(repo_name, &crate::ci_publish::release_package(&p.package), name).is_ok())
     }
 
     /// Copies a planned tag's builds to their release packages (as CI, who alone makes their
@@ -3357,6 +3359,20 @@ impl Forge {
         Ok(info)
     }
 
+    /// Whether only CI creates `package`'s versions; an error where that can't be told.
+    fn is_ci_package(&self, repo_name: &str, package: &str) -> Result<bool> {
+        use crate::ci_publish::Unknown;
+        const CANT: &str = "mf can't tell which packages CI publishes";
+        match crate::ci_publish::ci_packages(&self.repo(repo_name)?) {
+            Ok(all) => Ok(all.iter().any(|c| c == package)),
+            Err(Unknown::Broken { file, why }) => Err(Error::Refused(serde_json::json!({ "error": format!("{CANT}: {file} on main doesn't read, repair it ({why:#})") }))),
+            Err(Unknown::Failed(e)) => {
+                eprintln!("mf: {repo_name}: reading main's workflows: {e:#}");
+                Err(Error::Unavailable(format!("{CANT} just now: try again")))
+            }
+        }
+    }
+
     /// Add an uploaded file to its version's version.json, the file put in place: called with
     /// the packages' lock held.
     #[allow(clippy::too_many_arguments)]
@@ -3378,10 +3394,8 @@ impl Forge {
             // A package main's workflows publish is CI's: a token can't create a version in it, so
             // none can take a version (a commit id) before CI's run publishes it.
             // So is a release package (mf-wgx.13): only a tag makes its versions, from a signed build.
-            None if p.user != crate::ci::CI_PUBLISHER && {
-                let r = self.repo(repo)?;
-                crate::ci_publish::ci_packages(&r).iter().any(|c| c == package) || crate::ci_publish::signed_publishes(&r).iter().any(|s| crate::ci_publish::release_package(&s.package) == package)
-            } => {
+            // CI's own publish doesn't depend on reading main's workflows as they now are.
+            None if p.user != crate::ci::CI_PUBLISHER && self.is_ci_package(repo, package)? => {
                 return Err(Error::Refused(serde_json::json!({
                     "error": format!("{package} is published by CI from main's workflows: only CI creates its versions")
                 })));
