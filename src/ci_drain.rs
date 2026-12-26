@@ -211,6 +211,22 @@ pub(crate) struct InFlight {
     pub(crate) job: Option<crate::hooks::Job>,
 }
 
+/// Runs waiting between the tries of a publish (mf-6k3t), by (repo, commit): a drain doesn't wait
+/// for them, as the next server takes them up.
+static PUBLISH_OWED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub(crate) fn publish_owed(repo: &str, sha: &str, owed: bool) {
+    let mut v = PUBLISH_OWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    v.retain(|(r, s)| r != repo || s != sha);
+    if owed {
+        v.push((repo.into(), sha.into()));
+    }
+}
+
+pub(crate) fn owes_publish(repo: &str, sha: &str) -> bool {
+    PUBLISH_OWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(r, s)| r == repo && s == sha)
+}
+
 pub(crate) static IN_FLIGHT: Mutex<Vec<InFlight>> = Mutex::new(Vec::new());
 
 /// Whether this process has a run of `repo`@`sha` in flight (mf-kf7v).
@@ -519,7 +535,7 @@ pub fn drain_through(on: Option<bool>, lease: Option<u64>, by: Option<&str>, thr
     if changed {
         crate::ci_line::kick_all();
     }
-    let running = IN_FLIGHT.lock().unwrap().iter().map(|f| (f.repo.clone(), f.sha.clone())).collect();
+    let running = IN_FLIGHT.lock().unwrap().iter().filter(|f| !owes_publish(&f.repo, &f.sha)).map(|f| (f.repo.clone(), f.sha.clone())).collect();
     ((draining, running), moved)
 }
 

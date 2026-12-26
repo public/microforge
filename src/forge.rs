@@ -531,12 +531,20 @@ pub struct Forge {
     /// Serialises the server's own writes (notes, main). Pushes are guarded
     /// by git's ref locking; this covers read-check-write sequences.
     pub(crate) write: Mutex<()>,
+    /// One release of a commit's held files at a time, by (repo, sha) (mf-6k3t).
+    pub(crate) releasing: HeldLocks,
+    /// Held publishes whose record couldn't be read: (tries, when the next is due, in ms).
+    pub(crate) publish_unread: Mutex<std::collections::HashMap<PathBuf, (u32, u64)>>,
+    /// The waits between the later tries of a held publish (mf-6k3t); after the last, it gives up.
+    pub(crate) publish_later: Vec<Duration>,
     /// `[serve]`'s limits; the defaults outside `mf serve`.
     pub limits: crate::config::serve::Limits,
     /// Requests being handled now, against `limits.max_requests`.
     pub(crate) busy: std::sync::atomic::AtomicUsize,
 }
 
+
+type HeldLocks = Arc<Mutex<std::collections::HashMap<(String, String), Arc<Mutex<()>>>>>;
 
 /// What tagging a commit will release (mf-wgx.13): checked by `Forge::tag_plan`.
 pub struct TagPlan {
@@ -553,13 +561,13 @@ struct TagRelease {
 impl Forge {
     pub fn new(root: Root) -> Forge {
         let packages = Arc::new(crate::package_store::LocalPackageStore::new(&root.dir));
-        Forge { root, packages, write: Mutex::new(()), limits: Default::default(), busy: Default::default() }
+        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), limits: Default::default(), busy: Default::default() }
     }
 
     /// A Forge on `root` with a store other than the local directory, for tests of the seam (mf-chb.6).
     #[cfg(test)]
     pub(crate) fn with_package_store(root: Root, packages: Arc<dyn crate::package_store::PackageStore>) -> Forge {
-        Forge { root, packages, write: Mutex::new(()), limits: Default::default(), busy: Default::default() }
+        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), limits: Default::default(), busy: Default::default() }
     }
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {
@@ -826,6 +834,22 @@ impl Forge {
 
     pub fn write_ci_note(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
         let _g = self.write.lock().unwrap();
+        self.write_ci_note_locked(repo, note)
+    }
+
+    /// Reads a commit's CI note, lets `change` alter it and writes it if it says it did, with no
+    /// other writer in between. The note and whether it was written; None where there is none.
+    pub(crate) fn update_ci_note(&self, repo: &std::path::Path, sha: &str, change: impl FnOnce(&mut CiNote) -> bool) -> Result<Option<(CiNote, bool)>> {
+        let _g = self.write.lock().unwrap();
+        let Some(mut note) = self.ci_note(repo, sha)? else { return Ok(None) };
+        let changed = change(&mut note);
+        if changed {
+            self.write_ci_note_locked(repo, &note)?;
+        }
+        Ok(Some((note, changed)))
+    }
+
+    fn write_ci_note_locked(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
         git::note_write(repo, CI_NOTES, &note.sha, &serde_json::to_string(note).unwrap())?;
         if let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")) {
             mark_queue_dirty(&self.root.dir, name);
@@ -1446,7 +1470,7 @@ impl Forge {
     /// A detached handle for a background board build: shares the data root, not this `Forge`'s
     /// write lock or request counter.
     fn detached(&self) -> Forge {
-        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), limits: self.limits, busy: Default::default() }
+        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), releasing: self.releasing.clone(), publish_unread: Default::default(), publish_later: self.publish_later.clone(), limits: self.limits, busy: Default::default() }
     }
 
     /// Builds one repo's whole board into its cache. Takes its dirty mark before building so a
@@ -3312,13 +3336,13 @@ impl Forge {
     /// Store an uploaded file. The body goes to a temporary file first, so the
     /// forge's lock is held only to check and move into place, not while it arrives.
     pub fn package_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read) -> Result<FileInfo> {
-        self.package_upload_meta(p, repo, package, version, file, body, None, None)
+        self.package_upload_meta(p, repo, package, version, file, body, None, None, None)
     }
 
     /// An upload that records the CI run and commit that published it (mf-2wg), for the packages
     /// page's "by which run and commit". A token's upload names neither.
     #[allow(clippy::too_many_arguments)]
-    pub fn package_upload_meta(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
+    pub fn package_upload_meta(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, body: &mut dyn Read, run: Option<u64>, commit: Option<&str>, job: Option<&str>) -> Result<FileInfo> {
         check("file", file)?;
         if file == "version.json" {
             return Err(Error::BadRequest("version.json is microforge's own".into()));
@@ -3345,7 +3369,7 @@ impl Forge {
 
         let _g = self.write.lock().unwrap();
         let _lock = self.packages.lock_repo(repo)?;
-        let info = self.record_upload(p, repo, package, version, file, info, tmp.path(), run, commit)?;
+        let info = self.record_upload(p, repo, package, version, file, info, tmp.path(), run, commit, job)?;
         let details = serde_json::json!({ "package": package, "version": version, "file": file, "size": info.size, "sha256": info.sha256 });
         self.audit(&self.repo(repo)?, p, "package_upload", details);
         Ok(info)
@@ -3354,12 +3378,18 @@ impl Forge {
     /// Add an uploaded file to its version's version.json, the file put in place: called with
     /// the packages' lock held.
     #[allow(clippy::too_many_arguments)]
-    fn record_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, info: FileInfo, staged: &std::path::Path, run: Option<u64>, commit: Option<&str>) -> Result<FileInfo> {
+    fn record_upload(&self, p: &Principal, repo: &str, package: &str, version: &str, file: &str, info: FileInfo, staged: &std::path::Path, run: Option<u64>, commit: Option<&str>, job: Option<&str>) -> Result<FileInfo> {
         let mut v = match self.packages.version(repo, package, version)? {
             // A version is its creator's (mf-gah.2): no one else adds a file to it, a signed build included.
             Some(v) if v.created_by != p.actor() => {
                 return Err(Error::Refused(serde_json::json!({
                     "error": format!("{package} {version} was made by {}: only it adds files to it", v.created_by)
+                })));
+            }
+            // And a job's: another job of the run would sign or finish what it half-made.
+            Some(v) if v.job.as_deref().is_some_and(|j| job != Some(j)) => {
+                return Err(Error::Refused(serde_json::json!({
+                    "error": format!("{package} {version} was begun by job {}: only it adds files to it", v.job.as_deref().unwrap_or_default())
                 })));
             }
             Some(v) => v,
@@ -3383,6 +3413,7 @@ impl Forge {
                 on_behalf_of: p.on_behalf_of(),
                 run,
                 commit: commit.map(str::to_string),
+                job: job.map(str::to_string),
                 files: vec![],
                 // Only CI's publish of a run gives one: it says when it is whole (`finish_publish`).
                 unfinished: p.user == CI_PUBLISHER && run.is_some(),
@@ -3605,10 +3636,20 @@ const PUBLISH_WAITS: [Duration; 4] = [Duration::from_secs(1), Duration::from_sec
 #[cfg(test)]
 const PUBLISH_WAITS: [Duration; 4] = [Duration::from_millis(10); 4];
 
-/// Why a try at publishing failed: `Passing` is tried again.
-enum PublishFail {
+/// Half an hour of later tries in all: meanwhile nobody is told, and the deploy waits.
+fn later_waits() -> Vec<Duration> {
+    match cfg!(test) {
+        true => vec![Duration::from_millis(10); 2],
+        false => [1, 2, 4, 8, 15].map(|m| Duration::from_secs(m * 60)).to_vec(),
+    }
+}
+
+/// Why a try at publishing failed: `Passing` is tried again; `Overtaken` leaves it to the server
+/// that took the root.
+pub(crate) enum PublishFail {
     Passing(anyhow::Error),
     Lasting(anyhow::Error),
+    Overtaken,
 }
 
 impl From<anyhow::Error> for PublishFail {
@@ -3630,20 +3671,36 @@ fn publish_fail(what: &str, e: Error) -> PublishFail {
     if lasting { PublishFail::Lasting(e) } else { PublishFail::Passing(e) }
 }
 
+/// A fault in what is published or how the server is set up (no file matches, a bad or missing
+/// key) lasts: only a read that failed some other way may pass.
+fn by_itself(e: anyhow::Error) -> PublishFail {
+    use std::io::ErrorKind::{InvalidData, NotFound, PermissionDenied};
+    let passing = e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| !matches!(io.kind(), NotFound | PermissionDenied | InvalidData)));
+    if passing { PublishFail::Passing(e) } else { PublishFail::Lasting(e) }
+}
+
 /// Publish a passed job's files on main as a package version (mf-22u), signing the files `sign`
 /// names with [release]'s key, signatures last. A try that fails for what may pass is made again,
 /// going on from what it put up (mf-6k3t). Called by the forge side of [`Worker`].
 fn publish_files(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> anyhow::Result<()> {
+    publish_tries(worker, req).map_err(|f| match f {
+        PublishFail::Passing(e) | PublishFail::Lasting(e) => e,
+        PublishFail::Overtaken => anyhow::anyhow!("publish: another mf serve has taken over"),
+    })
+}
+
+/// [`publish_files`], saying whether what it failed for may pass.
+pub(crate) fn publish_tries(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> std::result::Result<(), PublishFail> {
     let mut waits = PUBLISH_WAITS.iter();
     loop {
         match publish_once(worker, req) {
             Ok(()) => return Ok(()),
-            Err(PublishFail::Lasting(e)) => return Err(e),
             Err(PublishFail::Passing(e)) => {
-                let Some(wait) = waits.next() else { return Err(e) };
+                let Some(wait) = waits.next() else { return Err(PublishFail::Passing(e)) };
                 let _ = worker.append_log(req.log_path, format!("microforge: {e:#}; trying again in {} s\n", wait.as_secs()).as_bytes());
                 std::thread::sleep(*wait);
             }
+            Err(f) => return Err(f),
         }
     }
 }
@@ -3654,12 +3711,12 @@ fn publish_once(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> std::result
     let say = |s: String| {
         let _ = worker.append_log(req.log_path, format!("microforge: {s}\n").as_bytes());
     };
-    let files = publish_matches(req.dir, &p.files)?;
+    let files = publish_matches(req.dir, &p.files).map_err(by_itself)?;
     let signing: Vec<&(String, PathBuf)> = files.iter().filter(|(r, _)| p.sign.iter().any(|s| crate::workflow::path_match(s, r))).collect();
     let key = if signing.is_empty() {
         None
     } else {
-        match crate::release::ReleaseConfig::load(&forge.root)? {
+        match crate::release::ReleaseConfig::load(&forge.root).map_err(by_itself)? {
             // No signing set up on this server yet: publish nothing, rather than a version with
             // files and no .sig (which installers take for an upload cut short), and pass.
             None => {
@@ -3667,22 +3724,39 @@ fn publish_once(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> std::result
                 return Ok(());
             }
             // Set up but its key unreadable: a real fault, so the job errors.
-            Some(rc) => Some((crate::release::load_key(&rc.key_file)?, rc.environment)),
+            Some(rc) => Some((crate::release::load_key(&rc.key_file).map_err(by_itself)?, rc.environment)),
         }
     };
     let version = p.version_for(req.sha);
-    // What an earlier try of this run put up, if anything.
+    // The version this job of this run began, if it did (one of an mf before it kept the job).
+    let ours_begun = |v: &VersionInfo| v.run == Some(req.run) && v.commit.as_deref() == Some(req.sha) && v.created_by == CI_PUBLISHER && v.job.as_deref().is_none_or(|j| j == req.job_id);
+    // What an earlier try of this job put up, if anything.
     let had = match forge.package_version(req.repo, &p.package, &version) {
         Err(Error::NotFound(_)) => vec![],
         Err(e) => return Err(publish_fail(&format!("reading {} {version}", p.package), e)),
-        Ok(v) if v.unfinished && v.run == Some(req.run) && v.commit.as_deref() == Some(req.sha) && v.created_by == CI_PUBLISHER => v.files,
+        Ok(v) if v.unfinished && ours_begun(&v) => v.files,
+        // Put up whole, and the server stopped before it let the held files go: nothing to do.
+        Ok(v) if !v.unfinished && ours_begun(&v) && whole(&v.files, &files, key.is_some().then_some(&signing))? => return Ok(()),
+        // An earlier run of this job published it (a scheduled run on an unmoved main): left as it
+        // is. By names only, as a second build need not give the same bytes.
+        Ok(v) if published_by_another_run(&v, req, &files, &signing) => {
+            say(format!("{} {version} was published by run {} already; left as it is", p.package, v.run.unwrap_or_default()));
+            return Ok(());
+        }
         Ok(v) => {
             let half = if v.unfinished { ", half-made by an earlier run" } else { "" };
             return Err(PublishFail::Lasting(anyhow::anyhow!("publish: {} {version} exists already{half} (versions never change: delete it to publish again)", p.package)));
         }
     };
     let ci = Principal { user: CI_PUBLISHER.into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-    let up = |name: &str, body: &mut dyn Read| forge.package_upload_meta(&ci, req.repo, &p.package, &version, name, body, Some(req.run), Some(req.sha)).map_err(|e| publish_fail(name, e));
+    let ours = || match crate::serve_lock::overtaken(&forge.root.dir) {
+        true => Err(PublishFail::Overtaken),
+        false => Ok(()),
+    };
+    let up = |name: &str, body: &mut dyn Read| {
+        ours()?;
+        forge.package_upload_meta(&ci, req.repo, &p.package, &version, name, body, Some(req.run), Some(req.sha), Some(req.job_id)).map_err(|e| publish_fail(name, e))
+    };
     let mut sums = vec![];
     for (rel, path) in &files {
         let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -3721,7 +3795,38 @@ fn publish_once(worker: &InProcess<'_>, req: &PublishRequest<'_>) -> std::result
             say(format!("signed {name}: {name}.sig (key {})", crate::release::public(&key).1));
         }
     }
+    ours()?;
     forge.finish_publish(req.repo, &p.package, &version).map_err(|e| publish_fail(&format!("finishing {} {version}", p.package), e))
+}
+
+/// Whether another run of this job (or one before the record named it) put up a whole version
+/// with every file this publish names, and the signature of each it signs.
+fn published_by_another_run(v: &VersionInfo, req: &PublishRequest<'_>, files: &[(String, PathBuf)], signing: &[&(String, PathBuf)]) -> bool {
+    let has = |name: &str| v.files.iter().any(|f| f.name == name);
+    !v.unfinished
+        && v.created_by == CI_PUBLISHER
+        && v.commit.as_deref() == Some(req.sha)
+        && v.run.is_some_and(|r| r != req.run)
+        && v.job.as_deref().is_none_or(|j| j == req.job_id)
+        && files.iter().all(|(rel, _)| {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            has(name) && (!signing.iter().any(|(r, _)| r == rel) || has(&format!("{name}.sig")))
+        })
+}
+
+/// Whether a version has every one of `files`, byte for byte, and the signatures of `signing`.
+fn whole(had: &[FileInfo], files: &[(String, PathBuf)], signing: Option<&Vec<&(String, PathBuf)>>) -> anyhow::Result<bool> {
+    for (rel, path) in files {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let mut hash = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+        let sum = hex::encode(hash.finalize());
+        let signed = signing.is_none_or(|s| !s.iter().any(|(r, _)| r == rel) || had.iter().any(|f| f.name == format!("{name}.sig")));
+        if !signed || !had.iter().any(|f| f.name == name && f.sha256 == sum) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

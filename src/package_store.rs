@@ -202,12 +202,14 @@ pub struct CountingStore {
     refuse: std::sync::Mutex<Vec<(&'static str, usize, usize)>>,
     /// `stage` (an upload's start, no lock held) waits until this path exists.
     pub stall: std::sync::Mutex<Option<PathBuf>>,
+    /// The call that panics, once. Name one made outside mf's locks (`stage`), or they are poisoned.
+    pub panic_at: std::sync::Mutex<Option<&'static str>>,
 }
 
 #[cfg(test)]
 impl CountingStore {
     pub fn new(data_root: &Path) -> CountingStore {
-        CountingStore { inner: LocalPackageStore::new(data_root), calls: Default::default(), refuse: Default::default(), stall: Default::default() }
+        CountingStore { inner: LocalPackageStore::new(data_root), calls: Default::default(), refuse: Default::default(), stall: Default::default(), panic_at: Default::default() }
     }
 
     pub fn calls(&self) -> Vec<String> {
@@ -215,6 +217,8 @@ impl CountingStore {
     }
 
     fn hit(&self, name: &str) {
+        let panics = self.panic_at.lock().unwrap().take_if(|p| *p == name).is_some();
+        assert!(!panics, "{name} panics, as the test asked");
         self.calls.lock().unwrap().push(name.into());
     }
 
@@ -289,7 +293,7 @@ impl PackageStore for CountingStore {
     }
 
     fn remove_version(&self, repo: &str, package: &str, version: &str) -> Result<()> {
-        self.hit("remove_version");
+        self.write("remove_version")?;
         self.inner.remove_version(repo, package, version)
     }
 

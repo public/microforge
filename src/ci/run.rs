@@ -13,6 +13,7 @@
 //! of jobs that are running.
 
 use super::*;
+use crate::ci_publish::{drop_held, mark_publish_failed, owed_summary, publish_pass};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Weak;
 
@@ -170,6 +171,8 @@ struct State {
     /// Jobs started but waiting for the line to let them prepare (mf-8o9.3.2): no thread of theirs,
     /// no checkout; only their place in the line, which a stop gives back.
     waiting: HashMap<usize, Waiting>,
+    /// Why the run's publish was given up on (mf-6k3t).
+    publish_failed: Option<String>,
 }
 
 /// A job that waits in the line to prepare its box.
@@ -323,7 +326,7 @@ impl Run {
             resume_ends: p.resume_ends,
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
-            st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, said_at: None, waiting: HashMap::new() }),
+            st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, publish_failed: None, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
             done: Mutex::new(None),
             regrant: Mutex::new(Vec::new()),
@@ -358,6 +361,11 @@ impl Run {
 
     /// Starts the run: its first step. Jobs whose needs are met start now.
     pub(super) fn start(self: &Arc<Run>) {
+        // A resumed run may have nothing left to end, and held files still to publish (mf-6k3t).
+        let release = self.release_due(&mut self.st.lock().unwrap());
+        if let Some(gates) = release {
+            self.release(gates);
+        }
         self.event();
     }
 
@@ -558,7 +566,7 @@ impl Run {
     /// A job's end, judged by the job-result handler: its verdict is on the note, and the run moves
     /// forward.
     fn job_ended(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>) {
-        let mut release = None;
+        let release;
         {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
@@ -587,16 +595,7 @@ impl Run {
                 eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
             }
             st.machine.ended();
-            // Signed files held (mf-3mx) go out once every gating job passed (Wicket, 2026-12-04): a
-            // continue-on-error job still running doesn't hold them.
-            if !st.released && !st.releasing && held_dir(&self.forge, &self.job.repo, &self.job.sha).exists() && st.note.jobs.iter().filter(|j| !self.not_gating.contains(&j.job) && !(self.may_publish && self.signed_consumers.contains(&j.job))).all(|j| j.status == "pass") {
-                // The run waits for it, and no consumer starts before `released`.
-                st.releasing = true;
-                st.machine.hold();
-                let mut gates = st.note.clone();
-                gates.status = "pass".into();
-                release = Some(gates);
-            }
+            release = self.release_due(&mut st);
         }
         if let Some(gates) = release {
             self.release(gates);
@@ -604,16 +603,120 @@ impl Run {
         self.event();
     }
 
+    /// The note to release the held files by, when they are due and no release has begun.
+    fn release_due(&self, st: &mut State) -> Option<CiNote> {
+        // Signed files held (mf-3mx) go out once every gating job passed (Wicket, 2026-12-04): a
+        // continue-on-error job still running doesn't hold them, unless it is a publisher whose
+        // package a job waits for: released without it, that job would start without it (mf-6k3t).
+        // One that waits for a release itself holds none.
+        let needed_at_work = self.may_publish && self.consumer_publishers.iter().flatten().any(|&i| !self.signed_consumers.contains(&self.plan[i].id) && matches!(st.note.jobs[i].status.as_str(), "queued" | "running"));
+        if needed_at_work || st.released || st.releasing || !held_dir(&self.forge, &self.job.repo, &self.job.sha).exists() || !st.note.jobs.iter().filter(|j| !self.not_gating.contains(&j.job) && !(self.may_publish && self.signed_consumers.contains(&j.job))).all(|j| j.status == "pass") {
+            return None;
+        }
+        // The run waits for it, and no consumer starts before `released`.
+        st.releasing = true;
+        st.machine.hold();
+        let mut gates = st.note.clone();
+        gates.status = "pass".into();
+        Some(gates)
+    }
+
+    /// Tries the run's held publishes until each is done or given up on (mf-6k3t), holding no
+    /// lock between tries; the run's note says what is owed meanwhile. False when another server
+    /// has taken the root.
+    fn publish_until_done(&self, gates: &CiNote) -> bool {
+        let (name, sha) = (&self.job.repo, &self.job.sha);
+        let mut tries = HashMap::new();
+        let mut said = false;
+        let pass = loop {
+            let pass = publish_pass(&self.forge, name, &self.repo, gates, &mut tries);
+            if pass.overtaken {
+                return false;
+            }
+            if pass.owed.is_empty() {
+                break pass;
+            }
+            {
+                let mut st = self.st.lock().unwrap();
+                owed_summary(&mut st.note, &pass.owed);
+                st.note.status = "running".into();
+                if let Err(e) = self.write(&st.note) {
+                    eprintln!("mf ci: {name}@{}: writing that a publish is owed: {e:#}", &sha[..12.min(sha.len())]);
+                }
+            }
+            said = true;
+            // A drain waits for no publish: the next server takes it up.
+            crate::ci_drain::publish_owed(name, sha, true);
+            std::thread::sleep(pass.wait.unwrap_or_default());
+        };
+        crate::ci_drain::publish_owed(name, sha, false);
+        let mut st = self.st.lock().unwrap();
+        if said {
+            owed_summary(&mut st.note, &[]);
+        }
+        if !pass.gave_up.is_empty() {
+            self.publish_gave_up(&mut st, &pass.gave_up);
+        }
+        let mut written = true;
+        if (said || !pass.gave_up.is_empty())
+            && let Err(e) = self.write(&st.note)
+        {
+            eprintln!("mf ci: {name}@{}: writing what became of its publish: {e:#}", &sha[..12.min(sha.len())]);
+            written = false;
+        }
+        drop(st);
+        // The error is written before the files go; unwritten, the run's end drops them.
+        if written && !pass.gave_up.is_empty() {
+            drop_held(&self.forge, name, sha, self.run, Some(&pass.gave_up), "given up");
+        }
+        true
+    }
+
+    /// Marks the jobs whose publish is given up on as errors. The run is one too, unless each of
+    /// them is continue-on-error: then it counts as any failure of such a job does.
+    fn publish_gave_up(&self, st: &mut State, jobs: &[(String, String)]) {
+        let why = mark_publish_failed(&mut st.note, jobs);
+        if jobs.iter().any(|(j, _)| !self.not_gating.contains(j)) {
+            st.note.summary = Some(why.clone());
+            st.publish_failed = Some(why);
+        }
+    }
+
+    /// The publishing thread panicked: the jobs whose files are still held are errors, and the
+    /// run ends on that, which drops them.
+    fn publish_crashed(&self) {
+        crate::ci_drain::publish_owed(&self.job.repo, &self.job.sha, false);
+        let dir = held_dir(&self.forge, &self.job.repo, &self.job.sha);
+        let mut st = self.st.lock().unwrap();
+        let held: Vec<(String, String)> = st.note.jobs.iter().filter(|j| dir.join(j.job.replace('/', "__")).exists()).map(|j| (j.job.clone(), "mf failed while publishing it: mf's own log says how".to_string())).collect();
+        if held.is_empty() {
+            return;
+        }
+        self.publish_gave_up(&mut st, &held);
+        if let Err(e) = self.write(&st.note) {
+            eprintln!("mf ci: {}@{}: writing that its publish failed: {e:#}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())]);
+        }
+    }
+
     /// Publishes the held files in a thread of its own, outside the run's lock: a publish that is
     /// tried again takes a minute (mf-6k3t), and the run's other jobs end meanwhile.
     fn release(self: &Arc<Run>, gates: CiNote) {
         let me = Arc::clone(self);
         let go = move || {
-            release_held(&me.forge, &me.job.repo, &me.repo, &gates);
+            // A panic gives the hold back too, with nothing counted as released (mf-6k3t).
+            let released = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.publish_until_done(&gates))) {
+                // Another server has the root: the run stays as it is, for that one to take up.
+                Ok(false) => return,
+                Ok(true) => true,
+                Err(_) => {
+                    me.publish_crashed();
+                    false
+                }
+            };
             {
                 let mut st = me.st.lock().unwrap();
                 st.releasing = false;
-                st.released = true;
+                st.released = released;
                 st.machine.ended();
             }
             me.event();
@@ -889,6 +992,8 @@ impl Run {
         // run has its verdict already.
         settle_pending(forge, &job.repo, repo, &mut note)?;
         let (status, summary) = verdict(&note, &allowed);
+        // A publish given up on (mf-6k3t) is the run's error, whoever else ran its jobs.
+        let publish_failed = self.st.lock().unwrap().publish_failed.clone();
         // A run cancelled as unneeded (mf-b5a) is no verdict on its commit: `superseded`.
         // Main's head taking the whole run over (mf-myo.4) leaves it no verdict, even where what it
         // kept passed; taking over only some jobs leaves it the verdict of the rest (its held files
@@ -896,6 +1001,7 @@ impl Run {
         // job slipped in and failed (one starting as the sweep stopped it, or one waiting in the
         // spawn line for its turn): no main_failed notice then, and its held files are dropped.
         let (status, summary) = match self.cancelled.lock().unwrap().clone() {
+            _ if publish_failed.is_some() => ("error", publish_failed.unwrap_or_default()),
             Some(_) if self.handover.load(SeqCst) => (status, summary),
             Some(why) if status != "pass" || why.starts_with(MAIN_MOVED_ON) => ("superseded", why),
             _ => (status, summary),

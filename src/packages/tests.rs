@@ -9,9 +9,9 @@
         let f = crate::testfx::fx();
         let commit = "a".repeat(40);
         let mut one = &b"one"[..];
-        f.forge.package_upload_meta(&f.owner, "r", "builds", "v1", "app.tar.gz", &mut one, Some(7), Some(&commit)).unwrap();
+        f.forge.package_upload_meta(&f.owner, "r", "builds", "v1", "app.tar.gz", &mut one, Some(7), Some(&commit), None).unwrap();
         let mut sig = &b"sig"[..];
-        f.forge.package_upload_meta(&f.owner, "r", "builds", "v1", "app.tar.gz.sig", &mut sig, Some(7), Some(&commit)).unwrap();
+        f.forge.package_upload_meta(&f.owner, "r", "builds", "v1", "app.tar.gz.sig", &mut sig, Some(7), Some(&commit), None).unwrap();
         let mut two = &b"two"[..];
         f.forge.package_upload(&f.owner, "r", "builds", "v2", "app.tar.gz", &mut two).unwrap();
         let list = f.forge.package_list("r").unwrap();

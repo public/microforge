@@ -26,6 +26,17 @@ pub fn holder() -> Option<&'static str> {
     HOLDER.get().map(String::as_str)
 }
 
+/// Whether serve.lock names another server than the one `me` is: this one stalled past `stale` and
+/// was overtaken (mf-6k3t). A lock that can't be read says nothing.
+fn taken_from(root: &Path, me: Option<&str>) -> bool {
+    me.is_some_and(|me| read(&root.join(FILE)).is_some_and(|(who, _)| who != me))
+}
+
+/// Whether another server has taken the root from this process.
+pub fn overtaken(root: &Path) -> bool {
+    taken_from(root, holder())
+}
+
 /// Whether this process is the data root's leader. Today that's the one mf serve holding
 /// serve.lock; a second server or a worker-only process never is.
 pub fn is_leader() -> bool {
@@ -199,6 +210,18 @@ mod tests {
 
     /// A process that never kept serve.lock (a second server, a worker-only process, this test)
     /// runs none of the once-per-root loops: each goes through as_leader (mf-chb.5).
+    #[test]
+    fn a_root_is_taken_only_from_a_holder_the_lock_no_longer_names() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!taken_from(d.path(), Some("a:1:x")), "no lock says nothing");
+        std::fs::write(d.path().join(FILE), "a:1:x\n5\n").unwrap();
+        assert!(!taken_from(d.path(), Some("a:1:x")));
+        assert!(taken_from(d.path(), Some("a:2:y")));
+        assert!(!taken_from(d.path(), None), "a process that holds nothing has nothing taken");
+        std::fs::write(d.path().join(FILE), "garbled").unwrap();
+        assert!(!taken_from(d.path(), Some("a:2:y")));
+    }
+
     #[test]
     fn a_process_that_isnt_leader_runs_no_singleton_loop() {
         assert!(!is_leader());

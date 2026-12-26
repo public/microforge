@@ -348,6 +348,10 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         // A plan that can't be read is the run's own error, which plan_run says.
         _ => vec![],
     };
+    // A publish of this commit under way is this commit's run's to finish (mf-6k3t).
+    if crate::ci_publish::publish_due(forge, &job.repo, &job.sha) {
+        return Ok(false);
+    }
     let Some(head) = (!to_run.is_empty()).then(|| covering_head(repo, &job.sha, &to_run)).flatten() else { return Ok(false) };
     let run = next_run(forge)?;
     in_flight_stage(&job.repo, &job.sha, Stage::Run(run));
@@ -1384,6 +1388,10 @@ pub(crate) fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNo
             eprintln!("mf ci: {repo_name}@{}: settling its pending jobs: {e:#}", &r.sha[..12]);
             continue;
         }
+        // The one "pass" written before its held publish (mf-6k3t): the run is over, so there is
+        // nothing to hold back. A consumer still waits for the files to be released
+        // (signed_publish_ready), and a publish given up on turns this pass into the error
+        // (release_held, through `concluded`).
         let (status, summary) = verdict(&dep, &continue_on_error_jobs(repo, &r.sha, &dep.git_ref));
         dep.status = status.into();
         dep.summary = Some(summary);
@@ -3723,6 +3731,10 @@ mod tests {
 
     /// Publishes `out` and `out2`, both signed, as run `run` of `sha`.
     fn publish_two(f: &crate::testfx::Fx, run: u64, sha: &str) -> Result<()> {
+        publish_two_as(f, "build/build", run, sha)
+    }
+
+    fn publish_two_as(f: &crate::testfx::Fx, job_id: &str, run: u64, sha: &str) -> Result<()> {
         use crate::ci_worker::{PublishRequest, Worker};
         let dir = f.d.path().join("job");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3731,7 +3743,7 @@ mod tests {
         }
         let p = workflow::Publish { package: "p".into(), version: "${MF_SHA}".into(), files: vec!["out".into(), "out2".into()], sign: vec!["out".into(), "out2".into()] };
         let log = f.d.path().join("publish.log");
-        crate::forge::InProcess::new(&f.forge).publish_files(&PublishRequest { repo: "r", repo_path: &f.bare, run, attempt: 1, sha, git_ref: MAIN, job_id: "build/build", publish: &p, dir: &dir, log_path: &log })
+        crate::forge::InProcess::new(&f.forge).publish_files(&PublishRequest { repo: "r", repo_path: &f.bare, run, attempt: 1, sha, git_ref: MAIN, job_id, publish: &p, dir: &dir, log_path: &log })
     }
 
     fn file_names(v: &crate::packages::VersionInfo) -> Vec<&str> {
@@ -3778,9 +3790,12 @@ mod tests {
         publish_two(&f, 7, &sha).unwrap();
         let done = f.forge.package_version("r", "p", &sha).unwrap();
         assert!(!done.unfinished && done.files.len() == 4, "{done:?}");
-        // Whole: never changed again, not even by its own run.
+        // Whole: never changed again. Its own job finds it done, in this run or a later one;
+        // another job is refused.
         let before = store.calls().len();
-        let e = format!("{:#}", publish_two(&f, 7, &sha).unwrap_err());
+        publish_two(&f, 7, &sha).unwrap();
+        publish_two(&f, 8, &sha).unwrap();
+        let e = format!("{:#}", publish_two_as(&f, "other/build", 8, &sha).unwrap_err());
         assert!(e.contains("exists already"), "{e}");
         assert!(!store.calls()[before..].iter().any(|c| c == "put_file" || c == "save_version"));
     }
@@ -3868,16 +3883,630 @@ mod tests {
         f.forge.package_file("r", "p", &newer, "out").unwrap();
     }
 
+    /// A passed run's note with job `build/build`, posted as a gone or live worker's.
+    fn ended_note(f: &crate::testfx::Fx, sha: &str, status: &str) -> CiNote {
+        let note: CiNote = serde_json::from_value(serde_json::json!({ "status": status, "run": 7, "sha": sha, "ref": MAIN, "started": "", "log": "", "summary": "1 job(s) passed", "worker": me(), "jobs": [{ "job": "build/build", "runs_on": "default", "status": "pass" }] })).unwrap();
+        crate::forge::InProcess::new(&f.forge).post_result("r", &note).unwrap();
+        note
+    }
+
+    /// What run 7's build/build holds to publish: `out`, signed.
+    fn hold_out(f: &crate::testfx::Fx, sha: &str) -> std::path::PathBuf {
+        let dir = crate::ci_publish::held_dir(&f.forge, "r", sha).join("build__build");
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("files/out"), "out").unwrap();
+        let meta = serde_json::json!({ "job": "build/build", "run": 7, "attempt": 1, "log": f.d.path().join("publish.log"), "publish": { "package": "p", "version": "${MF_SHA}", "files": ["out"], "sign": ["out"] } });
+        std::fs::write(dir.join("publish.json"), meta.to_string()).unwrap();
+        dir
+    }
+
     #[test]
-    fn a_held_publish_that_says_too_little_is_dropped() {
+    fn a_held_publish_that_says_too_little_is_an_error_not_a_silent_drop() {
         let f = crate::testfx::fx();
         let sha = f.commit("main", Some("main"), "x");
-        let held = crate::ci_publish::held_dir(&f.forge, "r", &sha).join("build");
-        std::fs::create_dir_all(&held).unwrap();
-        std::fs::write(held.join("publish.json"), "{}").unwrap();
-        let note = serde_json::from_value(serde_json::json!({ "status": "pass", "run": 7, "sha": sha, "ref": MAIN, "started": "", "log": "" })).unwrap();
+        for damaged in [Some("{}"), Some("{"), None] {
+            let held = hold_out(&f, &sha);
+            match damaged {
+                Some(text) => std::fs::write(held.join("publish.json"), text).unwrap(),
+                None => std::fs::remove_file(held.join("publish.json")).unwrap(),
+            }
+            let note = ended_note(&f, &sha, "pass");
+            crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+            let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!(n.status, "error", "{damaged:?}: {n:?}");
+            assert!(n.summary.as_deref().unwrap_or("").starts_with("publish failed: build/build: the record of what to publish"), "{damaged:?}: {n:?}");
+            assert_eq!(n.jobs[0].status, "error");
+            assert!(!held.exists());
+        }
+    }
+
+    #[test]
+    fn an_ended_runs_publish_is_tried_again_by_the_sweep_and_given_up_on_as_its_error() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 1, usize::MAX);
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        let note = ended_note(&f, &sha, "pass");
         crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert!(n.summary.as_deref().unwrap().starts_with("1 job(s) passed; publishing: p: ") && n.summary.as_deref().unwrap().contains("database is locked"), "{n:?}");
+        assert!(held.exists() && f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        until("the publish to be given up on", || {
+            crate::ci_workers::publish_held_by_ended_runs(&f.forge);
+            !held.exists()
+        });
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!((n.status.as_str(), n.jobs[0].status.as_str()), ("error", "error"), "{n:?}");
+        assert!(n.summary.as_deref().unwrap().starts_with("publish failed: build/build: ") && n.summary.as_deref().unwrap().contains("database is locked"), "{n:?}");
+        assert!(f.forge.package_version("r", "p", &sha).is_err(), "the half-made version is removed");
+    }
+
+    #[test]
+    fn a_given_up_publish_whose_version_cannot_be_removed_yet_is_kept_and_a_rerun_publishes() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        // A half-made version, and nothing removes it: the lock that made mf give up is still there.
+        store.refuse("put_file", 1, usize::MAX);
+        store.refuse("remove_version", 0, usize::MAX);
+        let (sha, ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(10); 2]);
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        assert_eq!(main_job(&f, &sha, "build/build").status, "error");
+        let held = crate::ci_publish::held_dir(&f.forge, "r", &sha).join("build__build");
+        assert!(held.exists() && f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        // The publish would work again, the removal not yet: the job says so and keeps the record.
+        store.heal();
+        store.refuse("remove_version", 0, usize::MAX);
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        assert_eq!(main_job(&f, &sha, "build/build").status, "error");
+        assert!(held.exists() && f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        store.heal();
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        let v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert_eq!((file_names(&v), v.unfinished), (vec!["out", "out.sig"], false));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
         assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+    }
+
+    #[test]
+    fn a_give_up_whose_error_cannot_be_written_keeps_the_held_files() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 0, usize::MAX);
+        // Tries enough that none is given up on before the notes are locked, however slow the box.
+        let (sha, _ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(100); 100_000]);
+        let t = run_on_a_thread(&f, &sha);
+        until("a publish to be owed", || summary_of(&f, &sha).contains("publishing: p: "));
+        // Every note write fails from here: git finds the notes ref locked. Then the fault is one
+        // that lasts (no file matches), and the publish is given up on.
+        let lock = f.bare.join(format!("{}.lock", crate::base::CI_NOTES));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "").unwrap();
+        let held = crate::ci_publish::held_dir(&f.forge, "r", &sha).join("build__build");
+        std::fs::rename(held.join("files"), held.join("files.gone")).unwrap();
+        assert!(t.join().unwrap().is_err(), "the run's end can't write either");
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "running");
+        assert!(held.join("publish.json").exists());
+    }
+
+    /// A main run's commit whose `build` is continue-on-error and publishes `files`, signing
+    /// `out`; with `consumer`, `use` needs the package. No other job: one ending while `build`
+    /// still counts as running would release, and end the run, without its publish.
+    fn optional_publisher(f: &mut crate::testfx::Fx, later: Vec<Duration>, step: &str, files: &str, consumer: bool) -> (String, std::path::PathBuf) {
+        Arc::get_mut(&mut f.forge).unwrap().publish_later = later;
+        let ran = f.d.path().join("ran");
+        let flow = format!("on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: default\n    continue-on-error: true\n    steps:\n      - run: {step}\n    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [{files}]\n      sign: [out]\n");
+        let flow = match consumer {
+            true => format!("{flow}  use:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: echo ran >> '{}'\n", ran.display()),
+            false => flow,
+        };
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        (sha, ran)
+    }
+
+    #[test]
+    fn a_continue_on_error_job_whose_hold_stops_midway_leaves_the_run_passing() {
+        // mf-6k3t: files held, no publish.json: that was read as a record that says too little.
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let (sha, _ran) = optional_publisher(&mut f, vec![], "echo hi > out; echo no > sealed; chmod 000 sealed", "out, sealed", false);
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        let build = main_job(&f, &sha, "build/build");
+        assert_eq!(build.status, "error");
+        // Its own account of what went wrong, not one of a publish given up on.
+        assert!(build.summary.as_deref().unwrap_or("").contains("holding sealed"), "{build:?}");
+        assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+    }
+
+    #[test]
+    fn a_continue_on_error_jobs_publish_given_up_on_is_its_error_and_not_the_runs() {
+        // Without a consumer the run passes; one that needs the package is skipped, and that
+        // counts as after any failure of such a job.
+        for consumer in [false, true] {
+            let mut f = crate::testfx::fx();
+            let store = refusing_store(&mut f);
+            store.refuse("put_file", 0, usize::MAX);
+            let (sha, ran) = optional_publisher(&mut f, vec![Duration::from_millis(10); 2], "echo hi > out", "out", consumer);
+            run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+            let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!(n.status, if consumer { "fail" } else { "pass" }, "{n:?}");
+            assert!(summary_of(&f, &sha).contains("not passed but continue-on-error: build/build"), "{n:?}");
+            let build = main_job(&f, &sha, "build/build");
+            assert_eq!(build.status, "error");
+            assert!(build.summary.as_deref().unwrap_or("").starts_with("publish failed: "), "{build:?}");
+            if consumer {
+                assert_eq!(main_job(&f, &sha, "build/use").status, "skipped");
+                assert!(!ran.exists(), "the consumer needs the package");
+            }
+            assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+        }
+    }
+
+    #[test]
+    fn a_release_waits_for_a_continue_on_error_publisher_whose_package_a_job_needs() {
+        // mf-6k3t: another signed publish's release began while `build` was at work, and counted
+        // for its consumer too.
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let (gate, ran) = (f.d.path().join("gate"), f.d.path().join("ran"));
+        let sig = f.forge.root.dir.join("packages/r/p/$MF_SHA/out.sig").display().to_string().replace('"', "");
+        let publisher = |job: &str, package: &str, step: &str, more: &str| format!("  {job}:\n    runs-on: default\n{more}    steps:\n      - run: {step}\n    publish:\n      package: {package}\n      version: ${{MF_SHA}}\n      files: [out]\n      sign: [out]\n");
+        let flow = format!("on:\n  push:\n    branches: [main]\njobs:\n{}{}  use:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: test -f \"{sig}\" && echo ran >> '{}'\n", publisher("first", "q", "echo hi > out", ""), publisher("build", "p", &format!("while [ ! -e '{}' ]; do sleep 0.05; done; echo hi > out", gate.display()), "    continue-on-error: true\n"), ran.display());
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        let t = run_on_a_thread(&f, &sha);
+        until("the other publisher to pass", || f.forge.ci_note(&f.bare, &sha).ok().flatten().is_some_and(|n| n.jobs.iter().any(|j| j.job == "build/first" && j.status == "pass")));
+        // Time for a release that shouldn't happen to be over.
+        std::thread::sleep(Duration::from_secs(1));
+        std::fs::write(&gate, "").unwrap();
+        t.join().unwrap().unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap_or_default(), "ran\n", "{n:?}");
+    }
+
+    #[test]
+    fn an_ended_runs_continue_on_error_publish_given_up_on_leaves_it_passing() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        // `out` goes up and its signature never: a half-made version, which nothing removes.
+        store.refuse("put_file", 1, usize::MAX);
+        store.refuse("remove_version", 0, usize::MAX);
+        let (sha, _ran) = optional_publisher(&mut f, vec![], "echo hi > out", "out", false);
+        let held = hold_out(&f, &sha);
+        let note = ended_note(&f, &sha, "pass");
+        let mut puts = 0;
+        // Twice: the second finds it given up on, with its files kept for the half-made version.
+        for round in 0..2 {
+            crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+            let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!((n.status.as_str(), n.jobs[0].status.as_str()), ("pass", "error"), "{round}: {n:?}");
+            assert!(n.summary.as_deref().unwrap_or("").contains("continue-on-error: build/build"), "{n:?}");
+            assert!(held.exists(), "{round}");
+            let now = store.calls().iter().filter(|c| *c == "put_file").count();
+            assert!(round == 0 || now == puts, "given up on is not tried again: {now} {puts}");
+            puts = now;
+        }
+        store.heal();
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert!(!held.exists());
+        assert!(f.forge.package_version("r", "p", &sha).is_err(), "the half-made version went");
+    }
+
+    #[test]
+    fn a_job_already_given_up_on_is_not_published_though_its_record_doesnt_say_so() {
+        // Its tries couldn't be written (a full disk), or mf stopped before they were.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("remove_version", 0, usize::MAX);
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        let mut note = ended_note(&f, &sha, "pass");
+        note.jobs[0].status = "error".into();
+        note.jobs[0].summary = Some("publish failed: gone".into());
+        let pass = crate::ci_publish::publish_pass(&f.forge, "r", &f.bare, &note, &mut Default::default());
+        assert_eq!(pass.gave_up, vec![("build/build".to_string(), "gone".to_string())]);
+        assert!(held.join("publish.json").exists());
+        assert!(store.calls().is_empty(), "{:?}", store.calls());
+    }
+
+    #[test]
+    fn a_give_up_drops_only_the_given_up_jobs_files() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 0, usize::MAX);
+        Arc::get_mut(&mut f.forge).unwrap().publish_later = vec![];
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        // Another job of the run, still at work, has its files held too.
+        let other = held.with_file_name("build__two");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(held.join("publish.json"), other.join("publish.json")).unwrap();
+        let mut note = ended_note(&f, &sha, "pass");
+        note.jobs.push(serde_json::from_value(serde_json::json!({ "job": "build/two", "runs_on": "default", "status": "running" })).unwrap());
+        crate::forge::InProcess::new(&f.forge).post_result("r", &note).unwrap();
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert_eq!(main_job(&f, &sha, "build/build").status, "error");
+        assert!(!held.exists());
+        assert!(other.join("publish.json").exists());
+    }
+
+    /// Rewrites what `held`'s record says `run` held it.
+    fn held_by(held: &std::path::Path, run: u64) {
+        let file = held.join("publish.json");
+        let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        m["run"] = run.into();
+        std::fs::write(file, m.to_string()).unwrap();
+    }
+
+    #[test]
+    fn what_a_newer_run_holds_is_left_to_it_and_an_older_runs_is_never_published() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        held_by(&held, 8);
+        // An older run's note, ended either way (the sweep's), touches nothing run 8 holds.
+        for status in ["error", "pass"] {
+            crate::ci_publish::release_held(&f.forge, "r", &f.bare, &ended_note(&f, &sha, status));
+            assert!(held.join("files/out").exists(), "{status}");
+            assert!(f.forge.package_version("r", "p", &sha).is_err(), "{status}");
+        }
+        // What run 3 held is not run 7's job's to publish.
+        held_by(&held, 3);
+        let mut note = ended_note(&f, &sha, "pass");
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert!(!held.exists());
+        assert!(f.forge.package_version("r", "p", &sha).is_err());
+        // Unless the job is the one kept from run 3.
+        let held = hold_out(&f, &sha);
+        held_by(&held, 3);
+        note.jobs[0].run = Some(3);
+        crate::forge::InProcess::new(&f.forge).post_result("r", &note).unwrap();
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert_eq!(f.forge.package_version("r", "p", &sha).unwrap().run, Some(3));
+        assert!(!held.exists());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_tried_again_not_given_up_on() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        Arc::get_mut(&mut f.forge).unwrap().publish_later = vec![Duration::ZERO; 3];
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        let (file, aside) = (held.join("publish.json"), held.join("aside"));
+        // A directory in its place: it is there, and reading it fails.
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let note = ended_note(&f, &sha, "pass");
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert!(summary_of(&f, &sha).contains("can't be read"), "{n:?}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert!(!held.exists());
+        assert!(!f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        assert!(!summary_of(&f, &sha).contains("publishing"), "{}", summary_of(&f, &sha));
+        // Never readable: given up on after its tries.
+        let held = hold_out(&f, &sha);
+        std::fs::remove_file(held.join("publish.json")).unwrap();
+        std::fs::create_dir(held.join("publish.json")).unwrap();
+        for _ in 0..4 {
+            crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        }
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "error");
+        assert!(held.exists(), "what can't be read isn't thrown away");
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_not_no_file_matched() {
+        let d = tempfile::tempdir().unwrap();
+        let looped = d.path().join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let e = crate::ci_worker::publish_matches(&looped, &["out".into()]).unwrap_err();
+        assert!(e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some()), "{e:#}");
+        let e = crate::ci_worker::publish_matches(&d.path().join("none"), &["out".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("matched no file"), "{e:#}");
+    }
+
+    #[test]
+    fn a_job_still_at_work_has_its_held_files_left_alone() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        let mut note = ended_note(&f, &sha, "pass");
+        for status in ["running", "queued"] {
+            note.jobs[0].status = status.into();
+            let pass = crate::ci_publish::publish_pass(&f.forge, "r", &f.bare, &note, &mut Default::default());
+            assert!(pass.owed.is_empty() && pass.gave_up.is_empty(), "{status}");
+            assert!(held.join("publish.json").exists(), "{status}");
+            assert!(store.calls().is_empty(), "{status}: {:?}", store.calls());
+        }
+    }
+
+    #[test]
+    fn the_dispatcher_tries_an_ended_runs_owed_publish_again() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 0, usize::MAX);
+        Arc::get_mut(&mut f.forge).unwrap().publish_later = vec![Duration::from_millis(100); 500];
+        let sha = f.commit("main", Some("main"), "x");
+        let held = hold_out(&f, &sha);
+        let note = ended_note(&f, &sha, "pass");
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert!(held.exists());
+        store.heal();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = { let (forge, stop) = (f.forge.clone(), stop.clone()); std::thread::spawn(move || crate::ci_workers::run_dispatcher(forge, 256, stop, chrono::Utc::now())) };
+        until("the sweep to publish it", || !held.exists());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        d.join().unwrap();
+        assert!(!f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+    }
+
+    #[test]
+    fn a_scheduled_run_finds_the_commit_published_and_leaves_it() {
+        // mf-6k3t: main unmoved between two nights, the publishing job builds again as a new run.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let flow = "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '0 3 * * *'\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: date +%s%N > out\n    publish:\n      package: p\n      version: ${MF_SHA}\n      files: [out]\n      sign: [out]\n";
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        let first = f.forge.package_version("r", "p", &sha).unwrap();
+        let calls = store.calls().len();
+        let mut job = push_job(MAIN, &sha);
+        job.scheduled = vec!["build".into()];
+        run_commit(&f.forge, &job, None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert!(Some(n.run) != first.run && !summary_of(&f, &sha).contains("publish"), "{n:?}");
+        let v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert_eq!(serde_json::to_value(&v).unwrap(), serde_json::to_value(&first).unwrap());
+        assert!(!store.calls()[calls..].iter().any(|c| c == "put_file" || c == "save_version"));
+        assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), n.run, Some("build/build"))).unwrap();
+        assert!(log.contains(&format!("p {sha} was published by run {} already; left as it is", first.run.unwrap())), "{log}");
+    }
+
+    #[test]
+    fn a_later_run_is_refused_a_version_that_lacks_a_signature() {
+        let mut f = crate::testfx::fx();
+        refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        publish_two(&f, 7, &sha).unwrap();
+        let mut v = f.forge.package_version("r", "p", &sha).unwrap();
+        v.files.retain(|f| f.name != "out2.sig");
+        f.forge.packages.save_version("r", "p", &sha, &v).unwrap();
+        let e = format!("{:#}", publish_two(&f, 8, &sha).unwrap_err());
+        assert!(e.contains("exists already"), "{e}");
+    }
+
+    #[test]
+    fn a_version_already_whole_is_left_as_it_is_and_its_held_files_go() {
+        // mf-6k3t: the server stopped between finishing the version and dropping the held files.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        hold_out(&f, &sha);
+        let note = ended_note(&f, &sha, "pass");
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        let puts = || store.calls().iter().filter(|c| *c == "put_file").count();
+        assert_eq!(puts(), 2);
+        let held = hold_out(&f, &sha);
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!((n.status.as_str(), n.summary.as_deref()), ("pass", Some("1 job(s) passed")), "{n:?}");
+        assert!(!held.exists());
+        assert_eq!(puts(), 2);
+    }
+
+    /// Main with a signed publish of `p` by `build`, and `use`, which passes only once the
+    /// signature is up and then appends to `ran`.
+    fn signed_with_consumer(f: &mut crate::testfx::Fx, later: Vec<Duration>) -> (String, std::path::PathBuf) {
+        Arc::get_mut(&mut f.forge).unwrap().publish_later = later;
+        let ran = f.d.path().join("ran");
+        let sig = f.forge.root.dir.join("packages/r/p/$MF_SHA/out.sig").display().to_string().replace('"', "");
+        let flow = format!("on:\n  push:\n    branches: [main]\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [out]\n      sign: [out]\n  use:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: test -f \"{sig}\" && echo ran >> '{}'\n", ran.display());
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        (sha, ran)
+    }
+
+    fn run_on_a_thread(f: &crate::testfx::Fx, sha: &str) -> std::thread::JoinHandle<Result<()>> {
+        let (forge, job) = (f.forge.clone(), push_job(MAIN, sha));
+        std::thread::spawn(move || run_commit(&forge, &job, None))
+    }
+
+    fn summary_of(f: &crate::testfx::Fx, sha: &str) -> String {
+        f.forge.ci_note(&f.bare, sha).ok().flatten().and_then(|n| n.summary).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_publish_owed_shows_on_the_run_and_publishes_once_the_fault_is_gone() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 0, usize::MAX);
+        let (sha, ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(100); 500]);
+        let t = run_on_a_thread(&f, &sha);
+        until("a publish to be owed", || summary_of(&f, &sha).contains("publishing: p: "));
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "running", "{n:?}");
+        assert_eq!(main_job(&f, &sha, "build/build").status, "pass");
+        assert!(summary_of(&f, &sha).contains("database is locked"), "{n:?}");
+        assert!(!ran.exists(), "the consumer waits");
+        assert!(crate::ci_drain::owes_publish("r", &sha), "a drain doesn't wait for it");
+        store.heal();
+        t.join().unwrap().unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert!(!summary_of(&f, &sha).contains("publishing"), "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        assert!(!f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        assert!(!crate::ci_drain::owes_publish("r", &sha));
+    }
+
+    #[test]
+    fn a_pass_written_before_its_publish_still_holds_its_consumer_until_the_release() {
+        // mf-6k3t: an older main run that took the head's pass, its own publish still owed.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 0, usize::MAX);
+        let (sha, ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(100); 500]);
+        hold_out(&f, &sha);
+        let note = ended_note(&f, &sha, "pass");
+        crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+        assert!(summary_of(&f, &sha).contains("publishing: p: "), "{}", summary_of(&f, &sha));
+        let t = run_on_a_thread(&f, &sha);
+        until("the rerun to owe the publish", || crate::ci_drain::owes_publish("r", &sha));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ran.exists(), "the consumer waits");
+        store.heal();
+        t.join().unwrap().unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+    }
+
+    #[test]
+    fn a_publish_that_panics_ends_the_run_as_an_error_and_releases_nothing() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        *store.panic_at.lock().unwrap() = Some("stage");
+        let (sha, ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(10); 2]);
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "error", "{n:?}");
+        assert!(summary_of(&f, &sha).starts_with("publish failed: build/build: mf failed while publishing"), "{n:?}");
+        assert_eq!(main_job(&f, &sha, "build/use").status, "skipped");
+        assert!(!ran.exists());
+        assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+    }
+
+    #[test]
+    fn a_version_belongs_to_the_job_that_began_it() {
+        use crate::ci_worker::{PublishRequest, Worker};
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        let p = workflow::Publish { package: "p".into(), version: "${MF_SHA}".into(), files: vec!["out*".into()], sign: vec!["out*".into()] };
+        let publish = |job: &str, name: &str| {
+            let dir = f.d.path().join(job);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(name), name).unwrap();
+            let log = f.d.path().join("publish.log");
+            crate::forge::InProcess::new(&f.forge).publish_files(&PublishRequest { repo: "r", repo_path: &f.bare, run: 7, attempt: 1, sha: &sha, git_ref: MAIN, job_id: &format!("build/{job}"), publish: &p, dir: &dir, log_path: &log })
+        };
+        store.refuse("put_file", 1, 1000);
+        publish("first", "out").unwrap_err();
+        store.heal();
+        let e = publish("second", "out2").unwrap_err().to_string();
+        assert!(e.contains("exists already, half-made"), "{e}");
+        assert!(f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+        publish("first", "out").unwrap();
+        let v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert_eq!((file_names(&v), v.unfinished), (vec!["out", "out.sig"], false));
+    }
+
+    #[test]
+    fn a_half_made_version_with_no_job_in_its_record_is_finished_by_its_run() {
+        // mf-6k3t: one an mf before the record kept the job half-made.
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        let sha = f.commit("main", Some("main"), "x");
+        store.refuse("put_file", 2, 100);
+        publish_two(&f, 7, &sha).unwrap_err();
+        store.heal();
+        let mut v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert_eq!(v.job.take().as_deref(), Some("build/build"));
+        f.forge.packages.save_version("r", "p", &sha, &v).unwrap();
+        publish_two(&f, 7, &sha).unwrap();
+        let v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert!(!v.unfinished && v.files.len() == 4 && v.job.is_none(), "{v:?}");
+    }
+
+    #[test]
+    fn a_publish_that_cannot_pass_by_itself_is_given_up_on_at_once() {
+        for (files, key) in [("missing", None), ("out", Some("not a key"))] {
+            let mut f = crate::testfx::fx();
+            refusing_store(&mut f);
+            // Long waits: a try again would outlast the test.
+            Arc::get_mut(&mut f.forge).unwrap().publish_later = vec![Duration::from_secs(600); 2];
+            let sha = f.commit("main", Some("main"), "x");
+            let held = hold_out(&f, &sha);
+            let meta = std::fs::read_to_string(held.join("publish.json")).unwrap().replace("[\"out\"]", &format!("[\"{files}\"]"));
+            std::fs::write(held.join("publish.json"), meta).unwrap();
+            if let Some(text) = key {
+                std::fs::write(f.d.path().join("release.pem"), text).unwrap();
+            }
+            let note = ended_note(&f, &sha, "pass");
+            crate::ci_publish::release_held(&f.forge, "r", &f.bare, &note);
+            let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!(n.status, "error", "{files}: {n:?}");
+            assert!(!held.exists(), "{files}");
+        }
+    }
+
+    #[test]
+    fn a_publish_given_up_on_is_the_jobs_error_and_a_rerun_publishes() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        // The file goes up, its signature never does: a half-made version.
+        store.refuse("put_file", 1, usize::MAX);
+        let (sha, ran) = signed_with_consumer(&mut f, vec![Duration::from_millis(10); 2]);
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "error", "{n:?}");
+        assert!(summary_of(&f, &sha).starts_with("publish failed: build/build: ") && summary_of(&f, &sha).contains("database is locked"), "{n:?}");
+        assert_eq!(main_job(&f, &sha, "build/build").status, "error");
+        assert_eq!(main_job(&f, &sha, "build/use").status, "skipped");
+        assert!(!ran.exists());
+        assert!(f.forge.package_version("r", "p", &sha).is_err(), "the half-made version is removed");
+        assert!(!crate::ci_publish::held_dir(&f.forge, "r", &sha).exists());
+        store.heal();
+        run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        assert!(!f.forge.package_version("r", "p", &sha).unwrap().unfinished);
+    }
+
+    #[test]
+    fn stopped_between_the_error_and_dropping_the_files_the_commit_still_builds_and_publishes() {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        store.refuse("put_file", 1, usize::MAX);
+        let (sha, ran) = signed_with_consumer(&mut f, vec![Duration::from_secs(600); 2]);
+        // The old server's run, waiting for its next try.
+        let _old = run_on_a_thread(&f, &sha);
+        until("a publish to be owed", || summary_of(&f, &sha).contains("publishing: p: "));
+        let mut note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        crate::ci_publish::mark_publish_failed(&mut note, &[("build/build".into(), "gone".into())]);
+        note.worker = Some("gone_1".into());
+        crate::forge::InProcess::new(&f.forge).post_result("r", &note).unwrap();
+        let forge = Arc::new(Forge::with_package_store(f.forge.root.clone(), Arc::new(crate::package_store::CountingStore::new(&f.forge.root.dir))));
+        recover(&forge, chrono::Utc::now());
+        let (id, job) = crate::ci_workers::take(&forge).unwrap().expect("the run is queued again");
+        crate::ci_workers::run_taken(&forge, &job, id);
+        let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(n.status, "pass", "{n:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        let v = f.forge.package_version("r", "p", &sha).unwrap();
+        assert!(!v.unfinished && v.run == Some(n.run), "{v:?}");
     }
 
     #[test]
@@ -3909,6 +4538,100 @@ mod tests {
         std::fs::write(&out, "").unwrap();
         t.join().unwrap().unwrap();
         assert_eq!(main_job(&f, &sha, "build/use").status, "pass", "{:?}", f.forge.ci_note(&f.bare, &sha));
+    }
+
+    #[test]
+    fn a_restart_during_a_publish_publishes_it_before_its_consumer_starts_once() {
+        restart_during_a_publish(true, false);
+    }
+
+    #[test]
+    fn a_restart_during_a_publish_with_no_job_left_to_run_publishes_it() {
+        restart_during_a_publish(false, false);
+    }
+
+    #[test]
+    fn a_restart_during_a_scheduled_runs_publish_publishes_it() {
+        restart_during_a_publish(false, true);
+    }
+
+    /// mf-6k3t: the build has passed and its signed publish is under way, nothing else runs, and
+    /// the server stops: no job is left to end, so the resumed run must release it.
+    fn restart_during_a_publish(consumer: bool, scheduled: bool) {
+        let mut f = crate::testfx::fx();
+        let store = refusing_store(&mut f);
+        *store.stall.lock().unwrap() = Some(f.d.path().join("never"));
+        let ran = f.d.path().join("ran");
+        let sig = f.forge.root.dir.join("packages/r/p/$MF_SHA/out.sig").display().to_string().replace('"', "");
+        let mut flow = "on:\n  push:\n    branches: [main]\n  schedule:\n    - cron: '0 3 * * *'\njobs:\n  build:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: p\n      version: ${MF_SHA}\n      files: [out]\n      sign: [out]\n".to_string();
+        if consumer {
+            // Passes only once the signature is up.
+            flow += &format!("  use:\n    runs-on: default\n    needs: [build]\n    steps:\n      - run: test -f \"{sig}\" && echo ran >> '{}'\n", ran.display());
+        }
+        let before = f.commit_file("main", Some("main"), ".mf/workflows/build.yml", &flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        let mut old = push_job(MAIN, &sha);
+        if scheduled {
+            (old.pushed_by, old.scheduled) = ("schedule".into(), vec!["build".into()]);
+        }
+        // The old server's run: its publish never ends.
+        let _old = {
+            let (forge, job) = (f.forge.clone(), old);
+            std::thread::spawn(move || run_commit(&forge, &job, None))
+        };
+        until("the publish to be under way", || store.calls().iter().any(|c| c == "stage"));
+        assert_eq!(main_job(&f, &sha, "build/build").status, "pass");
+        let mut note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "running", "{note:?}");
+        note.worker = Some("gone_1".into());
+        crate::forge::InProcess::new(&f.forge).post_result("r", &note).unwrap();
+        let after = std::sync::Arc::new(crate::package_store::CountingStore::new(&f.forge.root.dir));
+        let forge = Arc::new(Forge::with_package_store(f.forge.root.clone(), after.clone()));
+        recover(&forge, chrono::Utc::now());
+        // A scheduled run's jobs can't be planned again from its note: it ends where it is.
+        match scheduled {
+            true => assert!(crate::ci_workers::take(&forge).unwrap().is_none()),
+            false => {
+                let (id, job) = crate::ci_workers::take(&forge).unwrap().expect("the run is queued again");
+                crate::ci_workers::run_taken(&forge, &job, id);
+            }
+        }
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.status, "pass", "{note:?}");
+        if consumer {
+            assert_eq!(main_job(&f, &sha, "build/use").status, "pass", "started before the publish, or not at all: {note:?}");
+            assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n", "the consumer ran once");
+        }
+        let v = f.forge.package_version("r", "p", &sha).unwrap_or_else(|e| panic!("never published: {e:?}"));
+        assert_eq!((file_names(&v), v.unfinished), (vec!["out", "out.sig"], false));
+        assert_eq!(after.calls().iter().filter(|c| *c == "put_file").count(), 2, "published once");
+        assert!(!crate::ci_publish::held_dir(&forge, "r", &sha).exists());
+    }
+
+    #[test]
+    fn recovery_publishes_what_a_passed_run_still_holds_and_no_unfinished_runs() {
+        // mf-6k3t: "pass" written, then the server stopped before its publish was done.
+        for (status, published, held) in [("pass", true, false), ("fail", false, false), ("error", false, false), ("running", false, true), ("pending", false, true)] {
+            let mut f = crate::testfx::fx();
+            refusing_store(&mut f);
+            let sha = f.commit("main", Some("main"), "x");
+            let dir = crate::ci_publish::held_dir(&f.forge, "r", &sha).join("build__build");
+            std::fs::create_dir_all(dir.join("files")).unwrap();
+            std::fs::write(dir.join("files/out"), "out").unwrap();
+            let meta = serde_json::json!({ "job": "build/build", "run": 7, "attempt": 1, "log": f.d.path().join("publish.log"), "publish": { "package": "p", "version": "${MF_SHA}", "files": ["out"], "sign": ["out"] } });
+            std::fs::write(dir.join("publish.json"), meta.to_string()).unwrap();
+            // A live worker's: only the sweep of held files may touch it.
+            let note = serde_json::from_value(serde_json::json!({ "status": status, "run": 7, "sha": sha, "ref": MAIN, "started": "", "log": "", "worker": me() })).unwrap();
+            crate::forge::InProcess::new(&f.forge).post_result("r", &note).unwrap();
+            recover(&f.forge, chrono::Utc::now());
+            let held_dir = crate::ci_publish::held_dir(&f.forge, "r", &sha);
+            if !held {
+                until("the held files to go", || !held_dir.exists());
+            }
+            assert_eq!(held_dir.exists(), held, "{status}");
+            assert_eq!(f.forge.package_version("r", "p", &sha).is_ok_and(|v| !v.unfinished && v.files.len() == 2), published, "{status}");
+        }
     }
 
     #[test]

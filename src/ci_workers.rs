@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The worker: one dispatcher taking each commit from the spool into a run of its own, up to
 /// `MAX_RUNS` at once; `jobs` sets only the slots of the processes mf starts itself
@@ -600,6 +600,7 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
         }
         Err(e) => eprintln!("mf ci: marking interrupted runs: {e:#}"),
     }
+    publish_held_by_ended_runs(forge);
     // Jobs a gone worker had claimed: their runs are interrupted (marked above).
     match crate::forge::drop_claims_but(forge, &alive) {
         Ok(0) => {}
@@ -628,6 +629,34 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
             if let Err(e) = crate::store::worker_forget(&c, g) {
                 eprintln!("mf ci: forgetting stopped worker {g}: {e:#}");
             }
+        }
+    }
+}
+
+/// Held files of runs that have their verdict (mf-6k3t): a restart between a "pass" and its
+/// publish (an older main run that took a newer head's outcome) leaves no run to publish them.
+/// Each commit on a thread of its own: a slow or failing publish holds nothing else up. A run
+/// still queued, running or pending releases its own.
+pub(crate) fn publish_held_by_ended_runs(forge: &Arc<Forge>) {
+    for name in forge.repo_list().unwrap_or_default() {
+        let Ok(entries) = std::fs::read_dir(forge.root.dir.join("publish-held").join(&name)) else { continue };
+        let Ok(repo) = forge.repo(&name) else { continue };
+        for e in entries.flatten() {
+            let sha = e.file_name().to_string_lossy().into_owned();
+            // Being published now.
+            if crate::ci_publish::being_published(forge, &name, &sha) {
+                continue;
+            }
+            let note = match forge.ci_note(&repo, &sha) {
+                Ok(Some(n)) if !matches!(n.status.as_str(), "queued" | "running" | "pending") => n,
+                Ok(_) => continue,
+                Err(e) => {
+                    eprintln!("mf ci: {name}@{sha}: reading the CI note for its held publish: {e:?}");
+                    continue;
+                }
+            };
+            let (forge, name, repo) = (forge.clone(), name.clone(), repo.clone());
+            spawn_or_wait("a held publish", move || crate::ci_publish::release_held(&forge, &name, &repo, &note));
         }
     }
 }
@@ -740,6 +769,8 @@ pub fn sweep_work(dir: &Path, since: chrono::DateTime<chrono::Utc>, alive: &[Str
 /// when it is hit.
 pub(crate) const MAX_RUNS: usize = 256;
 
+const SWEEP_EVERY: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(30) };
+
 /// Takes commits from the spool, each into a thread of its own, up to `max` runs at once, until `stop`.
 /// It is how every sandbox takes runs (mf-8o9.3.4: the worker pool, `[ci] jobs` x 2 threads that
 /// each ran one commit, and its `start_workers` are gone). A run's jobs wait for what bounds them:
@@ -748,10 +779,21 @@ pub(crate) const MAX_RUNS: usize = 256;
 pub(crate) fn run_dispatcher(forge: Arc<Forge>, max: usize, stop: Arc<std::sync::atomic::AtomicBool>, since: chrono::DateTime<chrono::Utc>) {
     let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut said = false;
+    let mut swept = Instant::now();
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
         // A deferred runs' ticker the OS once refused a thread starts now (mf-w82b).
         crate::ci::kick_deferred();
         ci_spawn::kick_tickers();
+        // The later tries of a passed run's publish (mf-6k3t).
+        if swept.elapsed() >= SWEEP_EVERY {
+            swept = Instant::now();
+            // A test's process is never the leader.
+            if cfg!(test) {
+                publish_held_by_ended_runs(&forge);
+            } else {
+                crate::serve_lock::as_leader(|| publish_held_by_ended_runs(&forge));
+            }
+        }
         if live.load(std::sync::atomic::Ordering::SeqCst) >= max {
             if !std::mem::replace(&mut said, true) {
                 eprintln!("mf ci: {max} runs are in flight: the rest wait in the spool (mf-8o9.3's sanity bound)");
@@ -986,6 +1028,21 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     // its passed jobs are kept, the rest run. Not a scheduled run (a push's rerun would plan
     // other workflows), nor a job cut off REQUEUE_MAX times.
     let cut: Vec<&JobResult> = note.jobs.iter().filter(|j| j.status == "queued" || j.status == "running").collect();
+    // A scheduled run with nothing left but its held publish isn't cut off (mf-6k3t): it ends as
+    // it would have, and the publish is taken up. One with a job still to run ends below, which
+    // drops what it held: a gating publish's consumer waiting for it, or a continue-on-error job
+    // still running.
+    if note.pushed_by.as_deref() == Some("schedule") && cut.is_empty() && crate::ci_publish::held_dir(forge, &name, &sha).exists() {
+        settle_pending(forge, &name, repo, &mut note)?;
+        let (status, summary) = verdict(&note, &continue_on_error_jobs(repo, &sha, &note.git_ref));
+        note.status = status.into();
+        note.summary = Some(format!("{summary} (finished after a restart)"));
+        crate::ci_causes::decide_and_keep(forge, &name, &mut note);
+        crate::forge::InProcess::new(forge).post_result(&name, &note)?;
+        eprintln!("mf ci: {name}@{}: run {} had only its publish left: {status}", &sha[..12.min(sha.len())], note.run);
+        concluded(forge, &name, repo, &note);
+        return Ok(Some(Recovered::Marked));
+    }
     // Only a job whose box had started counts against the cap: one cut off while it waited
     // for room ran nothing that could have brought the server down (2026-12-13: a night of
     // restarts ended 15 waiting runs as errors no one reran).

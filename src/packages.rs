@@ -35,6 +35,9 @@ pub struct VersionInfo {
     pub run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// The job of that run that began it (mf-6k3t): no other job of the run adds to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
     pub files: Vec<FileInfo>,
     /// CI's publish of it hasn't put up all its files and signatures (mf-6k3t): no list shows it
     /// and it is nobody's newest, though a fetch by its version finds it. An older mf ignores this.

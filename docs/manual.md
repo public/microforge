@@ -727,7 +727,9 @@ git config --global credential.https://home1.local:20000.helper \
   ```
 
   Only when the job passes in a run on main, of a commit on main, does mf publish those files
-  as that version (a new one: versions never change) and add `<file>.sig` for each `sign`
+  as that version (a new one: versions never change; a later run of the same job on the same
+  commit, such as a scheduled one, finds it published with every file and `.sig` it names and
+  leaves it as it is) and add `<file>.sig` for each `sign`
   names, last. The signature is wicket's release format: Ed25519 over `wicket-ci-release-v1\0`
   and claims naming the repo, commit, ref, workflow, run and attempt. On a branch the job runs
   as usual and publishes nothing; a publishing job that passed on a branch runs again on main.
@@ -748,9 +750,22 @@ git config --global credential.https://home1.local:20000.helper \
   A publish that fails for what may pass (mf.db locked, a full disk, a lost connection) is tried
   again for about a minute, going on from the files already up (mf-6k3t). Until a version is
   whole it is in no list and is no package's newest; asking for it by its version still shows
-  it, but none of its files can be downloaded. If the tries run out, a half-made version stays: only the
-  run that began it may finish it, and otherwise it has to be deleted (`mf package delete`)
-  before that version can be published again.
+  it, but none of its files can be downloaded. A publish
+  that waited for the gating jobs is then tried again after 1, 2, 4, 8 and 15 minutes; meanwhile
+  the run stays running and says `publishing: ...` with the last error, a rerun of the commit
+  starts nothing, and `mf ci drain --wait` doesn't wait for it (a restarted server goes on with
+  it). When the tries run out, or at once for a fault that can't pass by itself (no file matched,
+  a bad key), the job is an error, `publish failed: <why>`, the half-made version is removed and
+  `mf ci run main` builds again. A `continue-on-error` job given up on is an error like any other
+  failure of such a job: it doesn't decide the run's verdict, but a job needing its package never
+  starts, and the release of the run's held files waits for such a job to end where another job
+  needs its package. A scheduled run can't be planned again after a restart: one with only its
+  publish left ends and publishes; one with a job still to run ends as interrupted and drops what
+  it held (main's watchers hear of one given up after its run ended only
+  while the commit is still main's head). Otherwise (a publish at the job's own end) a half-made version
+  stays: only the job of the run that began it may finish it, and it has to be deleted
+  (`mf package delete`) before that version can be published again. Before going back to an mf
+  older than this, delete half-made versions: it shows them as whole.
   `mf release verify <artifact> <artifact.sig> --pubkey <pinned public key>
   [--claim-repo <repo>] [--ref <ref>] [--environment <env>] [--commit <sha>]` checks a signature
   against a pinned key (a PEM SubjectPublicKeyInfo or the base64url line `mf release pubkey`

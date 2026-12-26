@@ -99,26 +99,31 @@ pub fn store_annotations(repo: &Path, sha: &str, job: &str, run: u64, list: &[Va
 /// file). Every pattern must match one or more; the same file name twice is refused, since a
 /// package's files sit side by side.
 pub fn publish_matches(dir: &Path, patterns: &[String]) -> Result<Vec<(String, PathBuf)>> {
-    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
-        let Ok(rd) = std::fs::read_dir(base.join(rel)) else { return };
-        for e in rd.flatten() {
+    // A directory that isn't there matches nothing; one that can't be read is an error, not "no
+    // file matched", which would last (mf-6k3t).
+    fn walk(base: &Path, rel: &str, depth: usize, out: &mut Vec<String>) -> std::io::Result<()> {
+        let rd = match std::fs::read_dir(base.join(rel)) {
+            Ok(rd) => rd,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for e in rd {
+            let e = e?;
             let name = e.file_name().to_string_lossy().to_string();
             let r = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            let ft = match e.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
+            let ft = e.file_type()?;
             if depth > 1 && ft.is_dir() {
-                walk(base, &r, depth - 1, out);
+                walk(base, &r, depth - 1, out)?;
             } else if depth == 1 && ft.is_file() {
                 out.push(r);
             }
         }
+        Ok(())
     }
     let mut found: Vec<(String, PathBuf)> = vec![];
     for p in patterns {
         let mut names = vec![];
-        walk(dir, "", p.split('/').count(), &mut names);
+        walk(dir, "", p.split('/').count(), &mut names).with_context(|| format!("publish: looking for {p}"))?;
         let mut hits: Vec<String> = names.into_iter().filter(|n| workflow::path_match(p, n)).collect();
         hits.sort();
         if hits.is_empty() {

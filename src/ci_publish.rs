@@ -3,15 +3,17 @@
 //! the merge (mf-spl.6), and the packages and release names forge and the tags ask about. It
 //! changes with release signing, not with how a run is planned or a job executed.
 
-use crate::base::{CiNote, MAIN};
+use crate::base::{CiNote, Error, MAIN};
 use crate::ci::{JobCtx, has_dependent, remove_dir_best_effort, workflow_files};
 use crate::ci_worker::{Worker, publish_matches};
-use crate::forge::Forge;
+use crate::forge::{Forge, PublishFail};
 use crate::git;
 use crate::workflow::{self, PlannedJob};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Whether a publishing job's files wait for the run's gating jobs: always when signed (mf-3mx),
 /// and when unsigned unless another planned job needs its package as soon as it passes (mf-1l4,
@@ -26,12 +28,13 @@ pub(crate) fn signed_publish_ready(forge: &Forge, repo: &str, sha: &str, run: u6
         let j = &plan[pi];
         let Some(p) = &j.publish else { return true };
         let Some(st) = n.jobs.iter().find(|r| r.job == j.id) else { return false };
-        if st.status == "pass" && st.run.is_some_and(|r| r != run) {
-            return true;
-        }
-        // Held first: files are held until their publish is over, tries and all (mf-6k3t).
+        // Held first: files are held until their publish is over, tries and all, and a publisher
+        // kept from the run a restart cut off may still have its own to publish (mf-6k3t).
         if held_dir(forge, repo, sha).join(j.id.replace('/', "__")).exists() {
             return false;
+        }
+        if st.status == "pass" && st.run.is_some_and(|r| r != run) {
+            return true;
         }
         match forge.package_version(repo, &p.package, &p.version_for(sha)) {
             Ok(v) => !v.unfinished,
@@ -175,7 +178,13 @@ pub(crate) fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publ
     if !ctx.hold_publish && p.sign.is_empty() {
         return worker.publish_files(&req);
     }
+    // Never into a directory that is being published (a rerun of the commit, mf-6k3t).
+    let lock = held_lock(ctx.forge, ctx.repo_name, ctx.sha);
+    let _g = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let held = held_dir(ctx.forge, ctx.repo_name, ctx.sha).join(job.id.replace('/', "__"));
+    // What an earlier run of this job held and put up goes first: it runs again (mf-6k3t). Left
+    // there, this run could never publish the version, so the job fails and keeps the record of it.
+    anyhow::ensure!(remove_half_made(ctx.forge, ctx.repo_name, ctx.sha, &held), "publish: {}: removing the version an earlier run half-made failed (mf's log says why): run it again", p.package);
     remove_dir_best_effort(&held);
     let files = held.join("files");
     for (rel, path) in publish_matches(dir, &p.files)? {
@@ -184,10 +193,7 @@ pub(crate) fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publ
         std::fs::copy(&path, &to).with_context(|| format!("holding {rel}"))?;
     }
     let meta = serde_json::json!({ "job": job.id, "run": ctx.run, "attempt": ctx.attempt, "log": log_path, "publish": p });
-    // Renamed into place: a release under way must never read half of it, and drop the files.
-    let tmp = held.join("publish.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
-    std::fs::rename(&tmp, held.join("publish.json"))?;
+    write_meta(&held, &meta)?;
     let why = match p.sign.is_empty() {
         true => "so it waits for the run's gating jobs to pass (mf-1l4)",
         false => "is signed, so it waits for the run's gating jobs to pass (mf-3mx)",
@@ -198,99 +204,383 @@ pub(crate) fn publish_or_hold(ctx: &JobCtx, job: &PlannedJob, p: &workflow::Publ
     Ok(())
 }
 
+/// Held while a commit's held files are written or published: once per (repo, sha) (mf-6k3t).
+fn held_lock(forge: &Forge, repo_name: &str, sha: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+    forge.releasing.lock().unwrap().entry((repo_name.into(), sha.into())).or_default().clone()
+}
+
+pub(crate) fn being_published(forge: &Forge, repo_name: &str, sha: &str) -> bool {
+    matches!(held_lock(forge, repo_name, sha).try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
 /// Where a commit's held publishing files wait for its run's gating jobs (mf-3mx, mf-1l4).
 pub(crate) fn held_dir(forge: &Forge, repo_name: &str, sha: &str) -> PathBuf {
     forge.root.dir.join("publish-held").join(repo_name).join(sha)
 }
 
-/// A run's verdict is final (mf-3mx): passed, its held files are signed and published; anything
-/// else, they are dropped. Also called mid-run once all the gating jobs have passed (mf-1l4). A run
-/// whose gating jobs were stopped because main's head runs them (mf-myo.4) may pass on the jobs
-/// left, but those stopped never passed here: its held files are dropped too.
-pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
+/// What a held publish says of its tries (mf-6k3t), kept in its publish.json from its first try:
+/// that it is there says the publish is due.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Owed {
+    tries: u32,
+    /// Milliseconds since the epoch.
+    next_at: u64,
+    error: String,
+}
+
+/// What a pass over a commit's held publishes left.
+#[derive(Default)]
+pub(crate) struct Pass {
+    /// Jobs whose publish is given up on, and why. Their files stay until their error is written.
+    pub(crate) gave_up: Vec<(String, String)>,
+    /// What still has to be published, as a person reads it.
+    pub(crate) owed: Vec<String>,
+    /// How long until the first of them is tried again.
+    pub(crate) wait: Option<Duration>,
+    /// Another server has the root: nothing more is done here.
+    pub(crate) overtaken: bool,
+}
+
+/// How a run's summary says a publish is owed.
+pub(crate) const PUBLISHING: &str = "publishing: ";
+/// How a job given up on says why.
+pub(crate) const PUBLISH_FAILED: &str = "publish failed: ";
+
+fn millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn held_meta(held: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&std::fs::read(held.join("publish.json"))?)?)
+}
+
+/// Whether a record that couldn't be read may be read at another try: the file is there and the
+/// read failed. One that isn't there, or doesn't parse, stays so.
+fn may_pass(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
+fn write_meta(held: &Path, meta: &serde_json::Value) -> Result<()> {
+    // Renamed into place: a release under way must never read half of it.
+    let tmp = held.join("publish.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(meta)?)?;
+    std::fs::rename(&tmp, held.join("publish.json"))?;
+    Ok(())
+}
+
+/// Whether a publish of the commit has been tried and isn't done: the run that does it must not be
+/// taken over by main's head.
+pub(crate) fn publish_due(forge: &Forge, repo_name: &str, sha: &str) -> bool {
+    std::fs::read_dir(held_dir(forge, repo_name, sha)).is_ok_and(|d| d.flatten().any(|e| held_meta(&e.path()).is_ok_and(|m| !m["owed"].is_null())))
+}
+
+/// Removes the version a held publish half-made, if it did: only one of its run and job. False
+/// when that couldn't be done (mf.db locked, say): the held record is what says to try again.
+fn remove_half_made(forge: &Forge, repo_name: &str, sha: &str, held: &Path) -> bool {
+    let meta = match held_meta(held) {
+        Ok(m) => m,
+        Err(e) if may_pass(&e) => {
+            eprintln!("mf ci: {repo_name}@{}: reading {}: {e:#}", &sha[..12.min(sha.len())], held.display());
+            return false;
+        }
+        // A record that doesn't parse, or isn't there, names no version.
+        Err(_) => return true,
+    };
+    let Ok(p) = serde_json::from_value::<workflow::Publish>(meta["publish"].clone()) else { return true };
+    let version = p.version_for(sha);
+    let done = match forge.package_version(repo_name, &p.package, &version) {
+        Ok(v) if v.unfinished && v.run == meta["run"].as_u64() && v.job.as_deref().is_none_or(|j| meta["job"].as_str() == Some(j)) && v.commit.as_deref() == Some(sha) && v.created_by == crate::ci_worker::CI_PUBLISHER => forge.remove_version(repo_name, &p.package, &version).map(|_| ()),
+        Ok(_) | Err(Error::NotFound(_)) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &done {
+        eprintln!("mf ci: {repo_name}@{}: removing the half-made {} {version}: {e:?}", &sha[..12.min(sha.len())], p.package);
+    }
+    done.is_ok()
+}
+
+/// One try at each held publish of a passed run that is due. `tries` counts them beside
+/// publish.json, which a full disk may keep from saying so.
+pub(crate) fn publish_pass(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote, tries: &mut HashMap<PathBuf, u32>) -> Pass {
+    let mut pass = Pass::default();
     let dir = held_dir(forge, repo_name, &note.sha);
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let lock = held_lock(forge, repo_name, &note.sha);
+    let _g = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return pass };
     let worker = crate::forge::InProcess::new(forge);
-    let handed: Vec<&str> = note.jobs.iter().filter(|j| crate::ci::handed_to_head(j)).map(|j| j.job.as_str()).collect();
-    if note.status == "pass" && handed.is_empty() {
-        for e in entries.flatten() {
-            let held = e.path();
-            // None yet: a job of the run is still putting its files there.
-            if !held.join("publish.json").exists() {
+    let short = &note.sha[..12.min(note.sha.len())];
+    for e in entries.flatten() {
+        let held = e.path();
+        let name = e.file_name().to_string_lossy().into_owned();
+        let job = note.jobs.iter().find(|j| j.job.replace('/', "__") == name);
+        // Not yet: a job of the run is still at it, or putting its files there.
+        if job.is_some_and(|j| matches!(j.status.as_str(), "queued" | "running")) || (job.is_none() && !held.join("publish.json").exists()) {
+            continue;
+        }
+        // Its job ended without a pass and before it wrote what to publish (a hold cut short):
+        // there is nothing to publish (mf-6k3t).
+        if job.is_some_and(|j| j.status != "pass") && matches!(held.join("publish.json").try_exists(), Ok(false)) {
+            remove_dir_best_effort(&held);
+            continue;
+        }
+        let job_name = job.map_or_else(|| name.clone(), |j| j.job.clone());
+        // Given up on already (its files stay while its half-made version can't be removed).
+        if let Some(why) = job.filter(|j| j.status == "error").and_then(|j| j.summary.as_deref()?.strip_prefix(PUBLISH_FAILED)) {
+            pass.gave_up.push((job_name, why.to_string()));
+            continue;
+        }
+        let limit = forge.publish_later.len() as u32 + 1;
+        let read = held_meta(&held).and_then(|m| {
+            let p: workflow::Publish = serde_json::from_value(m["publish"].clone())?;
+            let log = PathBuf::from(m["log"].as_str().context("it names no log")?);
+            m["job"].as_str().context("it names no job")?;
+            let owed: Option<Owed> = serde_json::from_value(m["owed"].clone())?;
+            Ok((m, p, log, owed))
+        });
+        let (mut meta, p, log, owed) = match read {
+            Ok(r) => {
+                forge.publish_unread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&held);
+                r
+            }
+            // Tried again, as a publish is: the tries are the server's, as the record can't say them.
+            Err(e) if may_pass(&e) => {
+                eprintln!("mf ci: {repo_name}@{short}: reading a held publish: {}: {e:#}", held.display());
+                let now = millis();
+                let mut unread = forge.publish_unread.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (tries, next_at) = unread.entry(held.clone()).or_default();
+                if *next_at <= now && *tries < limit {
+                    *tries += 1;
+                    *next_at = now + forge.publish_later.get(*tries as usize - 1).copied().unwrap_or_default().as_millis() as u64;
+                }
+                let why = format!("the record of what to publish can't be read: {e:#}");
+                if *tries >= limit {
+                    pass.gave_up.push((job_name, why));
+                } else {
+                    let wait = Duration::from_millis(next_at.saturating_sub(now));
+                    pass.wait = Some(pass.wait.map_or(wait, |w| w.min(wait)));
+                    pass.owed.push(format!("{job_name}: {why} (try {tries} of {limit})"));
+                }
                 continue;
             }
-            let meta: serde_json::Value = match std::fs::read(held.join("publish.json")).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
-                Ok(m) => m,
-                Err(e) => {
-                    eprintln!("mf ci: {repo_name}@{}: a held publish unreadable: {e:#}", &note.sha[..12]);
-                    remove_dir_best_effort(&held);
-                    continue;
-                }
-            };
-            let (Some(job_id), Ok(p), Some(log)) = (meta["job"].as_str(), serde_json::from_value::<workflow::Publish>(meta["publish"].clone()), meta["log"].as_str()) else {
-                // Left behind, it would keep its consumers from ever being ready.
-                eprintln!("mf ci: {repo_name}@{}: a held publish incomplete: {}", &note.sha[..12], held.display());
-                remove_dir_best_effort(&held);
+            Err(e) => {
+                eprintln!("mf ci: {repo_name}@{short}: a held publish unreadable: {}: {e:#}", held.display());
+                pass.gave_up.push((job_name, format!("the record of what to publish is unreadable or incomplete: {e:#}")));
                 continue;
-            };
-            let log = Path::new(log);
+            }
+        };
+        // Only what the run the note names for the job held: its own, or the one it was kept from.
+        let expected = job.and_then(|j| j.run).unwrap_or(note.run);
+        if let Some(of) = meta["run"].as_u64().filter(|r| *r != expected) {
+            // A newer run's is that run's to publish or drop.
+            if of <= note.run && remove_half_made(forge, repo_name, &note.sha, &held) {
+                eprintln!("mf ci: {repo_name}@{short}: {job_name}: dropping what run {of} held: run {expected}'s is wanted");
+                remove_dir_best_effort(&held);
+            }
+            continue;
+        }
+        let say = |line: String| {
+            if let Err(e) = worker.append_log(&log, format!("microforge: {line}\n").as_bytes()) {
+                eprintln!("mf ci: {repo_name}@{short}: logging publishing {}: {e:#}", p.package);
+            }
+        };
+        let first = owed.is_none();
+        let mut owed = owed.unwrap_or_default();
+        owed.tries = owed.tries.max(tries.get(&held).copied().unwrap_or(0));
+        if owed.tries >= limit {
+            pass.gave_up.push((job_name, owed.error));
+            continue;
+        }
+        let now = millis();
+        if owed.next_at > now {
+            let wait = Duration::from_millis(owed.next_at - now);
+            pass.wait = Some(pass.wait.map_or(wait, |w| w.min(wait)));
+            pass.owed.push(format!("{}: {} (try {} of {limit})", p.package, owed.error, owed.tries));
+            continue;
+        }
+        if first {
             let what = match p.sign.is_empty() {
                 true => "publishing",
                 false => "signing and publishing",
             };
-            if let Err(e) = worker.append_log(log, format!("microforge: publish: run {}'s gating jobs all passed: {what} {}\n", note.run, p.package).as_bytes()) {
-                eprintln!("mf ci: {repo_name}@{}: logging publishing {}: {e:#}", &note.sha[..12], p.package);
-            }
-            let files = held.join("files");
-            let req = crate::ci_worker::PublishRequest {
-                repo: repo_name,
-                repo_path: repo,
-                run: meta["run"].as_u64().unwrap_or(note.run),
-                attempt: meta["attempt"].as_u64().unwrap_or(1) as u32,
-                sha: &note.sha,
-                git_ref: &note.git_ref,
-                job_id,
-                publish: &p,
-                dir: &files,
-                log_path: log,
-            };
-            if let Err(e) = worker.publish_files(&req) {
-                eprintln!("mf ci: {repo_name}@{}: publishing {}: {e:#}", &note.sha[..12], p.package);
-                if let Err(log_err) = worker.append_log(log, format!("microforge: {e:#}\n").as_bytes()) {
-                    eprintln!("mf ci: {repo_name}@{}: logging publishing {}: {log_err:#}", &note.sha[..12], p.package);
-                }
-            }
-            remove_dir_best_effort(&held);
+            say(format!("publish: run {}'s gating jobs all passed: {what} {}", note.run, p.package));
         }
-        // Only what is done with goes: a job still running may be holding files beside it.
-        let _ = std::fs::remove_dir(&dir);
-    } else {
-        for e in entries.flatten() {
-            let path = e.path().join("publish.json");
-            let log = match std::fs::read(&path) {
-                Ok(b) => match serde_json::from_slice::<serde_json::Value>(&b) {
-                    Ok(m) => m["log"].as_str().map(str::to_string),
-                    Err(e) => {
-                        eprintln!("mf ci: {repo_name}@{}: unreadable held publish {}: {e}", &note.sha[..12], path.display());
-                        None
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    eprintln!("mf ci: {repo_name}@{}: reading held publish {}: {e}", &note.sha[..12], path.display());
-                    None
-                }
-            };
-            let why = match handed.is_empty() {
-                true => format!("run {} ended {}", note.run, note.status),
-                false => format!("run {}'s {} never passed here (main's head runs them)", note.run, handed.join(", ")),
-            };
-            if let Some(l) = log
-                && let Err(e) = worker.append_log(Path::new(&l), format!("microforge: publish: {why}: nothing signed or published\n").as_bytes())
-            {
-                eprintln!("mf ci: {repo_name}@{}: logging dropped publish: {e:#}", &note.sha[..12]);
+        let keep = |meta: &mut serde_json::Value, owed: &Owed| {
+            meta["owed"] = serde_json::json!(owed);
+            if let Err(e) = write_meta(&held, meta) {
+                eprintln!("mf ci: {repo_name}@{short}: keeping the tries of {}: {e:#}", p.package);
+            }
+        };
+        if first {
+            keep(&mut meta, &owed);
+        }
+        let files = held.join("files");
+        let req = crate::ci_worker::PublishRequest {
+            repo: repo_name,
+            repo_path: repo,
+            run: meta["run"].as_u64().unwrap_or(note.run),
+            attempt: meta["attempt"].as_u64().unwrap_or(1) as u32,
+            sha: &note.sha,
+            git_ref: &note.git_ref,
+            job_id: meta["job"].as_str().unwrap_or_default(),
+            publish: &p,
+            dir: &files,
+            log_path: &log,
+        };
+        let (e, lasting) = match crate::forge::publish_tries(&worker, &req) {
+            Ok(()) => {
+                remove_dir_best_effort(&held);
+                continue;
+            }
+            Err(PublishFail::Overtaken) => {
+                pass.overtaken = true;
+                return pass;
+            }
+            Err(PublishFail::Passing(e)) => (e, false),
+            Err(PublishFail::Lasting(e)) => (e, true),
+        };
+        let error = format!("{e:#}");
+        owed.tries = if lasting { limit } else { owed.tries + 1 };
+        owed.error = error.clone();
+        tries.insert(held.clone(), owed.tries);
+        let later = forge.publish_later.get(owed.tries as usize - 1).copied().filter(|_| !lasting);
+        owed.next_at = now + later.unwrap_or_default().as_millis() as u64;
+        keep(&mut meta, &owed);
+        eprintln!("mf ci: {repo_name}@{short}: publishing {}: {error}", p.package);
+        match later {
+            Some(wait) => {
+                say(format!("{error}; trying again in {} s (try {} of {limit} done)", wait.as_secs(), owed.tries));
+                pass.wait = Some(pass.wait.map_or(wait, |w| w.min(wait)));
+                pass.owed.push(format!("{}: {error} (try {} of {limit})", p.package, owed.tries));
+            }
+            None => {
+                say(format!("{error}; giving up"));
+                pass.gave_up.push((job_name, error));
             }
         }
-        remove_dir_best_effort(&dir);
+    }
+    // Only what is done with goes: a job still running may be holding files beside it.
+    let _ = std::fs::remove_dir(&dir);
+    pass
+}
+
+/// The held files are not to be published: the versions they half-made go, then they do. Those
+/// whose version couldn't be removed stay, for the dispatcher's sweep to try again. So do those a
+/// run newer than `run` holds; with `only`, so do all but those jobs'.
+pub(crate) fn drop_held(forge: &Forge, repo_name: &str, sha: &str, run: u64, only: Option<&[(String, String)]>, why: &str) {
+    let lock = held_lock(forge, repo_name, sha);
+    let _g = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = held_dir(forge, repo_name, sha);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let worker = crate::forge::InProcess::new(forge);
+    for e in entries.flatten() {
+        let held = e.path();
+        if only.is_some_and(|jobs| !jobs.iter().any(|(j, _)| j.replace('/', "__") == e.file_name().to_string_lossy())) {
+            continue;
+        }
+        if held_meta(&held).is_ok_and(|m| m["run"].as_u64().is_some_and(|r| r > run)) || !remove_half_made(forge, repo_name, sha, &held) {
+            continue;
+        }
+        if let Ok(m) = held_meta(&held)
+            && let Some(log) = m["log"].as_str()
+            && let Err(e) = worker.append_log(Path::new(log), format!("microforge: publish: {why}: nothing signed or published\n").as_bytes())
+        {
+            eprintln!("mf ci: {repo_name}@{}: logging dropped publish: {e:#}", &sha[..12.min(sha.len())]);
+        }
+        remove_dir_best_effort(&held);
+    }
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// Says on the note that a job's publish was given up on. The caller writes it, and only then
+/// drops the files: stopped between the two, the job is an error, never a pass with nothing held.
+pub(crate) fn mark_publish_failed(n: &mut CiNote, gave_up: &[(String, String)]) -> String {
+    for (job, why) in gave_up {
+        if let Some(j) = n.jobs.iter_mut().find(|j| &j.job == job) {
+            j.status = "error".into();
+            j.summary = Some(format!("{PUBLISH_FAILED}{why}"));
+        }
+    }
+    format!("{PUBLISH_FAILED}{}", gave_up.iter().map(|(j, w)| format!("{j}: {w}")).collect::<Vec<_>>().join("; "))
+}
+
+/// `summary` without what it said of a publish owed, and with `owed` if there is one.
+fn with_owed(summary: Option<&str>, owed: &[String]) -> Option<String> {
+    let was = summary.and_then(|s| match s.find(PUBLISHING) {
+        Some(i) => Some(s[..i].trim_end_matches("; ")).filter(|s| !s.is_empty()),
+        None => Some(s),
+    });
+    if owed.is_empty() {
+        return was.map(str::to_string);
+    }
+    let now = format!("{PUBLISHING}{}", owed.join("; "));
+    Some(was.map_or(now.clone(), |w| format!("{w}; {now}")))
+}
+
+pub(crate) fn owed_summary(n: &mut CiNote, owed: &[String]) {
+    n.summary = with_owed(n.summary.as_deref(), owed);
+}
+
+/// A run's verdict is final (mf-3mx): passed, its held files are signed and published; anything
+/// else, they are dropped. A publish that fails here for what may pass stays held, and is tried
+/// again by the dispatcher's sweep (mf-6k3t). A run whose gating jobs were stopped because main's
+/// head runs them (mf-myo.4) may pass on the jobs left, but those stopped never passed here: its
+/// held files are dropped too.
+pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNote) {
+    if !held_dir(forge, repo_name, &note.sha).exists() {
+        return;
+    }
+    let handed: Vec<&str> = note.jobs.iter().filter(|j| crate::ci::handed_to_head(j)).map(|j| j.job.as_str()).collect();
+    if note.status != "pass" || !handed.is_empty() {
+        let why = match handed.is_empty() {
+            true => format!("run {} ended {}", note.run, note.status),
+            false => format!("run {}'s {} never passed here (main's head runs them)", note.run, handed.join(", ")),
+        };
+        drop_held(forge, repo_name, &note.sha, note.run, None, &why);
+        return;
+    }
+    let pass = publish_pass(forge, repo_name, repo, note, &mut HashMap::new());
+    if pass.overtaken {
+        return;
+    }
+    // The note as it is now, changed under the lock its writers take: a later run of the commit
+    // has its own.
+    let failed = pass.owed.is_empty() && !pass.gave_up.is_empty();
+    let written = forge.update_ci_note(repo, &note.sha, |n| {
+        if n.run != note.run || !matches!(n.status.as_str(), "pass" | "error") {
+            return false;
+        }
+        let before = serde_json::to_value(&*n).ok();
+        if failed {
+            let why = mark_publish_failed(n, &pass.gave_up);
+            // A continue-on-error job's counts for the run as any failure of such a job does.
+            let allowed = crate::ci::continue_on_error_jobs(repo, &n.sha, &n.git_ref);
+            if pass.gave_up.iter().all(|(j, _)| allowed.contains(j)) {
+                n.summary = Some(crate::ci::verdict(n, &allowed).1);
+            } else {
+                n.summary = Some(why);
+                n.status = "error".into();
+            }
+            crate::ci_causes::decide_and_keep(forge, repo_name, n);
+        } else {
+            owed_summary(n, &pass.owed);
+        }
+        serde_json::to_value(&*n).ok() != before
+    });
+    let (n, changed) = match written {
+        Ok(Some(w)) => w,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("mf ci: {repo_name}@{}: writing the CI note for its publish: {e:?}", &note.sha[..12.min(note.sha.len())]);
+            return;
+        }
+    };
+    if failed && n.run == note.run {
+        drop_held(forge, repo_name, &note.sha, note.run, Some(&pass.gave_up), "given up");
+        // Only for main's head: an older commit's end, found at a restart or by the sweep, says
+        // nothing about main now.
+        if changed && n.status == "error" && n.git_ref == MAIN && git::resolve(repo, MAIN).ok().flatten().as_deref() == Some(n.sha.as_str()) {
+            crate::issues::main_finished(&forge.root, repo_name, &n);
+            crate::wake::main_finished(&forge.root, repo_name, &n);
+        }
     }
 }
