@@ -332,6 +332,7 @@ is still process-local, and why it's safe while there is one process:
 | `serve_lock.rs` `HOLDER` | this process's serve.lock identity, which its CI workers record | one holder at a time | the same lease row |
 | `merge_queue.rs` `FILE` | serialises queue steps and adds | only the leader steps; adds are one transaction each | the queue's rows, claimed by transaction |
 | `merge_queue.rs` `MERGE_READY_TRIED` | (mf-wbi.4) when each merge-ready notice was last attempted, so an unsent one waits minutes instead of repeating git work on every queue read | one process serves the root; only a throttle on retries, not a decision | each process may retry once per its own interval |
+| `merge_asks.rs` `SAID` | (mf-elq1) which passkey and `--when-green` requests were already logged as uncheckable, so the 3 s sweeps say each once | a log throttle, never a decision | each process may log each once |
 | `ci_spawn.rs` `SLOTS` | this process's job slots (`[ci] jobs`) for the sandboxes where mf starts the processes itself, given in the line's order (class, commit age; mf-8o9.3.4, since no worker pool holds runs back); a spawn sandbox has none (mf-8o9.1) | a per-process cap | per-worker caps, with a worker id (mf-chb.3) |
 | `testfx.rs` `WATCHED` | (tests only, mf-200p) the test folders whose git processes the watchdog looks after | test builds only; one watchdog per test process | none: never in mf serve |
 | `testfx.rs` `STARTED` | (tests only, mf-200p) that the git watchdog thread has started | test builds only | none: never in mf serve |

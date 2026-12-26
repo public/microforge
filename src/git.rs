@@ -139,6 +139,17 @@ pub fn resolve(repo: &Path, full_ref: &str) -> Result<Option<String>> {
     crate::git_reads::commit(repo, full_ref)
 }
 
+/// Whether `full_ref` is surely no ref. `resolve` also says None for one whose commit git calls
+/// "missing", as a broken object reads: not for ending anything on (mf-elq1).
+pub fn ref_absent(repo: &Path, full_ref: &str) -> Result<bool> {
+    let st = git(repo).args(["rev-parse", "--verify", "--quiet", full_ref]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    match st.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => bail!("git rev-parse {full_ref} failed"),
+    }
+}
+
 /// The branches whose head isn't in `main`'s history, with their heads: one git process for them all.
 pub fn branches_not_merged(repo: &Path, main: &str) -> Result<Vec<(String, String)>> {
     // Listed once while no ref moves (mf-mobl).

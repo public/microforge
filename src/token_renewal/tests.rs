@@ -53,16 +53,16 @@ fn asks(t: &T) -> Vec<(String, String, String)> {
 /// A passkey's answer to approval `id`, as a browser's get() gives it.
 fn sign(t: &T, id: &str, cred: &str, key: &p256::ecdsa::SigningKey, count: u32) -> serde_json::Value {
     let c = crate::store::open(&t.f.forge.root.dir).unwrap();
-    let (nonce, action): (Vec<u8>, String) = c.query_row("SELECT nonce, action FROM approvals WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    let challenge = crate::webauthn::decision_challenge(&nonce, &action);
-    let cdj = json!({ "type": "webauthn.get", "challenge": b64u(&challenge), "origin": ORIGIN, "crossOrigin": false }).to_string().into_bytes();
+    let action: String = c.query_row("SELECT action FROM approvals WHERE id = ?1", [id], |r| r.get(0)).unwrap();
+    let asked = crate::passkeys::approve_challenge(&t.f.forge.root, id, &json!({ "action": action })).unwrap();
+    let cdj = json!({ "type": "webauthn.get", "challenge": asked["challenge"], "origin": ORIGIN, "crossOrigin": false }).to_string().into_bytes();
     let mut ad = sha2::Sha256::digest(b"localhost").to_vec();
     ad.push(0x05);
     ad.extend_from_slice(&count.to_be_bytes());
     let mut msg = ad.clone();
     msg.extend_from_slice(&sha2::Sha256::digest(&cdj));
     let sig: p256::ecdsa::Signature = key.sign(&msg);
-    json!({ "id": b64u(cred.as_bytes()), "clientDataJSON": b64u(&cdj), "authenticatorData": b64u(&ad), "signature": b64u(sig.to_der().as_bytes()) })
+    json!({ "challenge_id": asked["challenge_id"], "id": b64u(cred.as_bytes()), "clientDataJSON": b64u(&cdj), "authenticatorData": b64u(&ad), "signature": b64u(sig.to_der().as_bytes()) })
 }
 
 #[test]

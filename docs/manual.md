@@ -332,7 +332,8 @@ green, not queued: <branch>`); if its merge changes human-only paths, it instead
 <link>`). The queue's latest entry for the branch being dropped on exactly that head (which already
 sent `queue_dropped` to its owner and queuer) suppresses that reviewer notice for the dropped head;
 a new head, or a drop that can't be read, is told as before. The queue row and branches page say
-`queues when green` and `needs a passkey` while those are why the branch waits.
+`queues when green` and `needs a passkey` while those are why the branch waits; a branch whose
+passkey approval is given reads `green: ready to merge`.
 When a repo's queue drops three candidates in a row on the same failure line (no merge between,
 with runs, shas, times and ids in paths ignored), the cause is more likely mf's or main's than
 each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner
@@ -560,8 +561,21 @@ git config --global credential.https://home1.local:20000.helper \
   is another action the old approval doesn't cover. The approval page (`/ui/approve/<id>`) shows
   that protected diff first and in full, then the branch's title, author, reviewer and a link to the
   whole diff; the diff block wraps or scrolls inside itself, so the page doesn't scroll sideways on
-  a phone. If main or the branch moved since the ask, the page says so and doesn't offer to sign.
-  ES256 passkeys only, with user verification. The pages and their two
+  a phone.
+  A merge's request has no end time (mf-elq1), and `/ui/needs` shows one per branch. It stays open
+  while the branch's head is the commit it names, its protected files read as it says and something
+  still waits for it. A new head is not signable until its merge is asked for; the same version of
+  the protected files then keeps the request (same link), another one replaces it. The request also
+  ends when the branch is merged or gone, or its queue entry or `--when-green` request goes (a
+  dropped entry, "changes requested", failed CI), and for a direct `mf merge`, which nothing holds,
+  when a reviewer asks for changes after it was last asked for. main changing a protected file alone ends nothing: the
+  merged version is asked for when the branch takes main in, or at landing. What mf can't read (main's
+  policy, the branch) ends neither the request nor its `--when-green`: mf looks again. An old link says what
+  happened and leads to the branch's open request. Signing starts a challenge of its own, for the
+  text the page shows, good for 5 minutes and once; after that, the same page starts another. mf
+  works the protected change out again at signing and refuses if it differs, or if it can't read
+  it. Free-text requests (`mf passkey approve`) have no branch to compare with and keep 1 hour.
+  ES256 passkeys only, with user verification. The pages and their public
   ceremony endpoints need no token (an enrolment has its code, an approval needs the person's
   passkey); everything else does. Human-only paths (mf-spl.1) will ask for these approvals.
   `<origin>/ui/signin` signs a browser in with a passkey: a session cookie (12 hours, HttpOnly,

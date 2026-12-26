@@ -133,6 +133,15 @@ pub fn open(root: &Path) -> Result<Connection> {
             created INTEGER NOT NULL,
             expires INTEGER NOT NULL
          );
+         -- One challenge per signing (mf-elq1), for one request as it read then.
+         CREATE TABLE IF NOT EXISTS approval_challenges (
+            id       TEXT PRIMARY KEY,
+            approval TEXT NOT NULL,
+            action   TEXT NOT NULL,
+            nonce    BLOB NOT NULL,
+            expires  INTEGER NOT NULL,
+            used     INTEGER NOT NULL DEFAULT 0
+         );
          CREATE TABLE IF NOT EXISTS approvals (
             id       TEXT PRIMARY KEY,
             user     TEXT NOT NULL,
@@ -313,6 +322,10 @@ pub fn open(root: &Path) -> Result<Connection> {
     // canonical, and a repo serves only the oids recorded for it. `seen` is when a GC pass last
     // found a ref reaching the object (mf-1l2.6), so the grace runs from its upload until then.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_objects (repo TEXT NOT NULL, oid TEXT NOT NULL, size INTEGER NOT NULL, added TEXT NOT NULL, seen TEXT, PRIMARY KEY (repo, oid))")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "approvals", "kind", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "approvals", "ended", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "approvals", "ended_why", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "approvals", "held", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "lfs_objects", "seen", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     // By oid alone, as a GC pass and an upload look them up (mf-yxfb): the key starts with the
     // repo, so without this each such statement read the whole table, a write under the lock.

@@ -3260,7 +3260,7 @@
 
     /// How many passkey approvals wait for alex.
     fn waiting_passkeys(f: &crate::testfx::Fx) -> i64 {
-        crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT COUNT(*) FROM approvals WHERE state = 'waiting'", [], |r| r.get(0)).unwrap()
+        crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT COUNT(*) FROM approvals WHERE state = 'waiting' AND ended IS NULL", [], |r| r.get(0)).unwrap()
     }
 
     /// The passkey approval waiting for a head's merge, by the action text: approved by the person.
@@ -3632,6 +3632,10 @@
         assert_eq!(waiting_passkeys(&f), 1, "a new ask, for the merged version");
         let action: String = crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT action FROM approvals WHERE state = 'waiting'", [], |r| r.get(0)).unwrap();
         assert!(action.contains(&cand) && action.contains("changing human-only paths: .mf/workflows/build.yml ("), "only build.yml, what lands against main: {action}");
+        // mf-elq1: the signed request's link says so, and leads to the one for the merged version.
+        let ids = |state: &str| -> String { crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT id FROM approvals WHERE state = ?1", [state], |r| r.get(0)).unwrap() };
+        let old = crate::passkeys::approve_options(&f.forge.root, &ids("approved")).unwrap();
+        assert_eq!((old["state"].as_str(), old["current"].as_str()), (Some("approved"), Some(format!("/ui/approve/{}", ids("waiting")).as_str())), "{old}");
     }
 
     #[test]
@@ -5473,6 +5477,41 @@ fn the_mark_recorded_when_a_when_green_request_queues_is_the_checks_review_count
     assert!(e.why.contains("landed after the gate"), "{}", e.why);
 }
 
+/// The heads whose when-green check has read its reviews and is about to queue them.
+static CHECKED: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub(super) fn note_when_green_checked(sha: &str) {
+    CHECKED.lock().unwrap().insert(sha.to_string());
+}
+
+#[test]
+fn a_when_green_request_is_taken_only_under_the_queues_lock() {
+    // mf-elq1: between its row going and its entry being written, the branch must not look held
+    // by nothing to the sweep of passkey requests.
+    let f = fx();
+    let branch = "agent/mf-wg-taken-under-file";
+    let full = format!("refs/heads/{branch}");
+    let head = f.commit(branch, Some("main"), "wg-under-file");
+    add_when_green(&f.forge, &f.owner, "r", &[branch.to_string()]).unwrap();
+    f.note_on(&head, &full, "pass", 50, "2999-01-01T00:00:00Z");
+    let g = FILE.lock().unwrap();
+    let forge = f.forge.clone();
+    let t = {
+        let (full, head) = (full.clone(), head.clone());
+        std::thread::spawn(move || when_green_ci(&forge, "r", &full, &head, "pass"))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !CHECKED.lock().unwrap().contains(&head) {
+        assert!(std::time::Instant::now() < deadline, "the check never read the reviews");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(when_green_for(&f.forge, "r", &full).unwrap().is_some(), "not taken while the lock is another's");
+    drop(g);
+    t.join().unwrap().unwrap().expect("queued");
+    assert!(when_green_for(&f.forge, "r", &full).unwrap().is_none());
+}
+
 #[test]
 fn a_change_between_the_when_green_check_and_the_insert_stays_above_the_mark() {
     // mf-bi3l review: hold FILE so a change lands after the check read and before add_locked runs;
@@ -5491,8 +5530,8 @@ fn a_change_between_the_when_green_check_and_the_insert_stays_above_the_mark() {
         std::thread::spawn(move || when_green_ci(&forge, "r", &full, &head, "pass"))
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !when_green_requests(&f.forge).unwrap().is_empty() {
-        assert!(std::time::Instant::now() < deadline, "the check never took the request");
+    while !CHECKED.lock().unwrap().contains(&head) {
+        assert!(std::time::Instant::now() < deadline, "the check never read the reviews");
         std::thread::sleep(Duration::from_millis(10));
     }
     f.forge
@@ -6104,7 +6143,7 @@ fn a_change_already_on_a_moved_head_before_the_approvals_request_records_and_que
 #[test]
 fn a_green_heads_when_green_request_moving_to_another_head_before_add_locked_records_and_queues_nothing() {
     // mf-bi3l review round 8 direct green-head path: when_green_ci checks head h1, reads its
-    // reviews and takes the request, then waits for FILE before add_when_green_checked. A push
+    // reviews, then waits for FILE to take the request and add it (mf-elq1). A push
     // moves the branch to h2 in between: add_locked resolves h2 != the check's h1, so nothing is
     // recorded or queued for h2, the request is gone, and the requester is told plainly that the
     // branch moved to h2 and needs its own review.
@@ -6127,10 +6166,10 @@ fn a_green_heads_when_green_request_moving_to_another_head_before_add_locked_rec
     let t = std::thread::spawn(move || when_green_ci(&forge, "r", &full2, &h1c, "pass"));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if when_green_requests(&f.forge).unwrap().is_empty() {
+        if CHECKED.lock().unwrap().contains(&h1) {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "when_green_ci never checked and took the request");
+        assert!(std::time::Instant::now() < deadline, "when_green_ci never checked the head");
         std::thread::sleep(Duration::from_millis(10));
     }
     // It has passed the head check and is waiting on FILE: move the branch before add_locked runs.

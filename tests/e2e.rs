@@ -1226,15 +1226,17 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let id = aurl.rsplit('/').next().unwrap().to_string();
     let ao: serde_json::Value = ureq::get(&format!("{}/api/approvals/{id}/options", s.url)).call().unwrap().into_json().unwrap();
     assert_eq!(ao["action"], "merge agent/x at 0123abcd into main");
+    // The challenge is made when the person starts to sign, for the text the page shows (mf-elq1).
+    let ch: serde_json::Value = post(&format!("/api/approvals/{id}/challenge"), serde_json::json!({ "action": ao["action"] })).unwrap().into_json().unwrap();
     let sign = |origin: &str, count: u32| {
-        let c = cdj("webauthn.get", ao["challenge"].as_str().unwrap(), origin);
+        let c = cdj("webauthn.get", ch["challenge"].as_str().unwrap(), origin);
         let mut a = rp_hash.clone();
         a.push(0x05);
         a.extend_from_slice(&count.to_be_bytes());
         let mut msg = a.clone();
         msg.extend_from_slice(&sha2::Sha256::digest(&c));
         let sig: p256::ecdsa::Signature = key.sign(&msg);
-        serde_json::json!({ "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) })
+        serde_json::json!({ "challenge_id": ch["challenge_id"], "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) })
     };
     // Signed on another site, it's refused; signed here, it approves; once approved, that's that.
     assert!(matches!(post(&format!("/api/approvals/{id}/finish"), sign("https://evil.example", 1)), Err(ureq::Error::Status(403, _))));
@@ -1365,14 +1367,15 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     // for the person's passkey approval of exactly that merge.
     let approve = |id: &str, count: u32| {
         let o: serde_json::Value = ureq::get(&format!("{}/api/approvals/{id}/options", s.url)).call().unwrap().into_json().unwrap();
-        let c = cdj("webauthn.get", o["challenge"].as_str().unwrap(), &origin);
+        let ch: serde_json::Value = post(&format!("/api/approvals/{id}/challenge"), serde_json::json!({ "action": o["action"] })).unwrap().into_json().unwrap();
+        let c = cdj("webauthn.get", ch["challenge"].as_str().unwrap(), &origin);
         let mut a = rp_hash.clone();
         a.push(0x05);
         a.extend_from_slice(&count.to_be_bytes());
         let mut msg = a.clone();
         msg.extend_from_slice(&sha2::Sha256::digest(&c));
         let sig: p256::ecdsa::Signature = key.sign(&msg);
-        let body = serde_json::json!({ "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) });
+        let body = serde_json::json!({ "challenge_id": ch["challenge_id"], "id": b64u(&cred_id), "clientDataJSON": b64u(&c), "authenticatorData": b64u(&a), "signature": b64u(sig.to_der().as_bytes()) });
         post(&format!("/api/approvals/{id}/finish"), body).unwrap();
         o["action"].as_str().unwrap().to_string()
     };

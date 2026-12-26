@@ -54,7 +54,10 @@ impl WebConfig {
 }
 
 const CODE_TTL: i64 = 600;
+/// How long a free-text request stays open. A merge's has no end time (merge_asks.rs).
 const APPROVAL_TTL: i64 = 3600;
+/// How long the challenge of one signing works (mf-elq1).
+const CHALLENGE_TTL: i64 = 300;
 const SIGNIN_TTL: i64 = 300;
 /// How long a browser stays signed in.
 pub const SESSION_TTL: i64 = 12 * 3600;
@@ -240,7 +243,7 @@ pub fn ask_until(root: &Root, user: &str, asked_by: &str, action: &str, expires:
     let nonce: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
     let t = now();
     c.execute(
-        "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?6, ?7)",
+        "INSERT INTO approvals (id, user, action, asked_by, nonce, state, created, expires, kind) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', ?6, ?7, 'text')",
         rusqlite::params![id, user, action, asked_by, nonce, t, expires],
     )
     .map_err(|e| Error::Internal(e.into()))?;
@@ -249,31 +252,49 @@ pub fn ask_until(root: &Root, user: &str, asked_by: &str, action: &str, expires:
 
 /// For mf's own checks (mf-spl.1): `user`'s approval of exactly `action`. Ok(id) if they gave
 /// it; otherwise Err with the approval they're asked for, the waiting one if there is one, else
-/// a new one.
+/// a new one. A merge's request has no end time, and there is one per branch (mf-elq1).
 pub fn approval_for(root: &Root, user: &str, asked_by: &str, action: &str) -> Result<Result<String, Value>, Error> {
-    let c = db(root)?;
-    let rows: Vec<(String, String, i64)> = {
-        let mut st = c.prepare("SELECT id, state, expires FROM approvals WHERE user = ?1 AND action = ?2 ORDER BY created DESC").map_err(|e| Error::Internal(e.into()))?;
-        st.query_map(rusqlite::params![user, action], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| Error::Internal(e.into()))?.filter_map(|r| r.ok()).collect()
+    let c = crate::merge_asks::db(root).map_err(Error::Internal)?;
+    let found = |state: &str| -> Result<Option<String>, Error> {
+        use rusqlite::OptionalExtension;
+        c.query_row("SELECT id FROM approvals WHERE user = ?1 AND action = ?2 AND state = ?3 ORDER BY created DESC LIMIT 1", rusqlite::params![user, action, state], |r| r.get(0))
+            .optional()
+            .map_err(|e| Error::Internal(e.into()))
     };
-    if let Some((id, _, _)) = rows.iter().find(|(_, s, _)| s == "approved") {
-        return Ok(Ok(id.clone()));
+    if let Some(id) = found("approved")? {
+        return Ok(Ok(id));
     }
-    if let Some((id, _, _)) = rows.iter().find(|(_, s, e)| s == "waiting" && *e > now()) {
-        let w = web(root)?;
-        return Ok(Err(json!({ "id": id, "user": user, "action": action, "url": format!("{}/ui/approve/{id}", w.origin), "state": "waiting" })));
+    let waiting = |id: &str| -> Result<Value, Error> {
+        Ok(json!({ "id": id, "user": user, "action": action, "url": approval_url(root, id)?, "state": "waiting" }))
+    };
+    let Some(m) = crate::merge_asks::parse(action) else {
+        let live = crate::merge_asks::live(&c, Some(user)).map_err(|e| Error::Internal(e.into()))?;
+        return match live.iter().find(|a| a.action == action) {
+            Some(a) => waiting(&a.id).map(Err),
+            None => ask(root, user, asked_by, action).map(Err),
+        };
+    };
+    web(root)?;
+    if action.len() > 2000 {
+        return Err(Error::BadRequest("action: what is to be approved, at most 2000 characters".into()));
     }
-    ask(root, user, asked_by, action).map(Err)
+    if credentials(&c, user)?.is_empty() {
+        return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first (mf passkey enrol)") })));
+    }
+    // An older mf signs with the row's nonce; a signing here replaces it with its own.
+    let nonce: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    match crate::merge_asks::ask(&c, user, asked_by, action, &m, &random_hex(16), &nonce).map_err(|e| Error::Internal(e.into()))? {
+        crate::merge_asks::Asked::Signed(id) => Ok(Ok(id)),
+        crate::merge_asks::Asked::Waiting(id) => waiting(&id).map(Err),
+    }
 }
 
-/// Moves a waiting, unexpired approval of `user`'s from action text `from` to `to`, before anyone
-/// signed it (what the passkey signs is the action as it reads when the page asks, so a retargeted
-/// ask is signed as retargeted). False when none waits.
+/// Moves a waiting approval of `user`'s from action text `from` to `to`, before anyone signed it
+/// (a signing's challenge is for the text as it read then, so it is signed as retargeted). False
+/// when none waits.
 pub fn retarget_waiting(root: &Root, user: &str, from: &str, to: &str) -> Result<bool, Error> {
-    let n = db(root)?
-        .execute("UPDATE approvals SET action = ?3 WHERE user = ?1 AND action = ?2 AND state = 'waiting' AND expires > ?4", rusqlite::params![user, from, to, now()])
-        .map_err(|e| Error::Internal(e.into()))?;
-    Ok(n > 0)
+    let c = crate::merge_asks::db(root).map_err(Error::Internal)?;
+    crate::merge_asks::retarget(&c, user, from, to).map_err(|e| Error::Internal(e.into()))
 }
 
 /// The person's approved actions that start with `prefix`, newest first (mf-1ta: an approved merge
@@ -287,16 +308,23 @@ pub fn approved_starting(root: &Root, user: &str, prefix: &str) -> Result<Vec<(S
     Ok(rows)
 }
 
-/// The approvals waiting for `user`'s passkey, newest first (mf-ys9.2's dashboard).
+/// The approvals waiting for `user`'s passkey, newest first (mf-ys9.2's dashboard): for a merge,
+/// one per branch, and only while it can be signed, or mf can't tell.
 pub fn waiting_for(root: &Root, user: &str) -> Result<Vec<Value>, Error> {
-    let c = db(root)?;
-    let mut st = c.prepare("SELECT id, action, asked_by, created FROM approvals WHERE user = ?1 AND state = 'waiting' AND expires > ?2 ORDER BY created DESC").map_err(|e| Error::Internal(e.into()))?;
-    let rows: Vec<(String, String, String, i64)> = st
-        .query_map(rusqlite::params![user, now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .map_err(|e| Error::Internal(e.into()))?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(rows.into_iter().map(|(id, action, asked_by, created)| json!({ "id": id, "action": action, "asked_by": asked_by, "created": created, "url": format!("/ui/approve/{id}") })).collect())
+    use crate::merge_asks::Standing;
+    let c = crate::merge_asks::db(root).map_err(Error::Internal)?;
+    let mut branches = std::collections::HashSet::new();
+    let mut out = vec![];
+    for a in crate::merge_asks::live(&c, Some(user)).map_err(|e| Error::Internal(e.into()))? {
+        if let Some(m) = a.merge() {
+            let stands = matches!(crate::merge_asks::standing(root, &c, &a, true), Standing::Open | Standing::Unreadable);
+            if !stands || !branches.insert((m.repo, m.git_ref)) {
+                continue;
+            }
+        }
+        out.push(json!({ "id": a.id, "action": a.action, "asked_by": a.asked_by, "created": a.created, "url": format!("/ui/approve/{}", a.id) }));
+    }
+    Ok(out)
 }
 
 /// `POST /api/approvals {action}`: an approval the token's person is asked for.
@@ -306,19 +334,8 @@ pub fn ask_api(root: &Root, p: &Principal, body: &Value) -> Result<Value, Error>
     ask(root, &p.user, &p.actor(), action)
 }
 
-struct Approval {
-    user: String,
-    action: String,
-    nonce: Vec<u8>,
-    state: String,
-    expires: i64,
-}
-
-fn approval(c: &rusqlite::Connection, id: &str) -> Result<Approval, Error> {
-    c.query_row("SELECT user, action, nonce, state, expires FROM approvals WHERE id = ?1", [id], |r| {
-        Ok(Approval { user: r.get(0)?, action: r.get(1)?, nonce: r.get(2)?, state: r.get(3)?, expires: r.get(4)? })
-    })
-    .map_err(|_| Error::NotFound(format!("no approval {id}")))
+fn approval(c: &rusqlite::Connection, id: &str) -> Result<crate::merge_asks::Ask, Error> {
+    crate::merge_asks::load(c, id).map_err(|e| Error::Internal(e.into()))?.ok_or_else(|| Error::NotFound(format!("no approval {id}")))
 }
 
 /// `GET /api/approvals/<id>`: its state (the token's person's own approvals only).
@@ -328,7 +345,11 @@ pub fn status(root: &Root, p: &Principal, id: &str) -> Result<Value, Error> {
     if a.user != p.user {
         return Err(Error::NotFound(format!("no approval {id}")));
     }
-    let state = if a.state == "waiting" && a.expires <= now() { "expired".to_string() } else { a.state };
+    let state = match &a.ended {
+        Some(kind) => kind.clone(),
+        None if a.state == "waiting" && a.expires <= now() => "expired".to_string(),
+        None => a.state,
+    };
     Ok(json!({ "id": id, "user": a.user, "action": a.action, "state": state }))
 }
 
@@ -339,8 +360,8 @@ pub fn approved(root: &Root, id: &str, user: &str, action: &str) -> Result<bool,
     Ok(a.state == "approved" && a.user == user && a.action == action)
 }
 
-/// The state of `user`'s approval `id` of exactly `action`: waiting (still live), expired,
-/// approved or refused. For the approvals seam's state check.
+/// The state of `user`'s approval `id` of exactly `action`: waiting (still open), expired (also
+/// ended: ask again), approved or refused. For the approvals seam's state check.
 pub fn approval_state(root: &Root, user: &str, action: &str, id: &str) -> Result<&'static str, Error> {
     let a = approval(&db(root)?, id)?;
     if a.user != user || a.action != action {
@@ -352,7 +373,6 @@ pub fn approval_state(root: &Root, user: &str, action: &str, id: &str) -> Result
     Ok(match a.state.as_str() {
         "waiting" => "waiting",
         "approved" => "approved",
-        "refused" => "refused",
         _ => "refused",
     })
 }
@@ -433,20 +453,90 @@ fn branch_credits(dir: &std::path::Path, main: Option<&str>, sha: &str) -> Vec<S
     writers.into_iter().chain(co).filter(|c| seen.insert(c.to_ascii_lowercase())).collect()
 }
 
-/// `GET /api/approvals/<id>/options` (public): what the browser's get() needs, and the action.
-pub fn approve_options(root: &Root, id: &str) -> Result<Value, Error> {
-    let w = web(root)?;
-    let c = db(root)?;
-    let a = approval(&c, id)?;
-    if a.state != "waiting" || a.expires <= now() {
-        return Err(Error::Refused(json!({ "error": format!("this approval is {}", if a.state == "waiting" { "expired" } else { a.state.as_str() }) })));
+/// The word for where a request stands, and what the person is told (nothing while it can be
+/// signed).
+fn said(s: &crate::merge_asks::Standing) -> (String, Option<String>) {
+    use crate::merge_asks::Standing;
+    let (state, message) = match s {
+        Standing::Open => return ("open".into(), None),
+        Standing::Approved => ("approved", "This was already approved."),
+        Standing::Refused => ("refused", "This was refused."),
+        Standing::Expired => ("expired", "This request has expired: one in free text stays open for an hour. Ask again."),
+        Standing::Parked => ("parked", "The branch has moved on; this page shows the new version as soon as its merge is asked for."),
+        Standing::Idle => ("idle", "Nothing is waiting for this right now: reload in a moment."),
+        Standing::Stale => ("stale", "main or the branch has changed since this was asked, so it can't be signed. Ask again."),
+        Standing::Unreadable => ("unreadable", "mf can't check this request right now, so it can't be signed. Try again."),
+        Standing::Ended(kind, why) => {
+            let message = match kind.as_str() {
+                "replaced" => "Replaced: the protected files changed since this was asked.".to_string(),
+                "merged" => "Merged already: there is nothing left to approve.".to_string(),
+                _ => format!("Withdrawn: {why}."),
+            };
+            return (kind.clone(), Some(message));
+        }
+    };
+    (state.into(), Some(message.into()))
+}
+
+/// Where `a` stands for signing, recorded if it ended.
+fn stands(root: &Root, c: &rusqlite::Connection, a: &crate::merge_asks::Ask) -> Result<crate::merge_asks::Standing, Error> {
+    let s = crate::merge_asks::standing(root, c, a, true);
+    crate::merge_asks::settle(c, a, &s).map_err(|e| Error::Internal(e.into()))?;
+    Ok(s)
+}
+
+/// Refuses unless `a` can be signed now.
+fn must_be_open(root: &Root, c: &rusqlite::Connection, a: &crate::merge_asks::Ask) -> Result<(), Error> {
+    let (state, message) = said(&stands(root, c, a)?);
+    match message {
+        None => Ok(()),
+        Some(m) => Err(Error::Refused(json!({ "error": m, "state": state }))),
     }
-    let allow: Vec<Value> = credentials(&c, &a.user)?.iter().map(|(k, _)| json!({ "type": "public-key", "id": b64u(&k.id) })).collect();
+}
+
+/// `GET /api/approvals/<id>/options` (public): what the page shows. It makes no challenge: that
+/// is made when the person starts to sign. A request that can't be signed says what happened, and
+/// where the branch's open request is, worked out now.
+pub fn approve_options(root: &Root, id: &str) -> Result<Value, Error> {
+    web(root)?;
+    let c = crate::merge_asks::db(root).map_err(Error::Internal)?;
+    let a = approval(&c, id)?;
+    let (state, message) = said(&stands(root, &c, &a)?);
+    let open = message.is_none();
+    let note = (open && a.merge().is_none() && a.expires - a.created <= APPROVAL_TTL).then_some("A request in free text stays open for one hour.");
     Ok(json!({
         "user": a.user,
         "action": a.action,
-        "review": merge_review(root, &a.action),
-        "challenge": b64u(&decision_challenge(&a.nonce, &a.action)),
+        "state": state,
+        "message": message,
+        "current": if open { None } else { crate::merge_asks::current(&c, &a).map(|id| format!("/ui/approve/{id}")) },
+        "note": note,
+        "review": if open { merge_review(root, &a.action) } else { Value::Null },
+    }))
+}
+
+/// `POST /api/approvals/<id>/challenge` (public) `{action}`, the text the page shows: what the
+/// browser's get() needs for one signing of it.
+pub fn approve_challenge(root: &Root, id: &str, body: &Value) -> Result<Value, Error> {
+    let w = web(root)?;
+    let c = crate::merge_asks::db(root).map_err(Error::Internal)?;
+    let a = approval(&c, id)?;
+    must_be_open(root, &c, &a)?;
+    if body.get("action").and_then(Value::as_str) != Some(a.action.as_str()) {
+        return Err(Error::Refused(json!({ "error": "The request changed since you opened this page: reload it and read it again." })));
+    }
+    let allow: Vec<Value> = credentials(&c, &a.user)?.iter().map(|(k, _)| json!({ "type": "public-key", "id": b64u(&k.id) })).collect();
+    let challenge_id = random_hex(16);
+    let nonce: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+    c.execute("DELETE FROM approval_challenges WHERE expires <= ?1", [now()]).map_err(|e| Error::Internal(e.into()))?;
+    c.execute(
+        "INSERT INTO approval_challenges (id, approval, action, nonce, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![challenge_id, id, a.action, nonce, now() + CHALLENGE_TTL],
+    )
+    .map_err(|e| Error::Internal(e.into()))?;
+    Ok(json!({
+        "challenge_id": challenge_id,
+        "challenge": b64u(&decision_challenge(&nonce, &a.action)),
         "rpId": w.rp_id,
         "allowCredentials": allow,
         "userVerification": "required",
@@ -454,14 +544,26 @@ pub fn approve_options(root: &Root, id: &str) -> Result<Value, Error> {
     }))
 }
 
-/// `POST /api/approvals/<id>/finish` (public): the browser's get() answer; approves if it checks out.
+/// `POST /api/approvals/<id>/finish` (public): the browser's get() answer; approves if it checks
+/// out, the challenge is this request's, unused and fresh, and the protected files are still the
+/// ones the text names.
 pub fn approve_finish(root: &Root, id: &str, body: &Value) -> Result<Value, Error> {
     let w = web(root)?;
     let s = |k: &str| body.get(k).and_then(Value::as_str).ok_or_else(|| Error::BadRequest(format!("{k} is required")));
-    let c = db(root)?;
+    let c = crate::merge_asks::db(root).map_err(Error::Internal)?;
     let a = approval(&c, id)?;
-    if a.state != "waiting" || a.expires <= now() {
-        return Err(Error::Refused(json!({ "error": "this approval isn't waiting" })));
+    must_be_open(root, &c, &a)?;
+    let lapsed = || Error::Refused(json!({ "error": "This signing has lapsed or was used: reload the page and sign again." }));
+    let challenge_id = body.get("challenge_id").and_then(Value::as_str).ok_or_else(lapsed)?;
+    let (action, nonce): (String, Vec<u8>) = c
+        .query_row(
+            "SELECT action, nonce FROM approval_challenges WHERE id = ?1 AND approval = ?2 AND used = 0 AND expires > ?3",
+            rusqlite::params![challenge_id, id, now()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| lapsed())?;
+    if action != a.action {
+        return Err(Error::Refused(json!({ "error": "The request changed while you were signing: reload the page and read it again." })));
     }
     let cred_id = s("id")?;
     let (cred, _) = credentials(&c, &a.user)?
@@ -472,18 +574,23 @@ pub fn approve_finish(root: &Root, id: &str, body: &Value) -> Result<Value, Erro
     let (cdj, ad, sig) = (b("clientDataJSON")?, b("authenticatorData")?, b("signature")?);
     let count = w
         .rp()
-        .verify_assertion(&decision_challenge(&a.nonce, &a.action), &cred, &cdj, &ad, &sig)
+        .verify_assertion(&decision_challenge(&nonce, &a.action), &cred, &cdj, &ad, &sig)
         .map_err(|e| Error::Forbidden(format!("the approval didn't check out: {e}")))?;
-    let tx = c.unchecked_transaction().map_err(|e| Error::Internal(e.into()))?;
+    let tx = rusqlite::Transaction::new_unchecked(&c, rusqlite::TransactionBehavior::Immediate).map_err(|e| Error::Internal(e.into()))?;
+    if tx.execute("UPDATE approval_challenges SET used = 1 WHERE id = ?1 AND used = 0", [challenge_id]).map_err(|e| Error::Internal(e.into()))? != 1 {
+        return Err(lapsed());
+    }
+    // The nonce this signature answers is kept with it, so it can be checked again.
     if tx
         .execute(
-            "UPDATE approvals SET state = 'approved', cred = ?1, cdj = ?2, ad = ?3, sig = ?4, decided = ?5 WHERE id = ?6 AND state = 'waiting'",
-            rusqlite::params![cred_id, cdj, ad, sig, now(), id],
+            "UPDATE approvals SET state = 'approved', cred = ?1, cdj = ?2, ad = ?3, sig = ?4, decided = ?5, nonce = ?7
+             WHERE id = ?6 AND state = 'waiting' AND ended IS NULL AND expires > ?5 AND action = ?8",
+            rusqlite::params![cred_id, cdj, ad, sig, now(), id, nonce, a.action],
         )
         .map_err(|e| Error::Internal(e.into()))?
         != 1
     {
-        return Err(Error::Refused(json!({ "error": "this approval isn't waiting" })));
+        return Err(Error::Refused(json!({ "error": "This approval isn't waiting any more: reload the page." })));
     }
     tx.execute("UPDATE passkeys SET sign_count = ?1 WHERE id = ?2", rusqlite::params![count as i64, cred_id]).map_err(|e| Error::Internal(e.into()))?;
     tx.commit().map_err(|e| Error::Internal(e.into()))?;
@@ -726,15 +833,28 @@ function showReview(r) {{
   if (r.links) {{ const a = el('a', null, 'The whole diff and review'); a.href = r.links.review; box.append(a); }}
   return r.diff_ok;
 }}
-(async () => {{ try {{ const r = await fetch('/api/approvals/' + id + '/options'); o = await r.json(); if (!r.ok) throw new Error(o.error || r.status);
+async function load() {{ try {{ const r = await fetch('/api/approvals/' + id + '/options'); o = await r.json(); if (!r.ok) throw new Error(o.error || r.status);
   document.getElementById('who').textContent = 'Asked of ' + o.user + ':'; document.getElementById('action').textContent = o.action;
-  document.getElementById('go').disabled = !showReview(o.review);
-}} catch (e) {{ say(e.message); }} }})();
-document.getElementById('go').onclick = async () => {{ try {{
-  const c = await navigator.credentials.get({{publicKey: {{challenge: unb64u(o.challenge), rpId: o.rpId, allowCredentials: o.allowCredentials.map(x => ({{...x, id: unb64u(x.id)}})), userVerification: 'required', timeout: o.timeout}}}});
-  await post('/api/approvals/' + id + '/finish', {{id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
-  say('Approved.'); document.getElementById('go').disabled = true;
-}} catch (e) {{ say('Not approved: ' + e.message); }} }};
+  const box = document.getElementById('review'); box.replaceChildren();
+  if (o.message) box.append(el('p', 'warn', o.message));
+  if (o.note) box.append(el('p', null, o.note));
+  if (o.current) {{ const a = el('a', null, 'The request that stands now'); a.href = o.current; box.append(a); }}
+  document.getElementById('go').disabled = !!o.message || !showReview(o.review);
+  return true;
+}} catch (e) {{ say(e.message); return false; }} }}
+load();
+// Disabled while signing, so there is one get() at a time; load() enables it again only if the
+// request can still be signed.
+document.getElementById('go').onclick = async () => {{ document.getElementById('go').disabled = true; say(''); try {{
+  const s = await post('/api/approvals/' + id + '/challenge', {{action: o.action}});
+  const c = await navigator.credentials.get({{publicKey: {{challenge: unb64u(s.challenge), rpId: s.rpId, allowCredentials: s.allowCredentials.map(x => ({{...x, id: unb64u(x.id)}})), userVerification: 'required', timeout: s.timeout}}}});
+  await post('/api/approvals/' + id + '/finish', {{challenge_id: s.challenge_id, id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
+  say('Approved.');
+}} catch (e) {{
+  // The answer to finish can be lost after it approved: the request says which.
+  const known = await load();
+  say(!known ? 'Could not tell whether it was approved: reload the page. (' + e.message + ')' : o.state === 'approved' ? 'Approved.' : 'Not approved: ' + e.message);
+}} }};
 </script>"#
     )
 }

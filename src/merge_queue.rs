@@ -143,6 +143,12 @@ pub struct WhenGreen {
 
 static FILE: Mutex<()> = Mutex::new(());
 
+/// The queue's lock, for a test of what runs beside a step.
+#[cfg(test)]
+pub(crate) fn hold_file() -> std::sync::MutexGuard<'static, ()> {
+    FILE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// When a merge-ready notice was last attempted, per (root, repo, ref, sha) (mf-wbi.4): a failed
 /// attempt (no gateway, an unlinked reviewer/owner) is remembered too, for a few minutes, so queue
 /// reads do not repeat its git work on every request.
@@ -154,7 +160,7 @@ fn db(forge: &Forge) -> Result<rusqlite::Connection> {
     db_root(&forge.root)
 }
 
-fn db_root(root: &Root) -> Result<rusqlite::Connection> {
+pub(crate) fn db_root(root: &Root) -> Result<rusqlite::Connection> {
     let c = crate::store::open(&root.dir)?;
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS merge_queue (
@@ -462,7 +468,8 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         let mut why = vec![];
         for (full, hold) in &holds {
             record_when_green(forge, &WhenGreen { repo: repo.into(), git_ref: full.clone(), sha: shas[full].clone(), by: by.into(), on_behalf_of: on_behalf_of.map(str::to_string), at: crate::base::now(), seen: mark_for(full, &shas[full]) })?;
-            why.push(format!("{} isn't queued: it changes human-only paths ({}) and waits for {}'s passkey approval{}; once given, it queues by itself", full.trim_start_matches("refs/heads/"), hold.paths.join(", "), hold.user, if hold.url.is_empty() { String::new() } else { format!(" at {}", hold.url) }));
+            let url = ask_passkey(forge, &r, repo, full, &shas[full], &hold.paths, &hold.user, by);
+            why.push(format!("{} isn't queued: it changes human-only paths ({}) and waits for {}'s passkey approval{}; once given, it queues by itself", full.trim_start_matches("refs/heads/"), hold.paths.join(", "), hold.user, if url.is_empty() { String::new() } else { format!(" at {url}") }));
         }
         why.sort();
         bail!("{}", why.join("; "));
@@ -572,6 +579,7 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             first: false,
         };
         e.id = insert(&tx, &e)?;
+        crate::merge_asks::mark_held(&tx, repo, &full, &sha)?;
         if let Some(mark) = mark_for(&full, &sha) {
             tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, ?3, 0)", rusqlite::params![e.id, sha, mark.seen])?;
         }
@@ -581,6 +589,13 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         added.push(e);
     }
     tx.commit()?;
+    // Asked only now that nothing can refuse the call: an ask whose request was rolled back
+    // would wait for ever with nothing waiting for it (mf-elq1).
+    for w in &pending {
+        if let Some(hold) = holds.get(&w.git_ref) {
+            ask_passkey(forge, &r, repo, &w.git_ref, &w.sha, &hold.paths, &hold.user, by);
+        }
+    }
     if !added.is_empty() || !pending.is_empty() || renewed {
         crate::base::mark_queue_dirty(&forge.root.dir, repo);
     }
@@ -677,6 +692,7 @@ fn put_when_green(c: &rusqlite::Connection, w: &WhenGreen) -> rusqlite::Result<(
         rusqlite::params![w.repo, w.git_ref, w.sha, w.by, w.on_behalf_of, w.at, seen, seen_sha],
     )?;
     prune_when_green_unreadable(c, &w.repo, &w.git_ref)?;
+    crate::merge_asks::mark_held(c, &w.repo, &w.git_ref, &w.sha)?;
     Ok(())
 }
 
@@ -693,8 +709,6 @@ fn record_when_green(forge: &Forge, w: &WhenGreen) -> Result<()> {
 pub(crate) struct PasskeyHold {
     pub paths: Vec<String>,
     pub user: String,
-    /// Where to approve it; empty when mf couldn't ask (no [web] config).
-    pub url: String,
 }
 
 /// Whether `sha`'s merge changes human-only paths without an approval of `user`'s that covers
@@ -739,7 +753,13 @@ pub(crate) fn passkey_ask_state(forge: &Forge, repo_dir: &Path, repo: &str, full
     let c = crate::store::open(&forge.root.dir).ok()?;
     let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).ok()?;
     let (id, action) = crate::store::passkey_asked(&c, repo, full, user, &protected_digest(repo_dir, main.as_deref(), sha, paths)?).ok().flatten()?;
-    crate::approvals::MfApprovals::new(&forge.root).state(&crate::approvals::Ask { id, url: String::new(), user: user.to_string(), action }).ok()
+    let other_head = crate::policy::parse_merge_action(&action).is_some_and(|(_, asked, ..)| asked != sha);
+    match crate::approvals::MfApprovals::new(&forge.root).state(&crate::approvals::Ask { id, url: String::new(), user: user.to_string(), action }).ok()? {
+        // A waiting ask of an earlier head isn't this head's: it is asked, which moves it here
+        // (mf-elq1: until then it can't be signed).
+        crate::approvals::Approval::Pending { .. } if other_head => None,
+        state => Some(state),
+    }
 }
 
 /// Asks `user` for the passkey approval of `sha`'s merge and tells the repo's watchers. Once per
@@ -840,8 +860,7 @@ fn passkey_holds(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, q: &[Entry]
             continue;
         }
         if let Some(paths) = passkey_needed(forge, repo_dir, repo, &full, sha, user)? {
-            let url = ask_passkey(forge, repo_dir, repo, &full, sha, &paths, user, by);
-            out.insert(full, PasskeyHold { paths, user: user.to_string(), url });
+            out.insert(full, PasskeyHold { paths, user: user.to_string() });
         }
     }
     Ok(out)
@@ -982,6 +1001,27 @@ fn lapse_when_green_changes(forge: &Forge, repo: &str, w: &WhenGreen, by: &str, 
     Ok(())
 }
 
+/// Whether `w`'s head waits for a passkey: the paths it waits for. Err when that can't be read
+/// now, said once per request and reason: the request then stays as it is, for the next try
+/// (mf-elq1: a read error never ends a request). A protected name no passkey can ever be asked
+/// about is no read error: nothing waits, and adding the branch says why it can't be queued.
+fn when_green_passkey(forge: &Forge, repo_dir: &Path, repo: &str, w: &WhenGreen) -> std::result::Result<Option<Vec<String>>, ()> {
+    let user = w.on_behalf_of.as_deref().unwrap_or(&w.by);
+    passkey_needed(forge, repo_dir, repo, &w.git_ref, &w.sha, user).or_else(|x| {
+        let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).map_err(|_| ());
+        let never = main.and_then(|m| match crate::policy::human_only_changes(repo_dir, m.as_deref(), &w.sha) {
+            Err(crate::base::Error::Refused(v)) if v.get("unreadable_paths").is_some() => Ok(()),
+            _ => Err(()),
+        });
+        if never.is_ok() {
+            return Ok(None);
+        }
+        let short = &w.sha[..12.min(w.sha.len())];
+        crate::merge_asks::say_once(format!("mf queue: {repo}: {} at {short} ({}): can't tell whether it waits for a passkey, so its --when-green request stays: {x:#}", w.git_ref, w.at));
+        Err(())
+    })
+}
+
 /// A run on a branch concluded (mf-6ub): queue a branch whose `--when-green` request named this
 /// head when it passed, or lapse the request and tell its requester when it failed.
 pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status: &str) -> Result<Option<Entry>> {
@@ -1014,6 +1054,9 @@ fn when_green_ci_with(forge: &Forge, repo: &str, git_ref: &str, sha: &str, statu
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let refs = crate::refs::BareRefs::new(&r);
     let head = refs.resolve(git_ref)?;
+    if head.is_none() && !matches!(git::ref_absent(&r, git_ref), Ok(true)) {
+        return Ok(None);
+    }
     if head.as_deref() != Some(sha) {
         let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
         crate::base::mark_queue_dirty(&forge.root.dir, repo);
@@ -1032,17 +1075,28 @@ fn when_green_ci_with(forge: &Forge, repo: &str, git_ref: &str, sha: &str, statu
         lapse_when_green_changes(forge, repo, &w, &by, &said)?;
         return Ok(None);
     }
+    #[cfg(test)]
+    tests::note_when_green_checked(&w.sha);
+    // FILE before the request is taken: between its row going and the entry's being written the
+    // branch must not look held by nothing to the sweep of passkey requests (mf-elq1).
+    let taken;
+    let held = match held {
+        Some(g) => g,
+        None => {
+            taken = FILE.lock().unwrap();
+            &taken
+        }
+    };
+    // Also before taking it: the add below can't keep a request whose need of a passkey can't be
+    // read. Under FILE, which may have been a long wait.
+    if when_green_passkey(forge, &r, repo, &w).is_err() {
+        return Ok(None);
+    }
     let Some(w) = take_when_green(forge, repo, git_ref, sha)? else { return Ok(None) };
     crate::base::mark_queue_dirty(&forge.root.dir, repo);
     // The mark is the count from the check's read, not a later read: a verdict landing in
     // between lies above the mark and stops the entry later (mf-bi3l).
-    let added = match held {
-        Some(g) => add_when_green_checked(g, forge, repo, git_ref, &w, mark),
-        None => {
-            let g = FILE.lock().unwrap();
-            add_when_green_checked(&g, forge, repo, git_ref, &w, mark)
-        }
-    };
+    let added = add_when_green_checked(held, forge, repo, git_ref, &w, mark);
     match added {
         Ok((mut added, _)) => {
             crate::base::mark_queue_dirty(&forge.root.dir, repo);
@@ -1069,6 +1123,10 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
     let ci = crate::ci_results::CiNotes::new(forge, &r);
     for w in when_green_requests(forge)?.into_iter().filter(|w| w.repo == repo) {
         let Some(head) = heads.get(&w.git_ref) else {
+            // A branch whose commit can't be read now isn't gone (mf-elq1).
+            if !matches!(git::ref_absent(&r, &w.git_ref), Ok(true)) {
+                continue;
+            }
             if let Some(w) = take_when_green(forge, repo, &w.git_ref, &w.sha)? {
                 crate::wake::when_green_lapsed(&forge.root, &w, "its branch is gone; the request lapses");
                 crate::base::mark_queue_dirty(&forge.root.dir, repo);
@@ -1106,9 +1164,14 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
             // Held for its passkey (mf-sxdi.1): nothing to apply until the approval exists, and
             // the request stays so the sweep after the approval queues it.
             let user = w.on_behalf_of.as_deref().unwrap_or(&w.by);
-            if n.status == "pass"
-                && let Ok(Some(paths)) = passkey_needed(forge, &r, repo, &w.git_ref, &w.sha, user)
-            {
+            let waits = match n.status.as_str() {
+                "pass" => match when_green_passkey(forge, &r, repo, &w) {
+                    Ok(x) => x,
+                    Err(()) => continue,
+                },
+                _ => None,
+            };
+            if let Some(paths) = waits {
                 use crate::approvals::Approval;
                 match passkey_ask_state(forge, &r, repo, &w.git_ref, &w.sha, &paths, user) {
                     // Refused: final for this version. The request lapses and its requester is
@@ -3190,6 +3253,28 @@ pub(crate) fn changes_effect(forge: &Forge, repo_name: &str, repo: &Path, full: 
     })
 }
 
+/// The counting reviewer whose latest verdict on `sha` is "changes", given at `since` (unix
+/// seconds) or later. Err when main's config, which says whose verdicts count, can't be read:
+/// the caller ends nothing on a guess (mf-elq1).
+pub(crate) fn changes_after(repo_dir: &Path, reviews: &[crate::base::Review], sha: &str, since: i64) -> Result<Option<String>> {
+    // With no changes to weigh, a broken config is no doubt: the merge that repairs it must be
+    // signable.
+    if !reviews.iter().any(|r| r.sha == sha && r.verdict == "changes") {
+        return Ok(None);
+    }
+    let conf = crate::repoconf::RepoConfig::load(repo_dir)?;
+    let added = chrono::DateTime::from_timestamp(since, 0).map(|t| t.fixed_offset());
+    let mut latest = vec![];
+    collect_counting(&mut latest, reviews, sha, None, false, &conf, added);
+    Ok(latest.into_iter().find(|v| v.verdict == "changes" && v.after).map(|v| v.actor))
+}
+
+/// Ends the passkey requests that ask for nothing any more (mf-elq1). While FILE is held by
+/// another, none ends for being held by nothing: the next pass does that.
+pub fn sweep_asks(forge: &Forge) -> Result<()> {
+    crate::merge_asks::sweep(&forge.root, || FILE.try_lock().ok())
+}
+
 fn collect_counting(
     latest: &mut Vec<CountingVerdict>,
     reviews: &[crate::base::Review],
@@ -3814,16 +3899,22 @@ fn step_repo_with(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry]
 /// mf serve's queue worker: a step every few seconds.
 pub fn spawn(forge: std::sync::Arc<Forge>) {
     std::thread::spawn(move || loop {
-        crate::serve_lock::as_leader(|| {
-            if let Err(e) = step(&forge) {
-                eprintln!("mf merge queue: {e:#}");
-            }
-            if let Err(e) = sweep_when_green_all(&forge) {
-                eprintln!("mf merge queue: a --when-green request: {e:#}");
-            }
-        });
+        crate::serve_lock::as_leader(|| tick(&forge));
         std::thread::sleep(Duration::from_secs(3));
     });
+}
+
+/// One pass of the queue worker.
+pub(crate) fn tick(forge: &Forge) {
+    if let Err(e) = step(forge) {
+        eprintln!("mf merge queue: {e:#}");
+    }
+    if let Err(e) = sweep_when_green_all(forge) {
+        eprintln!("mf merge queue: a --when-green request: {e:#}");
+    }
+    if let Err(e) = sweep_asks(forge) {
+        eprintln!("mf merge queue: the passkey requests: {e:#}");
+    }
 }
 
 pub mod hold;

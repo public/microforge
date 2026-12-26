@@ -149,7 +149,7 @@ const PUBLIC_BODY_TOTAL: Duration = Duration::from_secs(10);
 fn public_body_route(method: &Method, path: &str) -> bool {
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     *method == Method::Post
-        && matches!(segs.as_slice(), ["api", "signin", "finish"] | ["api", "passkeys", "enrol", "options"] | ["api", "passkeys", "enrol", "finish"] | ["api", "approvals", _, "finish"])
+        && matches!(segs.as_slice(), ["api", "signin", "finish"] | ["api", "passkeys", "enrol", "options"] | ["api", "passkeys", "enrol", "finish"] | ["api", "approvals", _, "challenge" | "finish"])
 }
 
 fn dispatch(forge: &Forge, req: Request) {
@@ -749,6 +749,7 @@ fn public_passkey_route(forge: &Forge, req: &mut Request, path: &str) -> Option<
         (Method::Post, ["api", "passkeys", "enrol", "options"]) => crate::passkeys::enrol_options(&forge.root, &read_body(req)).map(|v| json_resp(200, &v)),
         (Method::Post, ["api", "passkeys", "enrol", "finish"]) => crate::passkeys::enrol_finish(&forge.root, &read_body(req)).map(|v| json_resp(201, &v)),
         (Method::Get, ["api", "approvals", id, "options"]) => crate::passkeys::approve_options(&forge.root, id).map(|v| json_resp(200, &v)),
+        (Method::Post, ["api", "approvals", id, "challenge"]) => crate::passkeys::approve_challenge(&forge.root, id, &read_body(req)).map(|v| json_resp(200, &v)),
         (Method::Post, ["api", "approvals", id, "finish"]) => crate::passkeys::approve_finish(&forge.root, id, &read_body(req)).map(|v| json_resp(200, &v)),
         _ => return None,
     };

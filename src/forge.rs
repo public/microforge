@@ -1390,14 +1390,17 @@ impl Forge {
         Ok(false)
     }
 
-    /// Every unmerged branch and who it is waiting on: the owner (review,
-    /// merge), CI, or the agent (fix CI, address changes, rebase, request).
+    /// Whether the person who was asked about `full`'s merge has signed what `sha`'s needs
+    /// (mf-elq1). False when nobody was asked or it can't be told.
+    fn passkey_signed(&self, repo_name: &str, repo: &std::path::Path, full: &str, sha: &str) -> bool {
+        let Some(user) = crate::merge_asks::asked_of(&self.root, repo_name, full) else { return false };
+        matches!(crate::merge_queue::passkey_needed(self, repo, repo_name, full, sha, &user), Ok(None))
+    }
+
     /// `GET /api/needs` (mf-ys9.2): what the dashboard needs beyond the queue: the approvals
     /// waiting for this person's passkey, and each repo's main and its CI.
     pub fn needs(&self, p: &Principal) -> Result<Value> {
-        // A merge ask that no longer stands is left out: its commit is on main already (an
-        // approval of an earlier commit carried over, mf-1ta), or its branch is gone or has moved
-        // on (a merge of the new head asks, or carries over, anew).
+        // Only requests that still stand (mf-elq1): one per branch, and none that can't be signed.
         let approvals: Vec<Value> = match crate::passkeys::waiting_for(&self.root, &p.user) {
             Ok(v) => v,
             Err(e) => {
@@ -1406,7 +1409,6 @@ impl Forge {
             }
         }
         .into_iter()
-        .filter(|a| self.merge_ask_stands(a["action"].as_str().unwrap_or("")))
         // A merge ask names its repo: one the token's grants don't let it read isn't listed
         // (mf-3z5b). Other asks are free text with no repo to judge by.
         .filter(|a| merge_ask_repo(a["action"].as_str().unwrap_or("")).is_none_or(|r| crate::grants::may_read(&self.root, p, r)))
@@ -1426,39 +1428,6 @@ impl Forge {
             }));
         }
         Ok(json!({ "user": p.user, "approvals": approvals, "mains": mains }))
-    }
-
-    /// Whether a waiting approval still asks for something (mf-ys9.2): anything but a merge ask
-    /// does; a merge ask (`merge <ref> at <sha> into main of <repo>, ...`) while its commit is its
-    /// branch's head and not yet on main.
-    fn merge_ask_stands(&self, action: &str) -> bool {
-        let Some(rest) = action.strip_prefix("merge ") else { return true };
-        let Some((git_ref, rest)) = rest.split_once(" at ") else { return true };
-        let Some((sha, rest)) = rest.split_once(" into main of ") else { return true };
-        let repo_name = rest.split(',').next().unwrap_or("");
-        let Ok(repo) = self.repo(repo_name) else { return false };
-        let head = match git::resolve(&repo, git_ref) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("mf: checking merge ask in {repo_name}: resolving {git_ref}: {e:#}");
-                None
-            }
-        };
-        let on_main = match git::resolve(&repo, MAIN) {
-            Ok(Some(m)) => match git::is_ancestor(&repo, sha, &m) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("mf: checking merge ask in {repo_name}: is {sha} on {m}: {e:#}");
-                    false
-                }
-            },
-            Ok(None) => false,
-            Err(e) => {
-                eprintln!("mf: checking merge ask in {repo_name}: resolving {MAIN}: {e:#}");
-                false
-            }
-        };
-        head.as_deref() == Some(sha) && !on_main
     }
 
     /// The whole queue board, built now (the tests' view; the API reads `queue_fresh` for `--all`).
@@ -1882,6 +1851,8 @@ impl Forge {
         }
     }
 
+    /// Every unmerged branch and who it is waiting on: the owner (review,
+    /// merge), CI, or the agent (fix CI, address changes, rebase, request).
     fn queue_with(&self, only: Option<&str>, fill_threads: usize, actor: Option<&str>, issue_filter: Option<&str>, known_only: bool) -> Result<Value> {
         let repos = match only {
             Some(r) => {
@@ -2094,7 +2065,7 @@ impl Forge {
                         _ if verdict.as_deref() == Some("changes") => ("agent", if needs_review { "changes requested" } else { "address requested changes" }),
                         _ if pending => ("pending", "working out where it stands against main"),
                         _ if reasons.is_empty() && needs_review && !approved(&reviews, &sha) => ("review", "green, needs review"),
-                        _ if reasons.is_empty() && !human_only.is_empty() => ("merge", "needs a passkey"),
+                        _ if reasons.is_empty() && !human_only.is_empty() && !self.passkey_signed(&name, &repo, &full, &sha) => ("merge", "needs a passkey"),
                         _ if held.is_some() => ("agent", held.as_deref().unwrap_or_default()),
                         _ if reasons.is_empty() => ("merge", "green: ready to merge"),
                         _ => ("agent", "rebase onto main"),

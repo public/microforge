@@ -43,6 +43,7 @@ mod watch;
 mod changes;
 mod git_reads;
 mod wake;
+mod merge_asks;
 mod merge_queue;
 mod mirror;
 mod notify;
