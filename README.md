@@ -1,8 +1,9 @@
 # microforge
 
-microforge (`mf`) is a small git forge for one person who works with coding agents. Agents push
-branches. mf tests them, keeps their reviews, merges them through a queue, and tells each agent what
-happened to its work. The person decides what matters, and can sign those decisions with a passkey.
+microforge (`mf`) is a small git forge for people who work with coding agents, one person or
+several. Agents push branches. mf tests them, keeps their reviews, merges them through a queue, and
+tells each agent what happened to its work. People decide what matters, and can sign those decisions
+with a passkey.
 
 It is one Linux program, both the server and the command line. Code, test verdicts, reviews and the
 audit log are kept in git; tokens and the queue are in one SQLite file. mf doesn't start or run your
@@ -165,11 +166,11 @@ and the merge stay in mf.
 
 ## State
 
-mf is young. One person uses it every day. Commands, config and stored data will still change. Missing:
+mf is young. Commands, config and stored data will still change. Missing:
 
 - pull requests and forks, and a way to take in pull requests from GitHub;
 - browsing code on the web, and issues of its own (it works with [Beads](https://github.com/gastownhall/beads));
-- teams, and signing up: the server's owner adds each person with `mf token add`;
+- teams, signing up, and removing someone: the server's owner adds each person with `mf token add`;
 - git over SSH, and ready-made downloads.
 
 [The manual](docs/manual.md) has everything else: all commands, the queue's rules, tokens, passkeys,

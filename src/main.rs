@@ -88,7 +88,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// microforge: an agent-first personal code forge.
+/// microforge: an agent-first code forge for people and their agents.
 #[derive(Parser)]
 #[command(name = "mf", version)]
 struct Cli {

@@ -1,6 +1,6 @@
 # The microforge manual
 
-An agent-first personal code forge: one `mf` binary that serves git over
+An agent-first code forge for people and their agents: one `mf` binary that serves git over
 HTTP, gates `main`, and runs CI. What it is and a first try are in the
 [README](../README.md), its design in [DESIGN.md](../DESIGN.md).
 

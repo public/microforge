@@ -2,7 +2,7 @@
 name = "mf"
 version = "0.1.0"
 edition = "2024"
-description = "microforge: an agent-first personal code forge"
+description = "microforge: an agent-first code forge for people and their agents"
 license = "MIT"
 
 [dependencies]
