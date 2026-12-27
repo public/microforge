@@ -7,8 +7,8 @@
 //!
 //! A writer registers its hash ([`register`]) before its first PUT, and before it reads that a
 //! holder exists and so skips the put. A pass, right before each DELETE, in one transaction checks
-//! that no row protects the hash and marks the key ([`Pass::mark`]); the DELETE itself is outside
-//! any transaction, and the mark goes only when the store has answered it with success.
+//! that no row protects the hash and marks the key ([`Pass::mark`]); the DELETE itself is sent
+//! once ([`OneTry`]), outside any transaction, and the mark goes only when the store has answered it with success.
 //!
 //! Why nothing recorded or just uploaded is lost. A register R and a mark M of one hash are both
 //! write transactions, so one is before the other:
@@ -38,6 +38,7 @@
 //! sweep's 24 h guard).
 
 use crate::base::Error;
+use crate::s3::OneTry;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -47,7 +48,9 @@ use std::time::Duration;
 pub const WRITTEN_KEEP: chrono::Duration = chrono::Duration::days(7);
 
 /// How long a mark no live pass holds still counts: a DELETE that got no answer may yet be applied.
-/// Longer than the store client's 600 s timeout. Nothing proves a store can't apply one later.
+/// It counts from when the pass gave the DELETE up, which is at most 30 s after sending it
+/// (`s3::Limits::one_try`): so a late delete is covered until 15 to 15.5 minutes after it was sent.
+/// Nothing proves a store can't apply one later.
 pub const MARK_SETTLE: chrono::Duration = chrono::Duration::minutes(15);
 
 /// How long a writer waits for a mark to go (a DELETE is answered in well under this) before it
@@ -216,14 +219,15 @@ impl Pass {
         .inspect(|_| self.done = None)
     }
 
-    /// `delete` the store's `key` unless something keeps it: whether it was deleted.
-    pub fn delete(&mut self, c: &Connection, hash: &str, key: &str, delete: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<bool> {
+    /// Delete the store's `key` unless something keeps it: whether it was deleted. It takes a
+    /// [`OneTry`], so that the DELETE whose answer the mark waits for is the only one sent.
+    pub fn delete(&mut self, c: &Connection, hash: &str, key: &str, store: &OneTry) -> anyhow::Result<bool> {
         #[cfg(test)]
         super::tests::in_pass(super::tests::Step::BeforeMark(key.to_string()));
         let Some(id) = self.mark(c, hash, key)? else { return Ok(false) };
         #[cfg(test)]
         super::tests::in_pass(super::tests::Step::Marked(key.to_string()));
-        match delete() {
+        match store.delete(key) {
             Ok(()) => {
                 self.done = Some(id);
                 Ok(true)

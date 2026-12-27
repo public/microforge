@@ -52,7 +52,7 @@ mod tests {
     fn a_key_that_isnt_the_certificates_is_refused() {
         let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (Some((c, _)), Some((_, other_key))) = (cert(one.path()), cert(two.path())) else {
-            eprintln!("SKIP: no openssl here");
+            crate::testfx::no_openssl();
             return;
         };
         assert!(config(&c, &other_key).is_err());

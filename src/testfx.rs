@@ -51,6 +51,13 @@ pub fn fx_of(format: &str) -> Fx {
     f
 }
 
+/// A test that needs openssl has none: it says it was skipped, but in CI (mf's and GitHub's both
+/// set `CI`), where nextest would hide that line, it fails.
+pub fn no_openssl() {
+    assert!(std::env::var_os("CI").is_none_or(|v| v.is_empty()), "no openssl here, and CI is set: the TLS tests did not run");
+    eprintln!("SKIP: no openssl here");
+}
+
 /// A commit of `files` made by one `git fast-import` process (not one git process per file), on
 /// `branch`, from `parent` if given; its sha. For tests that need thousands of files quickly.
 pub fn fast_import_commit(repo: &Path, branch: &str, parent: Option<&str>, files: &[(String, Vec<u8>)]) -> String {
@@ -94,154 +101,41 @@ pub struct FakeS3 {
     pub puts: Arc<AtomicUsize>,
     pub fail_puts: Arc<AtomicBool>,
     pub fail_delete: Arc<Mutex<Option<String>>>,
-    /// TCP connections opened to it, counted by the relay in front when there is one
-    /// (`counting_fake_s3`); otherwise 0 (mf-1l2.11).
-    pub connections: Arc<AtomicUsize>,
-    /// What the store and its relay saw, in order, each line with its time since the store
-    /// started (mf-200p): connections accepted, requests, and when held PUTs were let go. A test
-    /// that fails or gives up prints it.
-    pub seen: Seen,
-}
-
-/// The lines a fake store logs, each stamped with its time since the store started.
-#[derive(Clone)]
-pub struct Seen(Arc<(std::time::Instant, Mutex<Vec<String>>)>);
-
-impl Seen {
-    fn new() -> Seen {
-        Seen(Arc::new((std::time::Instant::now(), Mutex::new(vec![]))))
-    }
-
-    fn say(&self, what: String) {
-        let t = self.0.0.elapsed();
-        self.0.1.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{:>7.3}s {what}", t.as_secs_f64()));
-    }
-
-    /// Everything seen so far, one line each.
-    pub fn lines(&self) -> String {
-        self.0.1.lock().unwrap_or_else(|e| e.into_inner()).join("\n")
-    }
+    /// Every request it got, as `METHOD url`, in order.
+    pub requests: Arc<Mutex<Vec<String>>>,
+    /// A `METHOD /bucket/key` prefix whose requests are never answered: a connection gone silent
+    /// (mf-c1nm).
+    pub mute: Arc<Mutex<Option<String>>>,
 }
 
 /// One answer the fake store writes back. Every arm builds this type.
 type FakeResp = tiny_http::Response<std::io::Cursor<Vec<u8>>>;
 
 pub fn fake_s3() -> FakeS3 {
-    fake_s3_with(false, 0)
-}
-
-/// The same store behind a TCP relay that counts the connections opened to it (mf-1l2.11): an
-/// HTTP keep-alive connection carries many requests, so each accepted connection is one handshake
-/// a client paid for.
-pub fn counting_fake_s3() -> FakeS3 {
-    fake_s3_with(true, 0)
-}
-
-/// The counting store, and it answers PUTs only once `hold` of them are waiting: every client of
-/// the batch has its connection checked out at once, so the pool's per-host cap shows in the count
-/// (mf-1l2.11). Other requests are answered at once: an upload read its manifest back under the
-/// GC lock then, one upload at a time, so held GETs never made a batch and each waited out HOLD_IDLE
-/// (twelve times 20 s a batch, mf-q8p8).
-pub fn holding_fake_s3(hold: usize) -> FakeS3 {
-    fake_s3_with(true, hold)
-}
-
-/// How long a holding fake store waits for the rest of a batch before it answers what it has.
-const HOLD_IDLE: std::time::Duration = std::time::Duration::from_secs(20);
-
-fn fake_s3_with(fronted: bool, hold: usize) -> FakeS3 {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let addr = server.server_addr().to_ip().unwrap();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let seen = Seen::new();
-    let url = if fronted { relay(addr, connections.clone(), seen.clone()) } else { format!("http://127.0.0.1:{}", addr.port()) };
+    let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
     let objects: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>> = Arc::default();
     let puts = Arc::new(AtomicUsize::new(0));
     let fail_puts = Arc::new(AtomicBool::new(false));
     let fail_delete: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let (o, n, fail, fail_del, log) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone(), seen.clone());
+    let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mute: Arc<Mutex<Option<String>>> = Arc::default();
+    let (o, n, fail, fail_del, log, silent) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone(), requests.clone(), mute.clone());
     std::thread::spawn(move || {
-        // With a hold, requests wait here for the rest of their batch; their bodies are read
-        // already (a PUT's whole object is small in tests).
-        let mut held: Vec<(tiny_http::Request, FakeResp)> = vec![];
-        loop {
-            // A request beyond a full batch (a client's retry of one whose connection broke under
-            // load) would wait here for twelve more that never come, and its client for 600 s
-            // (mf-vytj). So what is held is let go once nothing new has come for HOLD_IDLE: far
-            // longer than a loaded machine takes to start a batch's threads, short next to the
-            // client's timeout.
-            let got = if held.is_empty() { server.recv().map(Some) } else { server.recv_timeout(HOLD_IDLE) };
-            let mut req = match got {
-                Ok(Some(req)) => req,
-                Ok(None) => {
-                    if hold > 0 {
-                        log.say(format!("nothing new for {}s: letting go of {} held PUT(s), short of a batch of {hold}", HOLD_IDLE.as_secs(), held.len()));
-                    }
-                    for (req, resp) in held.drain(..) {
-                        let _ = req.respond(resp);
-                    }
-                    continue;
-                }
-                Err(_) => break,
-            };
-            if hold > 0 {
-                log.say(format!("{} {}", req.method(), req.url()));
-            }
-            let resp = answer(&mut req, &o, &n, &fail, &fail_del);
-            if hold == 0 || *req.method() != tiny_http::Method::Put {
-                let _ = req.respond(resp);
+        // Kept unanswered: a dropped request is answered 500.
+        let mut held = vec![];
+        for mut req in server.incoming_requests() {
+            let line = format!("{} {}", req.method(), req.url());
+            log.lock().unwrap().push(line.clone());
+            if silent.lock().unwrap().as_ref().is_some_and(|m| line.starts_with(m)) {
+                held.push(req);
                 continue;
             }
-            held.push((req, resp));
-            if held.len() >= hold {
-                log.say(format!("a batch of {hold} PUTs: answering them"));
-                for (req, resp) in held.drain(..) {
-                    let _ = req.respond(resp);
-                }
-            }
+            let resp = answer(&mut req, &o, &n, &fail, &fail_del);
+            let _ = req.respond(resp);
         }
     });
-    if hold > 0 {
-        occupy_idle_threads(addr);
-    }
-    FakeS3 { url, objects, puts, fail_puts, fail_delete, connections, seen }
-}
-
-/// How many connections `occupy_idle_threads` holds open: more than tiny_http's pool keeps idle
-/// (its MIN_THREADS, 4).
-const IDLE_THREADS_HELD: usize = 6;
-
-/// Gives each idle thread of tiny_http's connection pool a connection that never ends (mf-200p),
-/// so that every later connection gets a thread of its own at once. tiny_http serves each
-/// connection on one pool thread for as long as it lasts (keep-alive), and its pool hands a new
-/// connection to an idle thread when it counts one waiting, else starts a thread. A thread woken
-/// for an earlier connection still counts as waiting until it runs, so when connections come
-/// faster than woken threads run (twelve in 5 ms on GitHub's 4 vCPU), a connection is queued
-/// behind threads that are all busy with held, kept-alive connections, and is never read: the
-/// twelve-upload test then saw eleven PUTs, released them after HOLD_IDLE, and its twelfth upload
-/// waited for an answer for ever (GitHub run 51569813218). The holding store's batch needs every
-/// connection read at once. Each connection here is opened, answered and kept one after another,
-/// so each one takes an idle thread (or a new one) before the next comes; they go straight to the
-/// store, never through the counting relay.
-fn occupy_idle_threads(addr: std::net::SocketAddr) {
-    use std::io::{Read, Write};
-    let mut held = vec![];
-    for _ in 0..IDLE_THREADS_HELD {
-        let mut c = std::net::TcpStream::connect(addr).unwrap();
-        c.set_read_timeout(Some(std::time::Duration::from_secs(30))).unwrap();
-        c.write_all(b"GET /idle-thread-held HTTP/1.1\r\nHost: fake-s3\r\n\r\n").unwrap();
-        // Its answer (a 404 with no body) means a thread of the pool reads this connection now.
-        let mut got = vec![];
-        let mut b = [0u8; 1024];
-        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = c.read(&mut b).expect("the fake store answers a connection that holds one of its idle threads");
-            assert!(n > 0, "the fake store closed a connection that was to hold one of its idle threads");
-            got.extend_from_slice(&b[..n]);
-        }
-        held.push(c);
-    }
-    // Held as long as the test process runs: a closed one would give its thread back idle.
-    std::mem::forget(held);
+    FakeS3 { url, objects, puts, fail_puts, fail_delete, requests, mute }
 }
 
 /// The fake store's answer to one request.
@@ -367,37 +261,6 @@ pub fn messages(got: &Arc<Mutex<Vec<serde_json::Value>>>, n: usize) -> Vec<serde
     }
 }
 
-/// A relay in front of the fake store, counting each connection accepted. It copies both ways, so
-/// the client's keep-alive connection stays open, and closing one side ends the other too.
-fn relay(backend: std::net::SocketAddr, connections: Arc<AtomicUsize>, seen: Seen) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let local = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for client in listener.incoming().flatten() {
-            let n = connections.fetch_add(1, Ordering::SeqCst) + 1;
-            seen.say(format!("connection {n} from {:?}", client.peer_addr().ok()));
-            let Ok(up) = std::net::TcpStream::connect(backend) else {
-                seen.say(format!("connection {n}: the store refused the relay"));
-                continue;
-            };
-            // As ureq sets its own: the relay's two sockets are in the path, and Nagle on them
-            // would add tens of milliseconds per small request to what a test times.
-            let _ = client.set_nodelay(true);
-            let _ = up.set_nodelay(true);
-            let (mut from_client, mut to_client) = (client.try_clone().unwrap(), client);
-            let (mut from_store, mut to_store) = (up.try_clone().unwrap(), up);
-            std::thread::spawn(move || {
-                let _ = std::io::copy(&mut from_client, &mut to_store);
-                let _ = to_store.shutdown(std::net::Shutdown::Write);
-            });
-            std::thread::spawn(move || {
-                let _ = std::io::copy(&mut from_store, &mut to_client);
-                let _ = to_client.shutdown(std::net::Shutdown::Write);
-            });
-        }
-    });
-    format!("http://{local}")
-}
 
 /// Whether git's error is a walk that met a notes writer's private ref mid-write (mf-mmt0).
 fn private_ref_race(err: &str) -> bool {

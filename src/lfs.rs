@@ -411,9 +411,7 @@ impl Lfs {
     /// maintenance pass with only the data root reads it the same way (mf-1l2.6).
     ///
     /// mf.toml is read on each LFS request, so a config change takes effect without a restart.
-    /// The client is this process's for that config (`Client::shared`), not a new one: its
-    /// connection pool serves every request, and its connections are reused rather than
-    /// handshaked again to the store (mf-1l2.11).
+    /// The client is this process's for that config (`Client::shared`), not a new one.
     pub fn for_root(root: &crate::config::Root) -> Result<Option<Lfs>, Error> {
         let Some(cfg) = LfsConfig::load(root).map_err(Error::Internal)? else { return Ok(None) };
         let s3 = Client::shared(cfg.s3.clone()).map_err(Error::Internal)?;
@@ -1088,6 +1086,8 @@ impl Lfs {
         let now_at = parse_time(now)?;
         let grace = chrono::Duration::days(self.cfg.gc_grace_days as i64);
         let c = crate::store::open(&self.root)?;
+        // The clean-up asks the store once for everything: see `s3::OneTry`.
+        let store = self.s3.once();
         // First: what writers register from here on, this pass leaves.
         let mut pass = guard::Pass::start(&c, now_at, dry_run)?;
         if !dry_run {
@@ -1207,7 +1207,7 @@ impl Lfs {
             let mut deleted: HashSet<String> = HashSet::new();
             for o in &report.objects {
                 let key = self.s3.key(&format!("lfs/manifests/{}", o.oid));
-                if pass.delete(&c, &o.oid, &key, || self.s3.delete(&key).with_context(|| format!("deleting the manifest of {} from the store", o.oid)))? {
+                if pass.delete(&c, &o.oid, &key, &store).with_context(|| format!("deleting the manifest of {} from the store", o.oid))? {
                     deleted.insert(o.oid.clone());
                 }
             }
@@ -1217,10 +1217,10 @@ impl Lfs {
         let doomed: BTreeSet<String> = report.objects.iter().map(|o| o.oid.clone()).collect();
         #[cfg(test)]
         tests::in_pass(tests::Step::ReadingManifests);
-        let manifest_keys = self.s3.list(&self.s3.key("lfs/manifests/"))?;
+        let manifest_keys = store.list(&store.key("lfs/manifests/"))?;
         let mut manifests = BTreeMap::new();
         for key in manifest_keys {
-            manifests.insert(key.clone(), self.read_manifest(&key)?);
+            manifests.insert(key.clone(), self.read_manifest_by(&key, |key, dest| store.get_file(key, dest))?);
         }
         let mut named: HashMap<String, usize> = HashMap::new();
         for (key, manifest) in &manifests {
@@ -1234,7 +1234,7 @@ impl Lfs {
                 *named.entry(chunk.hash.clone()).or_default() += 1;
             }
         }
-        for obj in self.s3.objects(&self.s3.key("lfs/chunks/"))? {
+        for obj in store.objects(&store.key("lfs/chunks/"))? {
             let key = obj.key;
             let hash = key.rsplit('/').next().unwrap_or(&key).to_string();
             if named.contains_key(&hash) {
@@ -1249,7 +1249,7 @@ impl Lfs {
             let go = if dry_run {
                 !pass.protects(&c, &hash)? && (doomed.contains(&hash) || crate::store::lfs_holders(&c, &hash)? == 0)
             } else {
-                pass.delete(&c, &hash, &key, || self.s3.delete(&key).with_context(|| format!("deleting chunk {hash} from the store")))?
+                pass.delete(&c, &hash, &key, &store).with_context(|| format!("deleting chunk {hash} from the store"))?
             };
             if go {
                 report.chunks.push(GcChunk { hash, why: "no remaining manifest names it".into() });
@@ -1313,8 +1313,12 @@ impl Lfs {
     }
 
     fn read_manifest(&self, key: &str) -> anyhow::Result<Manifest> {
+        self.read_manifest_by(key, |key, dest| self.s3.get_file(key, dest))
+    }
+
+    fn read_manifest_by(&self, key: &str, get: impl FnOnce(&str, &Path) -> anyhow::Result<u64>) -> anyhow::Result<Manifest> {
         let tmp = self.tmp()?;
-        self.s3.get_file(key, tmp.path()).with_context(|| format!("reading {key} from the store"))?;
+        get(key, tmp.path()).with_context(|| format!("reading {key} from the store"))?;
         serde_json::from_reader(std::fs::File::open(tmp.path())?).with_context(|| format!("parsing {key} from the store"))
     }
 }

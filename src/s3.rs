@@ -3,6 +3,21 @@
 //! URLs (`<endpoint>/<bucket>/<key>`), which every S3-compatible store takes.
 //! mf in a wicket box holds the secret itself (wicket's program.secrets, a file
 //! under /run/secrets/), because S3 signs every request with it.
+//!
+//! **A silent connection is given up, and the request sent again on a new one** (mf-c1nm: some
+//! connections from home1 to B2 go silent a few seconds after they open). No request has an overall
+//! time limit: what is limited is time without progress ([`Limits`]), so a large file goes on for
+//! as long as its bytes move. No connection is ever kept for a second request (no pool), so a try
+//! after a failed one is on a new connection for certain.
+//!
+//! A request given up may still be applied by the store, late. What that does: an LFS chunk or
+//! manifest is the same bytes under the same key, so a late PUT only adds (at worst an orphan the
+//! sweep takes). A backup's tarballs, manifests, kits and hashed tools have names that are unique
+//! or content-addressed. Its `RESTORE.md`, `restore*.sh`, `tools/mf` and `logs/<rel>.zst` change
+//! between runs: an old PUT applied after the next run's would leave an old copy there.
+//! `packages/<rel>` and `tools/mf-<sha>` can be used again after a delete: a DELETE applied after
+//! the next run has put the file back would leave that run's manifest naming a missing file. Both
+//! need a store hours late. The LFS clean-up never repeats a request: see [`OneTry`].
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -32,26 +47,112 @@ pub struct S3Config {
     pub ca_file: Option<PathBuf>,
 }
 
-/// Cloning shares the agent, and so its connection pool: a clone is another handle on the same
-/// connections.
+/// How long the client waits, and how often it tries. All of it is a parameter so tests need not
+/// wait for the real figures.
+///
+/// What giving up costs with the real ones, measured through a proxy (four tries and their waits;
+/// [`OneTry`] one): a silent CONNECT or TLS handshake 68 s, a large PUT's too (`OneTry` 30 s); no
+/// answer, or a silent body, 68 s (30 s); a large PUT whose send stalls 248 s, and one that gets
+/// no answer 489 s.
+#[derive(Debug, Clone)]
+pub(crate) struct Limits {
+    /// To open the TCP connection (to the proxy, when there is one).
+    pub connect: Duration,
+    /// Sending a body: the longest a write may make no progress. Longer than `answer`, because
+    /// home1's uplink is shared by many uploads and the backup, and a false stall sends a large
+    /// file again from the start. A write that got part of the way through its limit returns what it
+    /// sent, so giving up can take twice this.
+    pub send: Duration,
+    /// The longest a read may wait: the proxy's reply, each step of the TLS handshake, the answer
+    /// and each part of its body. (Over TLS; a plain `http://` store has `large_answer` for all of
+    /// a large PUT's reads.)
+    pub answer: Duration,
+    /// The same, after the handshake, for a PUT of more than `large_body` bytes, whose last
+    /// megabytes may still be in buffers when the last write returns, and whose store has more to
+    /// do before it answers.
+    /// A guess, not a measurement: nobody has timed B2's answer after a large PUT.
+    pub large_answer: Duration,
+    pub large_body: u64,
+    /// The longest one TLS connection lasts, handshake, headers and bodies, however they move: the
+    /// end of one that trickles. A try that took this long isn't followed by another. A plain
+    /// `http://` store (loopback) has no such end, and neither has the proxy's reply to CONNECT,
+    /// which ureq reads before TLS starts: each of its reads has `answer`, their number no limit
+    /// but ureq's on the size of the headers.
+    pub try_most: Duration,
+    /// The waits between tries: one more try than there are waits.
+    pub waits: [Duration; 3],
+    /// The longest `Retry-After` that is waited out; a longer one ends the request.
+    pub retry_after_most: Duration,
+    /// [`OneTry`]'s limit on one request: ureq's overall limit, which covers the proxy's reply,
+    /// the answer and its body. The TLS connection has it again, from its own start, so a slow
+    /// CONNECT and then a silent handshake can take twice this.
+    pub one_try: Duration,
+    /// How a wait between tries is waited (a test notes it instead).
+    pub sleep: fn(Duration),
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        let ms = Duration::from_millis;
+        Limits {
+            connect: ms(10_000),
+            send: ms(30_000),
+            answer: ms(15_000),
+            large_answer: ms(120_000),
+            large_body: 1 << 20,
+            try_most: Duration::from_secs(2 * 3600),
+            // A test of a store that refuses doesn't sit through the real waits.
+            waits: if cfg!(test) { [ms(10), ms(20), ms(40)] } else { [ms(500), ms(2000), ms(5000)] },
+            retry_after_most: ms(30_000),
+            one_try: ms(30_000),
+            sleep: std::thread::sleep,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     cfg: S3Config,
+    limits: Limits,
     agent: ureq::Agent,
+    /// For a large PUT: `Limits::large_answer`.
+    patient: ureq::Agent,
+    /// [`OneTry`]'s: one limit on the whole request.
+    once: ureq::Agent,
 }
 
-/// The idle connections one client keeps per store (mf-1l2.11). ureq's default is one: fine for a
-/// single request, but pen's reference upload runs 12 uploads at once, and after a burst of 12 the
-/// default would drop 11 of their connections, so the next burst would handshake 11 more times.
-/// 32 leaves room for 12 parallel uploads plus a few downloads beside them.
-const MAX_IDLE_PER_HOST: usize = 32;
+/// The store for the LFS clean-up: each request is sent **once**, under one overall limit
+/// (mf-c1nm: `Limits::one_try`). Its reads and listings are not repeated so that no pass finishes that would not have
+/// (mf-757z is on hold); its deletes are never repeated, because `lfs::guard` holds writers off a
+/// key until its one DELETE is answered, and a second send of one that was given up could be
+/// answered while the first is still on its way.
+pub struct OneTry<'a>(&'a Client);
 
-/// This process's client for `cfg`: one per distinct config, so every request through it reuses
-/// the same connections (mf-1l2.11). mf.toml is re-read per LFS request, so the key is the
-/// config's own values: a changed config builds a new client. The files it names are not part of
-/// the key: the secret is read at each use, but a rotated CA file or a changed proxy environment
-/// takes a restart. The old client's idle connections stay open until the store or the OS closes
-/// them; they cost nothing after that.
+/// Why one try failed, and whether another may do better.
+struct Fail {
+    cause: String,
+    again: bool,
+    after: Option<Duration>,
+}
+
+impl Fail {
+    /// Something here, not the store or the way to it: a file that can't be read or written.
+    fn local(e: impl std::fmt::Display) -> Fail {
+        Fail { cause: format!("{e:#}"), again: false, after: None }
+    }
+
+    /// The connection gave out in the middle of the answer.
+    fn broken(e: std::io::Error) -> Fail {
+        Fail { cause: format!("reading the answer: {e}"), again: true, after: None }
+    }
+}
+
+/// This process's client for `cfg`: one per distinct config, so the CA file and the proxy
+/// environment are read once. It keeps no connections: ureq clears the time limits of a pooled
+/// connection and doesn't set them again when it uses it, so a silent one would be waited on for
+/// ever. (Behind a proxy, as mf's box is, ureq 2.12 never reused one anyway.) mf.toml is re-read per
+/// LFS request, so the key is the config's own values: a changed config builds a new client. The
+/// secret is read at each use, but a rotated CA file or a changed proxy environment takes a restart.
 static CLIENTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<S3Config, Client>>> = std::sync::OnceLock::new();
 
 impl Client {
@@ -61,14 +162,17 @@ impl Client {
         if let Some(c) = clients.get(&cfg) {
             return Ok(c.clone());
         }
-        // Built under the lock so two requests for a new config wait for one build rather than
-        // making two clients, and one of their pools being dropped.
         let c = Client::new(cfg.clone())?;
         clients.insert(cfg, c.clone());
         Ok(c)
     }
 
     pub fn new(cfg: S3Config) -> Result<Client> {
+        Client::with_limits(cfg, Limits::default(), None)
+    }
+
+    /// `proxy` is for a test; otherwise the environment's is used.
+    pub(crate) fn with_limits(cfg: S3Config, limits: Limits, proxy: Option<&str>) -> Result<Client> {
         if !(cfg.endpoint.starts_with("https://") || cfg.endpoint.starts_with("http://")) || cfg.endpoint.contains('@') {
             bail!("an s3 endpoint must be http(s)://host[:port], with no user info");
         }
@@ -76,21 +180,47 @@ impl Client {
         // machine's loopback, which the proxy can't reach.
         let host = cfg.endpoint.split_once("://").map(|(_, h)| h).unwrap_or_default();
         let local = ["127.0.0.1", "localhost", "[::1]"].iter().any(|l| host.starts_with(l));
-        let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(600)).try_proxy_from_env(!local).max_idle_connections_per_host(MAX_IDLE_PER_HOST);
-        if let Some(ca) = &cfg.ca_file {
-            use rustls::pki_types::{CertificateDer, pem::PemObject};
-            let mut roots = rustls::RootCertStore::empty();
-            for c in CertificateDer::pem_file_iter(ca).with_context(|| format!("reading {}", ca.display()))? {
-                roots.add(c?)?;
+        let mut roots = rustls::RootCertStore::empty();
+        match &cfg.ca_file {
+            Some(ca) => {
+                use rustls::pki_types::{CertificateDer, pem::PemObject};
+                for c in CertificateDer::pem_file_iter(ca).with_context(|| format!("reading {}", ca.display()))? {
+                    roots.add(c?)?;
+                }
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            b = b.tls_config(Arc::new(tls));
+            // ureq's own default, which it doesn't let another build on.
+            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        Ok(Client { cfg, agent: b.build() })
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
+        let tls = Arc::new(tls);
+        let proxy = proxy.map(ureq::Proxy::new).transpose().context("the proxy")?;
+        // No pool (above), and no redirects: ureq would follow one with a DELETE as a GET. Every
+        // connection gets its limits from [`Tls`], which sets them on the socket itself: ureq's
+        // own are lost when a proxy answers CONNECT without a length to its (empty) body.
+        let builder = |handshake: Duration, read: Duration, most: Duration| {
+            let mut b = ureq::AgentBuilder::new().max_idle_connections(0).redirects(0).timeout_connect(limits.connect);
+            b = match &proxy {
+                Some(p) => b.proxy(p.clone()),
+                None => b.try_proxy_from_env(!local),
+            };
+            b.tls_connector(Arc::new(Tls { config: tls.clone(), handshake, send: limits.send.min(most), read, most }))
+        };
+        // ureq's `timeout_read` is what the proxy's reply is read with, so a large PUT's agent has
+        // the usual one; [`Tls`] lengthens it after the handshake. With no TLS there is neither.
+        let https = cfg.endpoint.starts_with("https://");
+        let agent = builder(limits.answer, limits.answer, limits.try_most).timeout_read(limits.answer).timeout_write(limits.send).build();
+        let patient = builder(limits.answer, limits.large_answer, limits.try_most)
+            .timeout_read(if https { limits.answer } else { limits.large_answer })
+            .timeout_write(limits.send)
+            .build();
+        // `.timeout()` overrides ureq's other two from the connect on.
+        let once = builder(limits.one_try, limits.one_try, limits.one_try).timeout(limits.one_try).build();
+        Ok(Client { cfg, limits, agent, patient, once })
+    }
+
+    pub fn once(&self) -> OneTry<'_> {
+        OneTry(self)
     }
 
     fn secret(&self) -> Result<String> {
@@ -107,12 +237,20 @@ impl Client {
         format!("{}{name}", self.cfg.prefix)
     }
 
-    fn request(&self, method: &str, key: &str, query: &[(&str, &str)], payload_sha: &str) -> Result<(ureq::Request, String)> {
+    /// The canonical path and query of a request, and its URL.
+    fn target(&self, key: &str, query: &[(&str, &str)]) -> (String, String, String) {
         let path = format!("/{}/{}", uri_encode(&self.cfg.bucket, true), uri_encode(key, false));
         let path = if key.is_empty() { format!("/{}", uri_encode(&self.cfg.bucket, true)) } else { path };
         let mut q: Vec<(String, String)> = query.iter().map(|(k, v)| (uri_encode(k, true), uri_encode(v, true))).collect();
         q.sort();
         let query_s = q.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+        let url = format!("{}{path}{}{query_s}", self.cfg.endpoint.trim_end_matches('/'), if query_s.is_empty() { "" } else { "?" });
+        (path, query_s, url)
+    }
+
+    /// One signed request: each try makes its own.
+    fn request(&self, agent: &ureq::Agent, method: &str, key: &str, query: &[(&str, &str)], payload_sha: &str) -> Result<ureq::Request> {
+        let (path, query_s, url) = self.target(key, query);
         let amz = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let host = self.host().to_string();
         let auth = authorization(
@@ -126,20 +264,100 @@ impl Client {
             payload_sha,
             &amz,
         );
-        let url = format!("{}{path}{}{query_s}", self.cfg.endpoint.trim_end_matches('/'), if query_s.is_empty() { "" } else { "?" });
-        let r = self.agent.request(method, &url).set("x-amz-date", &amz).set("x-amz-content-sha256", payload_sha).set("authorization", &auth);
-        Ok((r, url))
+        Ok(agent.request(method, &url).set("x-amz-date", &amz).set("x-amz-content-sha256", payload_sha).set("authorization", &auth))
     }
 
-    fn check(res: std::result::Result<ureq::Response, ureq::Error>, what: &str) -> Result<ureq::Response> {
-        match res {
-            Ok(r) => Ok(r),
-            Err(ureq::Error::Status(code, r)) => {
-                let body = r.into_string().unwrap_or_default();
-                bail!("{what}: HTTP {code}: {}", body.chars().take(400).collect::<String>())
+    /// Run `attempt` until it works, fails for good, or has been tried `tries` times. The error
+    /// names the request, how often it was tried and the last cause.
+    fn run<T>(&self, tries: usize, what: &str, mut attempt: impl FnMut() -> std::result::Result<T, Fail>) -> Result<T> {
+        let mut n = 1;
+        loop {
+            let began = std::time::Instant::now();
+            let mut fail = match attempt() {
+                Ok(t) => return Ok(t),
+                Err(fail) => fail,
+            };
+            // What trickled for this long once would again: see `Limits::try_most`.
+            if fail.again && began.elapsed() >= self.limits.try_most {
+                fail.again = false;
+                fail.cause = format!("{}; the try took {} s or more, so there is no other", fail.cause, self.limits.try_most.as_secs());
             }
-            Err(e) => Err(e).with_context(|| what.to_string()),
+            let tried = if n == 1 { "tried once".to_string() } else { format!("tried {n} times") };
+            if !fail.again || n >= tries {
+                bail!("{what}: {} ({tried})", fail.cause);
+            }
+            let mut wait = self.limits.waits[n - 1];
+            if let Some(after) = fail.after {
+                if after > self.limits.retry_after_most {
+                    bail!("{what}: {} ({tried}; the store asks for {} s before another, longer than the {} s mf waits)", fail.cause, after.as_secs(), self.limits.retry_after_most.as_secs());
+                }
+                wait = wait.max(after);
+            }
+            eprintln!("mf: s3: {what}: {}; trying again in {:.1} s", fail.cause, wait.as_secs_f64());
+            (self.limits.sleep)(wait);
+            n += 1;
         }
+    }
+
+    /// A request with no body, whose answer `take` reads; a repeat starts `take` again.
+    fn call<T>(&self, agent: &ureq::Agent, tries: usize, method: &str, key: &str, query: &[(&str, &str)], mut take: impl FnMut(ureq::Response) -> std::result::Result<T, Fail>) -> Result<T> {
+        let what = format!("{method} {}", self.target(key, query).2);
+        self.run(tries, &what, || {
+            let r = self.request(agent, method, key, query, EMPTY_SHA256).map_err(Fail::local)?;
+            take(answer(r.call())?)
+        })
+    }
+
+    /// The tries of a request that may be repeated.
+    fn tries(&self) -> usize {
+        self.limits.waits.len() + 1
+    }
+
+    /// Hand every part of an answer's body to `part`. A body shorter than the store said is an
+    /// error.
+    fn body(&self, resp: ureq::Response, mut part: impl FnMut(&[u8]) -> std::result::Result<(), Fail>) -> std::result::Result<u64, Fail> {
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 1 << 16];
+        let mut size = 0u64;
+        loop {
+            let n = reader.read(&mut buf).map_err(Fail::broken)?;
+            if n == 0 {
+                return Ok(size);
+            }
+            part(&buf[..n])?;
+            size += n as u64;
+        }
+    }
+
+    /// An answer's body as text, for a manifest or a listing.
+    fn text(&self, resp: ureq::Response) -> std::result::Result<String, Fail> {
+        let mut out = vec![];
+        self.body(resp, |p| {
+            out.extend_from_slice(p);
+            if out.len() > TEXT_MOST { Err(Fail::local(format!("the answer is over {TEXT_MOST} bytes"))) } else { Ok(()) }
+        })?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// PUT `len` bytes, which `open` gives from the start as often as asked: a try never carries on
+    /// where another left off.
+    ///
+    /// A store that answers before the body is through (a 403, say) and closes can leave ureq with
+    /// a broken pipe and no answer. That can't be told from a connection that broke, so such a PUT
+    /// is tried like one: up to four sends, each cut off where the store closed.
+    fn put(&self, key: &str, len: u64, sha: &str, open: &dyn Fn() -> Result<Box<dyn Read + Send>>) -> Result<()> {
+        let agent = if len > self.limits.large_body { &self.patient } else { &self.agent };
+        let what = format!("PUT {}", self.target(key, &[]).2);
+        self.run(self.tries(), &what, || {
+            let r = self.request(agent, "PUT", key, &[], sha).map_err(Fail::local)?;
+            let unread = Arc::new(std::sync::Mutex::new(None));
+            let body = Sending { inner: open().map_err(Fail::local)?, unread: unread.clone() };
+            let sent = r.set("content-length", &len.to_string()).send(body);
+            if let Some(e) = unread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(Fail::local(format!("reading the bytes to send: {e}")));
+            }
+            answer(sent).map(drop)
+        })
     }
 
     /// Upload a file to `key` (signed over its sha256, read once to hash and once to send).
@@ -163,65 +381,55 @@ impl Client {
     /// upload of one reads nothing to find it again.
     pub fn put_file_hashed(&self, key: &str, file: &Path, sha: &str) -> Result<()> {
         let len = std::fs::metadata(file).with_context(|| format!("stat {}", file.display()))?.len();
-        let (r, url) = self.request("PUT", key, &[], sha)?;
-        let body = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
-        Self::check(r.set("content-length", &len.to_string()).send(body), &format!("PUT {url}"))?;
-        Ok(())
+        self.put(key, len, sha, &|| Ok(Box::new(std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?)))
     }
 
-    /// Upload a reader to `key` with its length and sha256 known: no local path or second read
-    /// (mf-chb.6: a backup uploading package files from the package store).
-    pub fn put_reader(&self, key: &str, len: u64, sha: &str, body: Box<dyn Read + Send>) -> Result<()> {
-        let (r, url) = self.request("PUT", key, &[], sha)?;
-        Self::check(r.set("content-length", &len.to_string()).send(body), &format!("PUT {url}"))?;
-        Ok(())
+    /// Upload to `key` from a reader, with its length and sha256 known: no local path or second read
+    /// (mf-chb.6: a backup uploading package files from the package store). `open` gives the bytes
+    /// from the start, once for each try.
+    pub fn put_reader(&self, key: &str, len: u64, sha: &str, open: impl Fn() -> Result<Box<dyn Read + Send>>) -> Result<()> {
+        self.put(key, len, sha, &open)
     }
 
     /// Download `key`'s bytes as a UTF-8 string (for small files like a backup manifest).
     pub fn get_string(&self, key: &str) -> Result<String> {
-        let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;
-        Self::check(r.call(), &format!("GET {url}"))?
-            .into_string()
-            .with_context(|| format!("reading GET {url}"))
+        self.call(&self.agent, self.tries(), "GET", key, &[], |r| self.text(r))
     }
 
     /// Stream `key` into sha256, writing nothing to disk: its size and lowercase hex sha256
     /// (mf-9e8.3's scrub checks the store's files without a scratch copy).
     pub fn get_digest(&self, key: &str) -> Result<(u64, String)> {
-        let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;
-        let resp = Self::check(r.call(), &format!("GET {url}"))?;
-        let mut reader = resp.into_reader();
-        let mut h = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut size = 0u64;
-        loop {
-            let n = reader.read(&mut buf).with_context(|| format!("reading GET {url}"))?;
-            if n == 0 {
-                break;
-            }
-            h.update(&buf[..n]);
-            size += n as u64;
-        }
-        Ok((size, hex::encode(h.finalize())))
+        self.call(&self.agent, self.tries(), "GET", key, &[], |r| {
+            let mut h = Sha256::new();
+            let size = self.body(r, |p| {
+                h.update(p);
+                Ok(())
+            })?;
+            Ok((size, hex::encode(h.finalize())))
+        })
     }
 
     /// Download `key` into `dest` (through `<dest>.part`, renamed once complete). Returns its size.
     pub fn get_file(&self, key: &str, dest: &Path) -> Result<u64> {
-        let (r, url) = self.request("GET", key, &[], EMPTY_SHA256)?;
-        let resp = Self::check(r.call(), &format!("GET {url}"))?;
-        if let Some(d) = dest.parent() {
-            std::fs::create_dir_all(d)?;
-        }
+        self.get_file_by(&self.agent, self.tries(), key, dest)
+    }
+
+    fn get_file_by(&self, agent: &ureq::Agent, tries: usize, key: &str, dest: &Path) -> Result<u64> {
         let mut part_name = dest.as_os_str().to_os_string();
         part_name.push(".part");
         let part = PathBuf::from(part_name);
-        let res = (|| -> Result<u64> {
-            let mut out = std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
-            let n = std::io::copy(&mut resp.into_reader(), &mut out).with_context(|| format!("GET {url}"))?;
-            out.sync_all()?;
-            std::fs::rename(&part, dest)?;
+        let res = self.call(agent, tries, "GET", key, &[], |r| {
+            if let Some(d) = dest.parent() {
+                std::fs::create_dir_all(d).map_err(Fail::local)?;
+            }
+            let writing = |e: std::io::Error| Fail::local(format!("writing {}: {e}", part.display()));
+            // Created anew by each try: nothing of a broken one is kept.
+            let mut out = std::fs::File::create(&part).map_err(writing)?;
+            let n = self.body(r, |p| std::io::Write::write_all(&mut out, p).map_err(writing))?;
+            out.sync_all().map_err(writing)?;
+            std::fs::rename(&part, dest).map_err(writing)?;
             Ok(n)
-        })();
+        });
         if res.is_err() {
             let _ = std::fs::remove_file(&part);
         }
@@ -235,6 +443,15 @@ impl Client {
 
     /// Every object under `prefix`: key, size and when it was last written.
     pub fn objects(&self, prefix: &str) -> Result<Vec<Object>> {
+        self.objects_by(&self.agent, self.tries(), prefix)
+    }
+
+    /// A page is taken only once it has all come, so a repeated one is counted once.
+    ///
+    /// The same fault of ureq's can cut short what `get_string`, `get_digest` and `get_file` give,
+    /// if a store sends an object chunked (S3 says its length instead): their callers check the
+    /// signature, hash or size of what came.
+    fn objects_by(&self, agent: &ureq::Agent, tries: usize, prefix: &str) -> Result<Vec<Object>> {
         let mut keys = vec![];
         let mut token: Option<String> = None;
         loop {
@@ -242,8 +459,14 @@ impl Client {
             if let Some(t) = &token {
                 q.push(("continuation-token", t));
             }
-            let (r, url) = self.request("GET", "", &q, EMPTY_SHA256)?;
-            let xml = Self::check(r.call(), &format!("GET {url}"))?.into_string()?;
+            let xml = self.call(agent, tries, "GET", "", &q, |r| {
+                let xml = self.text(r)?;
+                // ureq takes a chunked answer cut inside a chunk, and closed, for a whole one.
+                if !xml.trim_end().ends_with("</ListBucketResult>") {
+                    return Err(Fail { cause: "the listing ends before </ListBucketResult>".into(), again: true, after: None });
+                }
+                Ok(xml)
+            })?;
             for c in xml_blocks(&xml, "Contents") {
                 let one = |t: &str| xml_values(c, t).into_iter().next().unwrap_or_default();
                 keys.push(Object { key: one("Key"), size: one("Size").parse().unwrap_or(0), modified: one("LastModified") });
@@ -257,10 +480,205 @@ impl Client {
     }
 
     pub fn delete(&self, key: &str) -> Result<()> {
-        let (r, url) = self.request("DELETE", key, &[], EMPTY_SHA256)?;
-        Self::check(r.call(), &format!("DELETE {url}"))?;
+        self.call(&self.agent, self.tries(), "DELETE", key, &[], |_| Ok(()))
+    }
+}
+
+impl OneTry<'_> {
+    pub fn key(&self, name: &str) -> String {
+        self.0.key(name)
+    }
+
+    pub fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self.objects(prefix)?.into_iter().map(|o| o.key).collect())
+    }
+
+    pub fn objects(&self, prefix: &str) -> Result<Vec<Object>> {
+        self.0.objects_by(&self.0.once, 1, prefix)
+    }
+
+    pub fn get_file(&self, key: &str, dest: &Path) -> Result<u64> {
+        self.0.get_file_by(&self.0.once, 1, key, dest)
+    }
+
+    pub fn delete(&self, key: &str) -> Result<()> {
+        self.0.call(&self.0.once, 1, "DELETE", key, &[], |_| Ok(()))
+    }
+}
+
+/// The largest answer read into memory.
+const TEXT_MOST: usize = 10 << 20;
+
+/// A PUT's body, which notes a failure to read it (ureq reports that like a broken connection).
+struct Sending {
+    inner: Box<dyn Read + Send>,
+    unread: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl Read for Sending {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).inspect_err(|e| {
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                *self.unread.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+            }
+        })
+    }
+}
+
+/// One agent's TLS, which limits each connection (each carries one request). The handshake has
+/// `handshake` for each read, what follows `read`, writes `send`; and after `most` nothing more is
+/// read or written.
+///
+/// And a send that stalls ends there. When a write times out, rustls goes on to *read*, waiting
+/// the read limit, and its `write` drops the error, so that happens again and again: a 3 s send
+/// limit was measured to take 120 s. So the socket's first timed-out write is the connection's
+/// last: it fails as `TimedOut`, which rustls passes up, and so does all after it.
+struct Tls {
+    config: Arc<rustls::ClientConfig>,
+    handshake: Duration,
+    send: Duration,
+    read: Duration,
+    most: Duration,
+}
+
+impl ureq::TlsConnector for Tls {
+    fn connect(&self, dns_name: &str, io: Box<dyn ureq::ReadWrite>) -> std::result::Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        let end = std::time::Instant::now() + self.most;
+        if let Some(socket) = io.socket() {
+            socket.set_read_timeout(Some(self.handshake))?;
+            socket.set_write_timeout(Some(self.send))?;
+        }
+        let stream = self.config.connect(dns_name, Box::new(Limited { io, end, stalled: false }))?;
+        if let Some(socket) = stream.socket() {
+            socket.set_read_timeout(Some(self.read))?;
+        }
+        Ok(stream)
+    }
+}
+
+/// The socket under one TLS connection: see [`Tls`].
+#[derive(Debug)]
+struct Limited {
+    io: Box<dyn ureq::ReadWrite>,
+    end: std::time::Instant,
+    stalled: bool,
+}
+
+fn timed_out(why: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, why.to_string())
+}
+
+impl Limited {
+    /// Before a read or a write: refused once the time is up, and no wait goes on past it.
+    fn check(&self) -> std::io::Result<()> {
+        if self.stalled {
+            return Err(timed_out("the send made no progress"));
+        }
+        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(timed_out("the connection's time is up"));
+        }
+        if let Some(socket) = self.io.socket() {
+            if socket.read_timeout()?.is_none_or(|t| t > left) {
+                socket.set_read_timeout(Some(left))?;
+            }
+            if socket.write_timeout()?.is_none_or(|t| t > left) {
+                socket.set_write_timeout(Some(left))?;
+            }
+        }
         Ok(())
     }
+}
+
+impl Read for Limited {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.io.read(buf)
+    }
+}
+
+impl std::io::Write for Limited {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.io.write(buf).map_err(|e| {
+            if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                self.stalled = true;
+                return timed_out("the send made no progress");
+            }
+            e
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.io.flush()
+    }
+}
+
+impl ureq::ReadWrite for Limited {
+    fn socket(&self) -> Option<&std::net::TcpStream> {
+        self.io.socket()
+    }
+}
+
+/// A 2xx answer, or why not.
+fn answer(res: std::result::Result<ureq::Response, ureq::Error>) -> std::result::Result<ureq::Response, Fail> {
+    match res {
+        // With redirects off, a 3xx comes back as a success.
+        Ok(r) if (200..300).contains(&r.status()) => Ok(r),
+        Ok(r) | Err(ureq::Error::Status(_, r)) => Err(refused(r)),
+        Err(ureq::Error::Transport(t)) => Err(unreachable(t)),
+    }
+}
+
+/// The store's answer of a failure. Only its `<Code>` and `<Message>` are quoted: a
+/// SignatureDoesNotMatch body also holds the string to sign and the signature.
+fn refused(r: ureq::Response) -> Fail {
+    let (status, text) = (r.status(), r.status_text().to_string());
+    let after = r.header("retry-after").and_then(retry_after);
+    let mut body = vec![];
+    let _ = r.into_reader().take(16 << 10).read_to_end(&mut body);
+    let body = String::from_utf8_lossy(&body);
+    let one = |tag: &str| xml_values(&body, tag).into_iter().next().map(|v| v.chars().take(200).collect::<String>());
+    let code = one("Code").unwrap_or_default();
+    let mut cause = format!("HTTP {status} {text}");
+    for v in [one("Code"), one("Message")].into_iter().flatten() {
+        cause.push_str(": ");
+        cause.push_str(&v);
+    }
+    let again = matches!(status, 408 | 429 | 500 | 502 | 503 | 504) || (status == 400 && code == "RequestTimeout");
+    Fail { cause, again, after }
+}
+
+/// `Retry-After`: seconds, or a date.
+fn retry_after(v: &str) -> Option<Duration> {
+    if let Ok(s) = v.trim().parse() {
+        return Some(Duration::from_secs(s));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(v.trim()).ok()?;
+    Some((at.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std().unwrap_or_default())
+}
+
+/// No answer came.
+fn unreachable(t: ureq::Transport) -> Fail {
+    use ureq::ErrorKind as K;
+    let mut cause = t.kind().to_string();
+    if let Some(m) = t.message() {
+        cause = format!("{cause}: {m}");
+    }
+    if let Some(s) = std::error::Error::source(&t) {
+        cause = format!("{cause}: {s}");
+    }
+    let again = match t.kind() {
+        K::Dns | K::ConnectionFailed | K::Io | K::BadStatus | K::BadHeader => !cause.contains("invalid peer certificate"),
+        // Behind wicket "the proxy couldn't reach the store" arrives as this, and passes. ureq
+        // drops the proxy's status, so a refusal looks the same and is tried again too.
+        K::ProxyConnect => {
+            cause = format!("the proxy refused the CONNECT or couldn't reach the store (mf can't see which): {cause}");
+            true
+        }
+        _ => false,
+    };
+    Fail { cause, again, after: None }
 }
 
 /// One object in a listing.
@@ -466,3 +884,6 @@ mod tests {
         assert_eq!(uri_encode("a/b", true), "a%2Fb");
     }
 }
+
+#[cfg(test)]
+mod stall_tests;

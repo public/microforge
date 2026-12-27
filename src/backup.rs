@@ -844,6 +844,15 @@ fn keys_in_existing_manifests(c: &BackupConfig, s3: &Client) -> Result<std::coll
     Ok(keys)
 }
 
+/// What came of `key` is all of it, by the size the store lists: ureq can take a cut answer for a
+/// whole one, and its hash would go into a signed manifest.
+fn whole(key: &str, got: u64, listed: Option<u64>) -> Result<()> {
+    match listed {
+        Some(listed) if listed != got => bail!("{key}: got {got} bytes, but the store lists {listed}"),
+        _ => Ok(()),
+    }
+}
+
 /// What a log pass did and any warnings (unsafe/unreadable logs skipped, a stopped log pass on an
 /// S3 error, a refused mass deletion). Warnings go in the backup summary and `.backup-logs-status`.
 #[derive(Debug, Clone, Default)]
@@ -1031,11 +1040,12 @@ fn sync_logs_at(root: &Root, c: &BackupConfig, s3: &Client, now: chrono::DateTim
     save_log_index(c, &index)?;
     // The manifest lists every log object still in the store, except ones whose local file is
     // gone (a pending deletion is kept in the store only for older manifests, not this new one).
-    let store_keys = match s3.list(&log_prefix) {
-        Ok(k) => k,
+    // With each object's size, where the listing says it.
+    let store_keys: Vec<(String, Option<u64>)> = match s3.objects(&log_prefix) {
+        Ok(v) => v.into_iter().map(|o| (o.key, Some(o.size))).collect(),
         Err(e) => {
             log_warn(&mut out.warnings, format!("listing CI logs for the manifest failed: {e:#}; listing known ones"));
-            existing.iter().cloned().collect()
+            existing.iter().map(|k| (k.clone(), None)).collect()
         }
     };
     let deletion_active = same_root && !guard && !log_error;
@@ -1044,13 +1054,13 @@ fn sync_logs_at(root: &Root, c: &BackupConfig, s3: &Client, now: chrono::DateTim
     } else {
         std::collections::HashSet::new()
     };
-    for key in store_keys {
+    for (key, listed) in store_keys {
         if pending_gone.contains(&key) {
             continue;
         }
         let (size, sha256) = match index.logs.values().find(|r| r.key == key) {
             Some(rec) => (rec.size, rec.sha256.clone()),
-            None => match s3.get_digest(&key) {
+            None => match s3.get_digest(&key).and_then(|(size, sha256)| whole(&key, size, listed).map(|()| (size, sha256))) {
                 Ok(d) => d,
                 Err(e) => {
                     log_warn(&mut out.warnings, format!("skipping unreadable CI log object {key} from the manifest: {e:#}"));
@@ -1292,8 +1302,7 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
     // error at the end so the run is loud (status, notify) (mf-9e8.1 review).
     let signing = signing_key_for(c);
     std::fs::create_dir_all(&c.dir)?;
-    // This process's client for the backup's config: a backup's own uploads reuse one connection,
-    // and a second backup or a `mf backup list` beside it reuses it too (mf-1l2.11).
+    // This process's client for the backup's config. Every request is on a new connection (s3.rs).
     let s3 = Client::shared(c.s3.clone())?;
     let store_tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
     let prefix = s3.key("");
@@ -1325,7 +1334,8 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
 
     // Package files: uploaded once each (a published file never changes).
     let pk_prefix = s3.key("packages/");
-    let mut have: std::collections::HashSet<String> = s3.list(&pk_prefix)?.into_iter().collect();
+    let listed_sizes: std::collections::HashMap<String, u64> = s3.objects(&pk_prefix)?.into_iter().map(|o| (o.key, o.size)).collect();
+    let mut have: std::collections::HashSet<String> = listed_sizes.keys().cloned().collect();
     // Files of versions deleted or expired since (mf-gah.7) leave the store first: only those
     // mf.db lists, so a data root that lost its packages never empties the store's copies. One
     // published again since under the same name is uploaded afresh below.
@@ -1382,7 +1392,7 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
                     true => stored_digest(store, rel)?,
                     false => {
                         let tmp = c.dir.join(format!(".manifest-pkg-{}", sha256_hex(key.as_bytes())));
-                        let r = s3.get_file(key, &tmp).and_then(|_| digest_file(&tmp));
+                        let r = s3.get_file(key, &tmp).and_then(|n| whole(key, n, listed_sizes.get(key).copied())).and_then(|()| digest_file(&tmp));
                         std::fs::remove_file(&tmp).ok();
                         r?
                     }
@@ -2043,7 +2053,7 @@ fn newest_tarball(dir: &Path) -> Result<Option<PathBuf>> {
 /// are read through the store, then its bytes are sent through the store again (mf-chb.6).
 fn upload_stored_file(s3: &Client, key: &str, store: &dyn crate::package_store::PackageStore, rel: &str) -> Result<(u64, String)> {
     let (len, sha) = stored_digest(store, rel)?;
-    s3.put_reader(key, len, &sha, store.open_rel(rel).map_err(|e| anyhow::anyhow!("{e:?}"))?)?;
+    s3.put_reader(key, len, &sha, || store.open_rel(rel).map_err(|e| anyhow::anyhow!("{e:?}")))?;
     Ok((len, sha))
 }
 
@@ -2738,19 +2748,6 @@ mod tests {
         std::fs::write(&exe, "v2").unwrap();
         assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz").unwrap().said, "restore guide and tools/mf uploaded");
         assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"v2");
-    }
-
-    #[test]
-    fn two_backup_listings_reuse_one_connection_to_the_store() {
-        // run_once, list and fetch all take the process's client for the config: a backup's own
-        // PUTs reuse one connection, and a listing beside it reuses the same keep-alive one
-        // rather than handshaking to the store again (mf-1l2.11).
-        let d = tempfile::tempdir().unwrap();
-        let s3 = crate::testfx::counting_fake_s3();
-        let c = a_config(d.path(), s3.url.clone());
-        list(&c).unwrap();
-        list(&c).unwrap();
-        assert_eq!(s3.connections.load(std::sync::atomic::Ordering::SeqCst), 1, "one connection carried both listings' list GETs; a client per call would open one for each");
     }
 
     #[test]
@@ -3537,6 +3534,28 @@ mod tests {
         assert!(e.contains("verifying") && e.contains(&d2_manifest), "{e}");
         assert_eq!(count(), 4, "nothing deleted after a failed manifest verification");
         assert!(objects.lock().unwrap().contains_key(&d2_manifest));
+    }
+
+    #[test]
+    fn a_log_object_shorter_than_the_store_lists_is_left_out_of_the_manifest() {
+        // mf-c1nm: an answer cut short can pass for a whole one, and its hash would be signed.
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let body = if req.url().contains("list-type=2") { "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>mf/logs/a.zst</Key><Size>10</Size></Contents></ListBucketResult>" } else { "four" };
+                let _ = req.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let c = a_config(d.path(), url);
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let s3 = Client::new(c.s3.clone()).unwrap();
+        let out = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        assert!(out.files.is_empty(), "{:?}", out.files);
+        assert!(out.warnings.iter().any(|w| w.contains("got 4 bytes, but the store lists 10")), "{:?}", out.warnings);
     }
 
     #[test]

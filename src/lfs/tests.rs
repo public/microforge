@@ -1,5 +1,4 @@
     use super::*;
-    use crate::forge::Forge;
     use crate::config::{Principal, Role};
     use crate::s3::Client;
     use std::io::Cursor;
@@ -495,31 +494,14 @@
     }
 
     #[test]
-    fn two_uploads_in_a_row_reuse_one_connection_to_the_store() {
-        // mf-1l2.11: each request builds an Lfs, and the client behind it is this process's for
-        // the config, so its keeping-alive connection carries the next request's PUTs too, rather
-        // than a new TCP connection (and, against B2, a new TLS handshake) for every object.
+    fn a_changed_store_config_is_used_by_the_next_request() {
         let f = crate::testfx::fx();
-        let s3 = crate::testfx::counting_fake_s3();
-        write_config(&f, &lfs_cfg(&f, &s3));
-        for body in [b"the first object".as_slice(), b"the second object".as_slice()] {
-            upload(&routed(&f), "r", body);
-        }
-        assert_eq!(s3.puts.load(Ordering::SeqCst), 2, "each small object is one PUT, its manifest carrying it (mf-1l2.13)");
-        assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "one connection carried every PUT; a client per request would have opened one for each");
-    }
-
-    #[test]
-    fn a_changed_store_config_builds_a_new_client() {
-        let f = crate::testfx::fx();
-        let s3 = crate::testfx::counting_fake_s3();
+        let s3 = crate::testfx::fake_s3();
         let mut cfg = lfs_cfg(&f, &s3);
         write_config(&f, &cfg);
         upload(&routed(&f), "r", b"before the change");
-        upload(&routed(&f), "r", b"still before the change");
-        assert_eq!(s3.connections.load(Ordering::SeqCst), 1, "the same config's client was reused");
         // mf.toml is re-read per request: a changed [lfs.s3] names a different store namespace,
-        // and must not keep being served by the old config's client and pool.
+        // and must not keep being served by the old config's client.
         cfg.s3.prefix = "changed/".into();
         write_config(&f, &cfg);
         let body = b"after the change";
@@ -527,7 +509,6 @@
         let manifest = format!("changed/lfs/manifests/{}", sha(body));
         let keys: Vec<String> = s3.objects.lock().unwrap().keys().cloned().collect();
         assert!(keys.iter().any(|k| k == &manifest), "written under the changed prefix: {keys:?}");
-        assert_eq!(s3.connections.load(Ordering::SeqCst), 2, "the changed config built a client, not reused the old one: its pool starts empty, so the PUTs need a connection");
     }
 
     #[test]
@@ -580,68 +561,33 @@
     }
 
     #[test]
-    fn twelve_parallel_uploads_keep_their_connections_for_the_next_batch() {
-        // ureq keeps one idle connection per host by default: after twelve uploads at once, the
-        // next twelve would handshake eleven times more. The store's client keeps 32, and this
-        // store answers only when all twelve requests of a batch wait, so every connection is
-        // checked out at once and the count shows what the pool kept (mf-1l2.11).
-        let f = crate::testfx::fx();
-        let s3 = crate::testfx::holding_fake_s3(12);
-        write_config(&f, &lfs_cfg(&f, &s3));
-        // The test's own limit, well inside nextest's 60 s and the suite's kill (mf-200p): at it, or
-        // at any upload's failure, it stops and says what each upload and the store saw.
-        let t0 = std::time::Instant::now();
-        let limit = std::time::Duration::from_secs(45);
-        let batch = |start: usize| {
-            let root = f.forge.root.clone();
+    fn the_clean_up_sends_each_request_once_and_keeps_the_mark_of_a_delete_with_no_answer() {
+        // mf-c1nm: the client retries, the clean-up must not. A DELETE that got no answer may yet
+        // be applied; the mark that holds writers off the key is for that one send.
+        for silent in ["DELETE /b/mf/lfs/manifests/", "DELETE /b/mf/lfs/chunks/", "GET /b?list-type", "GET /b/mf/lfs/manifests/"] {
+            let f = crate::testfx::fx();
+            let s3 = crate::testfx::fake_s3();
+            let mut l = lfs(&f, &s3, 1 << 20);
+            // Nothing reaches it, so the pass deletes its manifest and then its chunk.
+            upload(&l, "r", &large("unreferenced\n"));
+            let limits = crate::s3::Limits { one_try: std::time::Duration::from_secs(5), ..Default::default() };
+            l.s3 = Client::with_limits(lfs_cfg(&f, &s3).s3, limits, None).unwrap();
+            let at = later(15);
+            if silent == "GET /b/mf/lfs/manifests/" {
+                // A manifest the pass reads but does not delete.
+                s3.objects.lock().unwrap().insert(format!("mf/lfs/manifests/{}", sha(b"kept")), b"{}".to_vec());
+            }
+            s3.requests.lock().unwrap().clear();
+            *s3.mute.lock().unwrap() = Some(silent.to_string());
             let (tx, rx) = std::sync::mpsc::channel();
-            for i in 0..12 {
-                let (root, tx) = (root.clone(), tx.clone());
-                std::thread::spawn(move || {
-                    let body = format!("object {start} of the batch: {i}");
-                    let forge = Forge::new(root);
-                    let began = t0.elapsed();
-                    let r = Lfs::for_root(&forge.root).map_err(|e| format!("{e:?}")).and_then(|l| {
-                        let l = l.ok_or("no [lfs] config")?;
-                        l.upload("r", &sha(body.as_bytes()), body.len() as u64, &mut Cursor::new(body.as_bytes())).map_err(|e| format!("{e:?}"))
-                    });
-                    let _ = tx.send((i, began, t0.elapsed(), r));
-                });
-            }
-            drop(tx);
-            let mut state: Vec<String> = (0..12).map(|i| format!("upload {start}+{i}: still running")).collect();
-            let mut failed = false;
-            for _ in 0..12 {
-                let left = limit.saturating_sub(t0.elapsed());
-                match rx.recv_timeout(left) {
-                    Ok((i, began, ended, r)) => {
-                        failed |= r.is_err();
-                        state[i] = format!("upload {start}+{i}: started {:.3}s, ended {:.3}s: {}", began.as_secs_f64(), ended.as_secs_f64(), r.err().unwrap_or_else(|| "ok".into()));
-                    }
-                    Err(_) => {
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-            assert!(
-                !failed,
-                "batch {start}: after {:.1}s (limit {}s), {} connection(s) to the store\n{}\n--- what the store saw ---\n{}",
-                t0.elapsed().as_secs_f64(),
-                limit.as_secs(),
-                s3.connections.load(Ordering::SeqCst),
-                state.join("\n"),
-                s3.seen.lines()
-            );
-        };
-        batch(0);
-        // At least twelve: each of the twelve requests was waiting on its own connection when the
-        // store answered. A client that retried one on a fresh connection (a broken one, under
-        // load) adds to it, so what the second batch must show is that it adds nothing.
-        let first = s3.connections.load(Ordering::SeqCst);
-        assert!(first >= 12, "twelve uploads at once opened twelve connections, got {first}\n{}", s3.seen.lines());
-        batch(12);
-        assert_eq!(s3.connections.load(Ordering::SeqCst), first, "the second batch reused the first's connections; one idle per host would have opened eleven more\n{}", s3.seen.lines());
+            std::thread::spawn(move || tx.send(format!("{:#}", l.gc_at(at, false).unwrap_err())));
+            let e = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the pass gave the silent request up");
+            assert!(e.contains("tried once"), "{silent}: {e}");
+            let sent: Vec<String> = s3.requests.lock().unwrap().iter().filter(|r| r.starts_with(silent)).cloned().collect();
+            assert_eq!(sent.len(), 1, "{silent}: {sent:?}");
+            let marks: i64 = crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT COUNT(*) FROM lfs_deleting", [], |r| r.get(0)).unwrap();
+            assert_eq!(marks, i64::from(silent.starts_with("DELETE")), "{silent}: the mark of a DELETE with no answer stays");
+        }
     }
 
     #[test]
