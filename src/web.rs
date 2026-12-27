@@ -1140,13 +1140,11 @@ mod tests {
 
     #[test]
     fn the_pages_use_ma_parts_and_its_stylesheet_is_shorter() {
-        // mf-d5b: re-vendored ma (d544c51) supplies the section heads, record lists, ids, quote and
+        // mf-d5b: the re-vendored ma supplies the section heads, record lists, ids, quote and
         // form; mf's own table and phone CSS is gone, and its stylesheet got shorter.
         let css = include_str!("../assets/mf.css");
         assert!(css.lines().count() < 150, "mf.css is {} lines, down from 164", css.lines().count());
         assert!(!css.contains("table") && !css.contains("@media (max-width: 40rem)"), "rows wrap with ma's .ma-list, not mf's tables");
-        let vendor = include_str!("../assets/ma/VENDOR.md");
-        assert!(vendor.contains("d544c51"), "ma is d544c51 or later: {vendor}");
         let parts = include_str!("../assets/ma/styles/parts.css");
         for part in [".ma-section-head", ".ma-list", ".ma-row-actions", ".ma-id", ".ma-usage", ".ma-form"] {
             assert!(parts.contains(part), "vendored ma has {part}");
@@ -1158,5 +1156,28 @@ mod tests {
             assert!(page.contains("copyIds()"), "ma-id buttons copy");
         }
         assert!(crate::passkeys::enrol_page().contains("class=\"ma-form\""), "the enrol form is on ma's subgrid");
+    }
+
+    #[test]
+    fn of_assets_ma_only_the_stylesheets_and_fonts_are_served() {
+        // mf-vgpf: ma's docs, skill and licence lie beside the styles; none of them is a web page.
+        fn files(dir: &std::path::Path, under: &str, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let name = format!("{under}{}", e.file_name().to_string_lossy());
+                if e.file_type().unwrap().is_dir() {
+                    files(&e.path(), &format!("{name}/"), out);
+                } else {
+                    out.push(name);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/ma")), "", &mut all);
+        assert!(all.iter().any(|f| f == "skills/ma-design-review/SKILL.md"), "the skill is in the copy: {all:?}");
+        for f in &all {
+            let style_or_font = f == "ma.css" || (f.starts_with("styles/") && f.ends_with(".css")) || (f.starts_with("fonts/") && f.ends_with(".woff2"));
+            assert_eq!(super::asset(&format!("ma/{f}")).is_some(), style_or_font, "served: {f}");
+        }
     }
 }

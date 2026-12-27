@@ -48,6 +48,10 @@
     --ma-list-actions: 2 / -1; --ma-list-actions-justify: flex-start;
     /* headings below the page's title, by role: h2 a section, h3 a group in it, h4 an item */
     --ma-h2-size: var(--ma-size-lede); --ma-h3-size: var(--ma-size-large); --ma-h4-size: var(--ma-size-body);
+    /* how text breaks into lines: running text avoids a short last line and an uneven right edge
+       (pretty); headings share their words evenly between their lines (balance). Neither changes a
+       word, a size or the spacing; a browser without them breaks lines as it always has. */
+    --ma-wrap-text: pretty; --ma-wrap-heading: balance;
     /* a form (.ma-form): on phones each label above its field, both across the form; on wide screens
        the label at the section edge and the field from the reading edge, where row names start.
        --ma-form-beside is 1 where labels sit beside their fields: a label is then a control tall */
@@ -157,6 +161,8 @@
     --ma-mix-layers: block; --ma-mix-src: transparent;   /* colour layers show on light */
     --ma-mark-blend: multiply; --ma-mark-opacity: 1;      /* the hand-drawn stroke: inked into a light page */
     --ma-disabled-bg: var(--ma-raised); --ma-disabled-fg: var(--ma-fg-2); --ma-disabled-edge: var(--ma-fg-2);   /* a control you can't use yet: 3:1 edge, 4.5:1 label */
+    --ma-selection-bg: var(--ma-fg); --ma-selection-fg: var(--ma-bg); --ma-caret: var(--ma-a-text); --ma-accent: var(--ma-fg); --ma-scrollbar: var(--ma-fg-2); --ma-placeholder: var(--ma-fg-2); --ma-link: var(--ma-b-text);
+    /* what the browser draws itself: selected text filled in ink, the caret in colour A's text form, native controls' accent in ink, the scrollbar's thumb and placeholders in the secondary text colour, links in colour B's text form */
     color-scheme: light;
   }
   .ma-dark {
@@ -166,6 +172,8 @@
     --ma-mix-layers: none; --ma-mix-src: currentColor;   /* plain text on dark */
     --ma-mark-blend: normal; --ma-mark-opacity: .38;      /* on dark, laid over, faint, so light text reads */
     --ma-disabled-bg: var(--ma-raised); --ma-disabled-fg: var(--ma-fg-2); --ma-disabled-edge: var(--ma-fg-2);   /* a control you can't use yet: 3:1 edge, 4.5:1 label */
+    --ma-selection-bg: var(--ma-fg); --ma-selection-fg: var(--ma-bg); --ma-caret: var(--ma-a-text); --ma-accent: var(--ma-fg); --ma-scrollbar: var(--ma-fg-2); --ma-placeholder: var(--ma-fg-2); --ma-link: var(--ma-b-text);
+    /* what the browser draws itself: selected text filled in ink, the caret in colour A's text form, native controls' accent in ink, the scrollbar's thumb and placeholders in the secondary text colour, links in colour B's text form */
     color-scheme: dark;
   }
   @media (prefers-color-scheme: dark) {
@@ -176,6 +184,8 @@
       --ma-mix-layers: none; --ma-mix-src: currentColor;   /* plain text on dark */
     --ma-mark-blend: normal; --ma-mark-opacity: .38;      /* on dark, laid over, faint, so light text reads */
     --ma-disabled-bg: var(--ma-raised); --ma-disabled-fg: var(--ma-fg-2); --ma-disabled-edge: var(--ma-fg-2);   /* a control you can't use yet: 3:1 edge, 4.5:1 label */
+    --ma-selection-bg: var(--ma-fg); --ma-selection-fg: var(--ma-bg); --ma-caret: var(--ma-a-text); --ma-accent: var(--ma-fg); --ma-scrollbar: var(--ma-fg-2); --ma-placeholder: var(--ma-fg-2); --ma-link: var(--ma-b-text);
+    /* what the browser draws itself: selected text filled in ink, the caret in colour A's text form, native controls' accent in ink, the scrollbar's thumb and placeholders in the secondary text colour, links in colour B's text form */
       color-scheme: dark;
     }
   }
