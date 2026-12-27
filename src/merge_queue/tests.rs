@@ -292,8 +292,9 @@
         use crate::approvals::{Approval, Proof};
         use crate::change_requests::testing::MemoryChanges;
         let f = fx();
-        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
         let head = f.commit_file("agent/human", Some("main"), ".mf/policy.toml", "human_only = []\n");
+        // Main moves on, so the queue lands a rebased candidate, which it puts the branch on.
+        let main = f.commit_file("main", Some("main"), "other", "moved\n");
         f.note_on(&head, "refs/heads/agent/human", "pass", 41, "2999-01-01T00:00:00Z");
         f.queue_unchecked("agent/human");
         let refs = crate::refs::BareRefs::new(&f.bare);
@@ -301,6 +302,8 @@
         let changes = MemoryChanges::new();
         let approvals = MemoryApprovals::pending();
         step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
+        let cand = f.entry("agent/human").sha.unwrap();
+        f.note_on(&cand, &crate::merge_queue::cand_ref(&f.entry("agent/human")), "pass", 42, "2999-01-01T00:00:00Z");
         step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
         let e = f.entry("agent/human");
         assert_eq!(e.state, "dropped", "a human-only merge waits for the person's approval: {e:?}");
@@ -308,6 +311,10 @@
         assert_eq!(approvals.asks.borrow().len(), 1, "the queue asked the approvals adapter");
         assert!(approvals.asks.borrow()[0].text.contains("changing human-only paths"), "{:?}", approvals.asks.borrow());
         assert!(changes.landed.borrow().is_empty(), "nothing landed without approval");
+        // The drop is shown where the branch now is, not where it was queued (mf-pg06.8).
+        let now = git::resolve(&f.bare, "refs/heads/agent/human").unwrap().unwrap();
+        assert_ne!(now, head, "it was rebased");
+        assert_eq!(super::drops(&f.forge).iter().map(|d| d.head.clone()).collect::<Vec<_>>(), std::slice::from_ref(&now));
         let said = changes.said.borrow();
         assert_eq!(said.len(), 1, "the change request was told why it was dropped");
         assert!(said[0].0 == "refs/heads/agent/human" && said[0].1.contains("merge was refused"), "{said:?}");
@@ -320,10 +327,10 @@
         step_with_queue_seams(&f, &refs, &ci, &changes, &approvals);
         let e = f.entry("agent/human");
         assert_eq!(e.state, "merged", "the approved queue entry lands: {e:?}");
-        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().unwrap(), head);
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().unwrap(), now, "what lands is where the branch was put");
         let landed = changes.landed.borrow();
         assert_eq!(landed.len(), 1, "the change request was told it landed");
-        assert_eq!((landed[0].0.as_str(), landed[0].1.as_str(), landed[0].2.as_str()), ("refs/heads/agent/human", head.as_str(), "alex"));
+        assert_eq!((landed[0].0.as_str(), landed[0].1.as_str(), landed[0].2.as_str()), ("refs/heads/agent/human", now.as_str(), "alex"));
     }
 
     /// mf-01i.2: forge.merge's human-only check and review closing go through the seam traits,
@@ -2917,6 +2924,216 @@
         let b = f.entry("agent/batch");
         assert_eq!(f.spooled(b.sha.as_deref().unwrap()), 1, "no second stretch for the same branch: {}", b.why);
         assert!(!b.why.contains("waiting up to"), "{}", b.why);
+    }
+
+    /// The board's row for `branch` and its waits (mf-pg06.8).
+    fn board_row(f: &crate::testfx::Fx, branch: &str) -> (serde_json::Value, Vec<String>) {
+        let board = f.forge.queue(None).unwrap();
+        let rows = board.as_array().unwrap_or_else(|| board["items"].as_array().unwrap());
+        let row = rows.iter().find(|r| r["ref"] == format!("refs/heads/{branch}").as_str()).unwrap_or_else(|| panic!("no {branch} on {board}")).clone();
+        let kinds = row["waits"].as_array().unwrap().iter().map(|w| w["kind"].as_str().unwrap().to_string()).collect();
+        (row, kinds)
+    }
+
+    #[test]
+    fn a_dropped_branch_says_so_and_its_run_until_queued_again_or_pushed() {
+        // mf-pg06.8: the drop is the queue's own, after its candidate's run failed.
+        let f = fx();
+        let head = f.commit("agent/drop", Some("main"), "drop");
+        f.note_on(&head, "refs/heads/agent/drop", "pass", 39, "2026-12-26T09:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/drop".to_string()], false).unwrap();
+        f.commit_file("main", Some("main"), "other", "main moved\n");
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/drop").sha.unwrap();
+        assert_ne!(cand, head);
+        a_failed_note(&f, &cand, "refs/heads/agent/drop", 40, "a test failed");
+        f.main_green();
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/drop").state, "dropped");
+        let (row, kinds) = board_row(&f, "agent/drop");
+        assert_eq!(kinds, ["dropped"], "{row}");
+        let w = &row["waits"][0];
+        assert_eq!(w["text"], "Dropped: CI didn't pass on its merge with main (run 40, ci/test). Push a fix or queue it again.", "{row}");
+        assert_eq!((w["run"].as_u64(), w["commit"].as_str(), w["listed"].as_bool()), (Some(40), Some(cand.as_str()), Some(true)), "{w}");
+        // When the queue dropped it, not when its run (dated 2999 here) started.
+        let since = chrono::DateTime::parse_from_rfc3339(w["since"].as_str().unwrap()).unwrap().timestamp();
+        assert!((chrono::Utc::now().timestamp() - since).abs() < 600, "{w}");
+        // Another head is another matter.
+        f.commit("agent/drop", Some("agent/drop"), "a fix");
+        let (row, kinds) = board_row(&f, "agent/drop");
+        assert!(!kinds.contains(&"dropped".to_string()), "{row}");
+        // Dropped for a reason that is no run's: the queue's own words. Queued again, it is over.
+        let head = git::resolve(&f.bare, "refs/heads/agent/drop").unwrap().unwrap();
+        f.note_on(&head, "refs/heads/agent/drop", "pass", 41, "2026-12-26T09:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/drop".to_string()], false).unwrap();
+        let (row, kinds) = board_row(&f, "agent/drop");
+        assert!(!kinds.contains(&"dropped".to_string()) && row["dropped"].is_null(), "queued again, the row carries no drop: {row}");
+        own(&f.forge, &f.owner, "r", "agent/drop", "it broke the build").unwrap();
+        let (row, kinds) = board_row(&f, "agent/drop");
+        assert_eq!(kinds, ["dropped"], "{row}");
+        assert_eq!(row["waits"][0]["text"], "Dropped: its author owned the batch's failure: it broke the build. Push a fix or queue it again.", "{row}");
+        assert_eq!(row["waits"][0]["commit"], serde_json::Value::Null);
+        // The places and the drops are read apart, so a row can be in both: queued, it has no drop.
+        // Made here with an open entry older than the dropped one.
+        db(&f.forge).unwrap().execute_batch("CREATE TEMP TABLE t AS SELECT * FROM merge_queue WHERE git_ref = 'refs/heads/agent/drop' ORDER BY id DESC LIMIT 1; UPDATE t SET id = 0, state = 'queued'; INSERT INTO merge_queue SELECT * FROM t; DROP TABLE t;").unwrap();
+        let (row, _) = board_row(&f, "agent/drop");
+        assert!(!row["merge_queue"].is_null() && row["dropped"].is_null(), "{row}");
+    }
+
+    #[test]
+    fn a_push_since_the_judged_head_ends_its_drop() {
+        // mf-pg06.8: the drop is kept against the head that was judged, not the branch as it is
+        // when the drop is written.
+        let f = fx();
+        let head = f.commit("agent/late", Some("main"), "late");
+        f.note_on(&head, "refs/heads/agent/late", "pass", 3, "2026-12-26T09:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/late".to_string()], false).unwrap();
+        f.commit_file("main", Some("main"), "other", "main moved\n");
+        step(&f.forge).unwrap();
+        let judged = f.entry("agent/late").head.unwrap();
+        let pushed = f.commit("agent/late", Some("agent/late"), "pushed since");
+        own(&f.forge, &f.owner, "r", "agent/late", "it broke the build").unwrap();
+        assert_eq!(f.entry("agent/late").head.as_deref(), Some(judged.as_str()));
+        assert_ne!(judged, pushed);
+        let (row, kinds) = board_row(&f, "agent/late");
+        assert!(!kinds.contains(&"dropped".to_string()), "the new head was not judged: {row}");
+    }
+
+    #[test]
+    fn a_merge_refused_for_open_threads_is_shown_on_the_candidate_the_branch_was_put_on() {
+        let f = fx();
+        f.commit_file("main", Some("main"), ".mf/policy.toml", "unresolved_threads_hold = true\n");
+        let head = f.commit("agent/talk", Some("main"), "talk");
+        f.note_on(&head, "refs/heads/agent/talk", "pass", 3, "2026-12-26T09:00:00Z");
+        add(&f.forge, &f.owner, "r", &["agent/talk".to_string()], false).unwrap();
+        f.forge.review_thread(&f.owner, "r", "agent/talk", crate::review::Act::Open { anchor: None, body: "a point".into() }).unwrap();
+        f.commit_file("main", Some("main"), "other", "main moved\n");
+        f.main_green();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/talk").sha.unwrap();
+        f.note_on(&cand, "refs/heads/agent/talk", "pass", 4, "2026-12-26T09:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/talk");
+        assert_eq!((e.state.as_str(), e.head.as_deref()), ("dropped", Some(cand.as_str())), "{}", e.why);
+        let (row, kinds) = board_row(&f, "agent/talk");
+        assert!(kinds.contains(&"dropped".to_string()), "{row}");
+    }
+
+    #[test]
+    fn a_queued_branch_the_batchs_run_doesnt_speak_for_says_where_it_stands() {
+        // mf-pg06.8: the batch block is the queue's own (`batch_block`), from entries and notes.
+        let f = fx();
+        let gather = crate::waiting::gather::Repo::read(&f.forge, "r", Default::default(), Default::default());
+        let entry = |n: usize, why: &str| {
+            let sha = format!("{n:040}");
+            Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/b{n}"), by: "alex".into(), on_behalf_of: None, added: crate::base::now(), state: "rebased".into(), why: why.into(), sha: Some(sha.clone()), base: None, head: None, approved: Some(sha), retests: 0, died: 0, id: n as i64, first: false }
+        };
+        let note = |n: usize, status: &str, run: u64| -> (String, CiNote) {
+            let sha = format!("{n:040}");
+            let note = serde_json::from_value(serde_json::json!({ "status": status, "run": run, "sha": sha, "ref": format!("refs/heads/agent/b{n}"), "started": "2999-01-01T00:00:00Z", "log": "", "jobs": [] })).unwrap();
+            (sha, note)
+        };
+        let said = |entries: &[Entry], notes: Vec<(String, CiNote)>, n: usize| {
+            let rows: Vec<_> = entries.iter().enumerate().map(|(i, e)| ("r".to_string(), e.git_ref.clone(), i + 1, e.clone())).collect();
+            let block = batch_block("r", &rows, &notes.into_iter().collect(), 4);
+            let row = serde_json::json!({ "ref": format!("refs/heads/agent/b{n}"), "merge_queue": { "state": "rebased" } });
+            let w = gather.row(&row, None, &block, &None);
+            (w[0].kind, w[0].text.clone())
+        };
+        let three = [entry(1, ""), entry(2, ""), entry(3, "")];
+        // The top's run failed and the lower ones are searched: run 63 tests #1.
+        let notes = || vec![note(1, "running", 63), note(3, "fail", 62)];
+        assert_eq!(said(&three, notes(), 1), ("in_batch", "Is in the batch under test (run 63).".to_string()));
+        assert_eq!(said(&three, notes(), 2), ("batch_ahead", "Not in the run under test (run 63); it waits for the search of the failed batch to end.".to_string()));
+        assert_eq!(said(&three, notes(), 3), ("failed", "A test run with it failed (run 62); mf is finding which branch broke it.".to_string()));
+        // #1 passed and #2 failed on it: #2 is at fault, #1 merges, #3 goes again without #2.
+        let notes = || vec![note(1, "pass", 63), note(2, "fail", 64)];
+        assert_eq!(said(&three, notes(), 1), ("passed", "Its test run passed (run 63); the queue merges it next.".to_string()));
+        assert_eq!(said(&three, notes(), 2), ("at_fault", "Its test run failed (run 64): the queue drops it.".to_string()));
+        assert_eq!(said(&three, notes(), 3), ("batch_ahead", "A branch ahead broke the batch; it is tested again without that one.".to_string()));
+        // One not stacked yet, behind the search, waits for it.
+        let mut waiting = entry(4, "");
+        waiting.state = "queued".into();
+        let rows: Vec<_> = three.iter().chain([&waiting]).enumerate().map(|(i, e)| ("r".to_string(), e.git_ref.clone(), i + 1, e.clone())).collect();
+        let block = batch_block("r", &rows, &[note(1, "running", 63), note(3, "fail", 62)].into_iter().collect(), 4);
+        let row = serde_json::json!({ "ref": waiting.git_ref, "merge_queue": { "state": "queued" } });
+        assert_eq!(gather.row(&row, None, &block, &None)[0].text, "Waits for the search of the failed batch ahead (run 63) to finish.");
+        // What the queue says of an entry itself: a candidate run again, then held, after the
+        // infrastructure errored.
+        let ci = crate::ci_results::testing::MemoryCi::new();
+        let mut e = entry(1, "");
+        let errored: CiNote = serde_json::from_value(serde_json::json!({
+            "status": "error", "run": 70, "sha": format!("{:040}", 1), "ref": e.git_ref, "started": "2999-01-01T00:00:00Z", "log": "",
+            "jobs": [{ "job": "ci/test", "runs_on": "rust", "status": "error", "summary": "no box" }],
+        }))
+        .unwrap();
+        ci.put(errored);
+        let bare = f.bare.clone();
+        for (tries, kind_text) in [(0, "Its test run errored on infrastructure (run 70); mf runs it again by itself."), (100, "Its test run keeps erroring on infrastructure (run 70); mf tries again by itself, or an owner can release it with mf queue release --rerun.")] {
+            e.retests = tries;
+            retry_infra(&f.forge, "r", &ci, &bare, &mut e).unwrap();
+            assert_eq!(said(std::slice::from_ref(&e), vec![], 1), ("infra", kind_text.to_string()), "{}", e.why);
+        }
+        assert_eq!(said(&[entry(1, "its reviews can't be read (broken); waiting to try again")], vec![], 1).0, "reviews");
+    }
+
+    #[test]
+    fn the_wait_for_a_due_branch_is_said_only_while_the_batch_still_waits_for_it() {
+        // mf-pg06.8: the stretch's row stays when the linger ends early.
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "batch_linger_s = 180\n");
+        {
+            let c = db(&f.forge).unwrap();
+            for i in 0..3 {
+                crate::store::run_time_add(&c, "r", crate::store::RUN_BRANCH, 20, 1200, 100 + i).unwrap();
+            }
+        }
+        f.commit("agent/batch", Some("main"), "batch");
+        f.queue("agent/batch");
+        let due = f.commit("agent/due", Some("main"), "due");
+        f.note_on(&due, "refs/heads/agent/due", "running", 21, &ago(1000));
+        add_when_green(&f.forge, &f.owner, "r", &["agent/due".to_string()]).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!(lingering_for(&f.forge, "r").map(|(b, _)| b).as_deref(), Some("agent/due"));
+        // The branch's CI fails: nothing waits for it, though the stretch has time left.
+        f.note_on(&due, "refs/heads/agent/due", "fail", 21, &ago(1000));
+        assert_eq!(lingering_for(&f.forge, "r"), None);
+        f.note_on(&due, "refs/heads/agent/due", "running", 21, &ago(1000));
+        assert!(lingering_for(&f.forge, "r").is_some());
+        let sql = |q: &str| {
+            db(&f.forge).unwrap().execute(q, []).unwrap();
+        };
+        let now = chrono::Utc::now().timestamp();
+        // Its time is over (long after the ordinary linger, so only the time says so).
+        sql("UPDATE merge_queue SET added = '2000-01-01T00:00:00Z'");
+        sql(&format!("UPDATE linger_stretched SET until = {}", now - 1));
+        assert_eq!(lingering_for(&f.forge, "r"), None, "until is past");
+        sql(&format!("UPDATE merge_queue SET added = '{}'", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ")));
+        // The ordinary linger, 180 s from the newest branch, lasts longer than this stretch.
+        sql(&format!("UPDATE linger_stretched SET until = {}", now + 30));
+        assert_eq!(lingering_for(&f.forge, "r"), None, "the ordinary linger outlasts it");
+        sql(&format!("UPDATE linger_stretched SET until = {}", now + 900));
+        assert!(lingering_for(&f.forge, "r").is_some());
+        // A branch moved to the front skips the linger.
+        sql("UPDATE merge_queue SET first_at = 1");
+        assert_eq!(lingering_for(&f.forge, "r"), None, "--first");
+        sql("UPDATE merge_queue SET first_at = NULL");
+        // A batch under test: a queued entry's candidate has a run.
+        let tested = f.commit("agent/tested", Some("main"), "candidate");
+        f.note_on(&tested, "refs/heads/agent/batch", "running", 22, &ago(1));
+        sql(&format!("UPDATE merge_queue SET sha = '{tested}', added = '2000-01-01T00:00:00Z'"));
+        assert_eq!(lingering_for(&f.forge, "r"), None, "a batch is under test");
+        sql("UPDATE merge_queue SET sha = NULL");
+        assert!(lingering_for(&f.forge, "r").is_some());
+        // The when-green request is gone.
+        let w = when_green_for(&f.forge, "r", "refs/heads/agent/due").unwrap().unwrap();
+        take_when_green(&f.forge, "r", &w.git_ref, &w.sha).unwrap().unwrap();
+        assert_eq!(lingering_for(&f.forge, "r"), None, "nobody asks for it any more");
+        add_when_green(&f.forge, &f.owner, "r", &["agent/due".to_string()]).unwrap();
+        assert!(lingering_for(&f.forge, "r").is_some());
+        // Its head moved.
+        f.commit("agent/due", Some("agent/due"), "more");
+        assert_eq!(lingering_for(&f.forge, "r"), None);
     }
 
     #[test]
@@ -6258,4 +6475,35 @@ fn where_main_names_no_reviewers_changes_lapses_a_when_green_request_and_says_so
     f.note_on(&head, &full, "pass", 73, "2999-01-01T00:00:00Z");
     assert!(when_green_ci(&f.forge, "r", &full, &head, "pass").unwrap().is_none(), "not queued");
     assert!(when_green_requests(&f.forge).unwrap().is_empty() && load(&f.forge).unwrap().is_empty());
+}
+
+/// Every kind of refusal is said in words: no JSON, no debug form (mf-pg06.8 round 3).
+#[test]
+fn a_refused_merge_is_said_in_words() {
+    use crate::base::Error;
+    let threads: Vec<_> = (1..=5).map(|n| json!({ "id": n.to_string(), "at": format!(" on a.rs:{n}") })).collect();
+    let said = [
+        (Error::Refused(json!({ "error": "merge refused", "reasons": ["CI is fail (run 3)", "not a fast-forward: rebase onto main"] })), "CI is fail (run 3); not a fast-forward: rebase onto main"),
+        (
+            Error::Refused(json!({ "error": "merge refused", "ref": "refs/heads/agent/x", "reasons": ["thread 1 is open: secret words"], "threads": threads })),
+            "5 review threads are open and hold the merge: thread 1 on a.rs:1, thread 2 on a.rs:2, thread 3 on a.rs:3, and 2 more. Resolve or dismiss them (mf review threads agent/x --open), then queue it again",
+        ),
+        (
+            Error::Refused(json!({ "error": "merge refused", "ref": "refs/heads/agent/x", "threads": [{ "id": "1", "at": "" }] })),
+            "1 review thread is open and holds the merge: thread 1. Resolve or dismiss it (mf review threads agent/x --open), then queue it again",
+        ),
+        (
+            Error::Refused(json!({ "error": "merge waits", "human_only": [".mf/config.toml"], "reasons": ["…then merge again"], "approval": { "state": "expired", "user": "alex", "url": "https://x" } })),
+            "it changes human-only paths (.mf/config.toml), so it waits for alex's passkey approval",
+        ),
+        (Error::Refused(json!({ "error": "approval refused: refused", "approver": "alex" })), "alex refused the passkey approval of its protected files"),
+        (Error::Refused(json!({ "error": "main moved" })), "main moved"),
+        (Error::BadRequest("cannot merge main into itself".into()), "cannot merge main into itself"),
+        (Error::Internal(anyhow::anyhow!("database is locked")), "mf could not merge it because of an error of its own; its log has the details"),
+    ];
+    for (x, want) in said {
+        let got = super::refusal_words(&x);
+        assert_eq!(got, want);
+        assert!(!["{", "Object", "String(", "Refused("].iter().any(|bad| got.contains(bad)), "{got}");
+    }
 }

@@ -50,6 +50,8 @@ struct Hold {
     retried: bool,
     /// How many times main alone was run again after failing only as infrastructure (mf-pmqn).
     respools: u32,
+    /// When it began (unix seconds, mf-pg06.8); 0 in a hold an older mf saved.
+    at: i64,
 }
 
 fn table(c: &rusqlite::Connection) -> Result<()> {
@@ -60,6 +62,7 @@ fn table(c: &rusqlite::Connection) -> Result<()> {
     )?;
     crate::store::add_column(c, "queue_hold", "retried", "INTEGER")?;
     crate::store::add_column(c, "queue_hold", "respools", "INTEGER")?;
+    crate::store::add_column(c, "queue_hold", "at", "INTEGER")?;
     Ok(())
 }
 
@@ -67,21 +70,33 @@ fn load_hold(forge: &Forge, repo: &str) -> Result<Option<Hold>> {
     let c = db(forge)?;
     table(&c)?;
     let row = c
-        .query_row("SELECT main, state, failed, ids, check_sha, told, retried, respools FROM queue_hold WHERE repo = ?1", [repo], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?, r.get::<_, Option<i64>>(7)?))
+        .query_row("SELECT main, state, failed, ids, check_sha, told, retried, respools, at FROM queue_hold WHERE repo = ?1", [repo], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?, r.get::<_, Option<i64>>(7)?, r.get::<_, Option<i64>>(8)?))
         })
         .optional()?;
-    Ok(row.map(|(main, state, failed, ids, check, told, retried, respools)| Hold { main, state, failed, ids: serde_json::from_str(&ids).unwrap_or_default(), check, told: told != 0, retried: retried.unwrap_or(0) != 0, respools: respools.unwrap_or(0) as u32 }))
+    Ok(row.map(|(main, state, failed, ids, check, told, retried, respools, at)| Hold { main, state, failed, ids: serde_json::from_str(&ids).unwrap_or_default(), check, told: told != 0, retried: retried.unwrap_or(0) != 0, respools: respools.unwrap_or(0) as u32, at: at.unwrap_or(0) }))
+}
+
+/// For the queue's sentences (mf-pg06.8): whether it holds (else it still asks main), the commit
+/// whose run of main it goes by, and since when.
+pub(crate) fn waits(forge: &Forge, repo: &str) -> Option<(bool, String, i64)> {
+    let h = load_hold(forge, repo).ok().flatten()?;
+    let held = match h.state.as_str() {
+        "held" => true,
+        "checking" => false,
+        _ => return None,
+    };
+    Some((held, h.check.unwrap_or(h.main), h.at))
 }
 
 fn save_hold(forge: &Forge, repo: &str, h: &Hold) -> Result<()> {
     let c = db(forge)?;
     table(&c)?;
     c.execute(
-        "INSERT INTO queue_hold (repo, main, state, failed, ids, check_sha, told, retried, respools) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO queue_hold (repo, main, state, failed, ids, check_sha, told, retried, respools, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(repo) DO UPDATE SET main = excluded.main, state = excluded.state, failed = excluded.failed, ids = excluded.ids,
-         check_sha = excluded.check_sha, told = excluded.told, retried = excluded.retried, respools = excluded.respools",
-        rusqlite::params![repo, h.main, h.state, h.failed, serde_json::to_string(&h.ids)?, h.check, h.told as i64, h.retried as i64, h.respools as i64],
+         check_sha = excluded.check_sha, told = excluded.told, retried = excluded.retried, respools = excluded.respools, at = excluded.at",
+        rusqlite::params![repo, h.main, h.state, h.failed, serde_json::to_string(&h.ids)?, h.check, h.told as i64, h.retried as i64, h.respools as i64, h.at],
     )?;
     Ok(())
 }
@@ -344,11 +359,11 @@ fn hold_to_work(forge: &Forge, name: &str, seams: &QueueSeams, q: &mut [Entry], 
     }
     let found = failure_in_question(seams.ci, q, rest)?;
     Ok(match (hold, found) {
-        (Some(h), Some(f)) if h.state == "clear" && f.1 != h.failed => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: h.check, told: false, retried: false, respools: 0 }),
+        (Some(h), Some(f)) if h.state == "clear" && f.1 != h.failed => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: h.check, told: false, retried: false, respools: 0, at: chrono::Utc::now().timestamp() }),
         (Some(h), _) if h.state == "clear" => Start::Proceed,
         (Some(h), _) => Start::Work(h),
         (None, None) => Start::Proceed,
-        (None, Some(f)) => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: None, told: false, retried: false, respools: 0 }),
+        (None, Some(f)) => Start::Work(Hold { main: main.to_string(), state: "checking".into(), failed: f.1.clone(), ids: rest.iter().map(|(i, _, _)| q[*i].id).collect(), check: None, told: false, retried: false, respools: 0, at: chrono::Utc::now().timestamp() }),
     })
 }
 
@@ -602,14 +617,14 @@ fn first_lane(
     let Some(i) = lane else { return Ok(()) };
     let e = &mut q[i];
     let Some(head) = seams.refs.resolve(&e.git_ref)? else {
-        drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
+        drop_entry(forge, name, seams, repo, e, None, "the branch is gone".into());
         return Ok(());
     };
     let pusher = pusher_of(forge, name, &e.git_ref);
     let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None, pusher.as_deref())? {
         Ok(c) => c,
         Err(files) => {
-            drop_entry(forge, name, seams, repo, e, format!("conflicts with main: {}", files.join(", ")));
+            drop_entry(forge, name, seams, repo, e, Some(&head), format!("conflicts with main: {}", files.join(", ")));
             return Ok(());
         }
     };
@@ -623,7 +638,7 @@ fn first_lane(
             let note = seams.ci.result(&cand)?.filter(|n| n.sha == cand);
             let (why, more) = failed_run(&cand, note.as_ref());
             apply_verdict(forge, name, batch, settings, false, Some(&head))?;
-            drop_with(forge, name, seams, repo, e, why, more);
+            drop_with(forge, name, seams, repo, e, Some(&head), why, more);
         }
         // Errored on infrastructure: run again as itself, never dropped for it (mf-gdya).
         Some(INFRA) => retry_infra(forge, name, seams.ci, repo, e)?,
@@ -741,6 +756,9 @@ mod tests {
         step(&f.forge).unwrap();
         step(&f.forge).unwrap();
         assert!(held(&f), "{:?}", NAMES.map(|n| entry(&f, n).why));
+        // mf-pg06.8: the queue's sentence reads which run of main it goes by, and since when.
+        let (holds, by, since) = waits(&f.forge, "r").unwrap();
+        assert!(holds && by == main && since > 0, "{holds} {by} {since}");
         assert!(entry(&f, NAMES[0]).why.contains(&format!("(run 40 on {})", &main[..12])), "{}", entry(&f, NAMES[0]).why);
         assert_eq!((spooled(&f, &a), spooled(&f, &b), spooled(&f, &top)), (0, 0, 0), "no search and no new run while held");
         assert!(crate::store::queue_failure_seen(&crate::store::open(&f.forge.root.dir).unwrap(), "r", &top, 0).unwrap().0, "no batch_failed was told");

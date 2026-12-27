@@ -598,6 +598,7 @@ impl Run {
     /// forward.
     fn job_ended(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>) {
         let release;
+        let passed = v.status == "pass";
         {
             let mut st = self.st.lock().unwrap();
             let n = &mut st.note;
@@ -628,10 +629,25 @@ impl Run {
             st.machine.ended();
             release = self.release_due(&mut st);
         }
+        crate::waiting::job_ended(&self.job.repo, self.run, &self.plan[i].id);
+        if passed {
+            self.record_job_time(i);
+        }
         if let Some(gates) = release {
             self.release(gates);
         }
         self.event();
+    }
+
+    /// How long job `i`'s pass ran (mf-pg06.8).
+    fn record_job_time(&self, i: usize) {
+        let pj = &self.plan[i];
+        let ran = self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note.jobs[i].ran_s;
+        let github = self.settings.profiles.get(&pj.runs_on).is_some_and(|p| p.runner.is_some());
+        let Some(ran) = ran else { return };
+        if let Err(e) = crate::store::open(&self.forge.root.dir).and_then(|c| crate::store::job_time_add(&c, &self.job.repo, &pj.id, github, ran, chrono::Utc::now().timestamp())) {
+            eprintln!("mf ci: {}: recording how long job {} ran: {e:#}", self.job.repo, pj.id);
+        }
     }
 
     /// The note to release the held files by, when they are due and no release has begun.
@@ -760,6 +776,8 @@ impl Run {
 
     /// One job's thread, from its start to its verdict.
     fn job_thread(self: Arc<Run>, i: usize, slot: ci_spawn::JobThread, granted: Option<Waiting>) {
+        // A panic skips `job_ended`: what was kept of the running job goes all the same.
+        let _gone = crate::waiting::GoneOnPanic(self.job.repo.clone(), self.run, self.plan[i].id.clone());
         let thread_slot = slot;
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
@@ -831,6 +849,7 @@ impl Run {
             None => log_file(logs, run, Some(&pj.id)),
         };
         set_current_job(&job.repo, run, &pj.id);
+        crate::waiting::job_starts(&job.repo, run, &pj.id, profile.runner.is_some());
         let mark = self.start_marks(i, &log, adopted.is_some());
         let weak = Arc::downgrade(&self);
         ci_spawn::set_box_hook(Some(Arc::new(move || {

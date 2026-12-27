@@ -658,7 +658,15 @@ impl Client {
 
     /// `ci_drain`, letting `except`'s run through (mf-ivaz): "<repo>@<commit>", a deploy's own.
     pub fn ci_drain_except(&self, on: bool, in_turn: bool, lease: Option<u64>, except: Option<&str>) -> Result<Value> {
+        self.ci_drain_why(on, in_turn, lease, except, None)
+    }
+
+    /// `ci_drain_except`, saying why (mf-vkss): the queue page shows it beside who and until when.
+    pub fn ci_drain_why(&self, on: bool, in_turn: bool, lease: Option<u64>, except: Option<&str>, why: Option<&str>) -> Result<Value> {
         let mut body = json!({ "drain": on, "in_turn": in_turn });
+        if let Some(w) = why {
+            body["why"] = json!(w);
+        }
         if let Some(e) = except {
             body["except"] = json!(e);
         }
@@ -963,21 +971,88 @@ pub fn queue_needs_review(v: &Value) -> String {
     out.join("\n")
 }
 
+/// One of the server's "why isn't this moving" sentences (mf-pg06.8), as it gave it, then its
+/// times: "(for 45m, since 12:01Z; until 12:46Z)".
+fn wait_line(w: &Value, now: chrono::DateTime<chrono::Utc>) -> String {
+    let at = |k: &str| w[k].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
+    let clock = |t: chrono::DateTime<chrono::Utc>| {
+        if t.date_naive() == now.date_naive() { t.format("%H:%MZ").to_string() } else { t.format("%Y-%m-%d %H:%MZ").to_string() }
+    };
+    let mut times = vec![];
+    if let Some(since) = at("since") {
+        times.push(format!("for {}, since {}", span((now - since).num_seconds().max(0) as u64), clock(since)));
+    }
+    if let Some(until) = at("until") {
+        times.push(format!("until {}", clock(until)));
+    }
+    let text = w["text"].as_str().unwrap_or("");
+    if times.is_empty() { text.to_string() } else { format!("{text} ({})", times.join("; ")) }
+}
+
+/// A repo's own sentences, once: every row carries them.
+fn queue_wait_lines(items: &[Value], repo: &str) -> Vec<String> {
+    let now = chrono::Utc::now();
+    let of_repo = items.iter().filter(|i| i["repo"].as_str() == Some(repo)).find_map(|i| i["queue_waits"].as_array().filter(|w| !w.is_empty()));
+    // A rebuild that failed leaves the last copy: said, with since when (mf-pg06.8).
+    let old = items.iter().filter(|i| i["repo"].as_str() == Some(repo)).find_map(|i| i["stale_since"].as_str());
+    let old = old.map(|t| format!("  mf couldn't work this out again: it shows how things stood at {t}."));
+    of_repo.into_iter().flatten().map(|w| format!("  {}", wait_line(w, now))).chain(old).collect()
+}
+
+/// Whether a branch has a sentence of `kind`.
+fn waits_on(row: &Value, kind: &str) -> bool {
+    row["waits"].as_array().is_some_and(|w| w.iter().any(|w| w["kind"] == kind))
+}
+
+/// Where a branch's row is headed, and its word there: what the queue did with it, or what holds
+/// it, over what its head looks like (mf-pg06.8). A queued or review-waiting branch stays where
+/// it is looked for.
+fn group_and_why(row: &Value) -> (&str, &str) {
+    let on = row["waiting_on"].as_str().unwrap_or("");
+    let why = row["why"].as_str().unwrap_or("");
+    match on {
+        "queue" | "review" => (on, why),
+        _ if waits_on(row, "dropped") => ("dropped", "dropped"),
+        "merge" if waits_on(row, "threads") => ("threads", "threads open"),
+        _ => (on, why),
+    }
+}
+
+/// A branch's sentences, under its line.
+fn wait_lines<'a>(row: &'a Value, indent: &'a str) -> impl Iterator<Item = String> + 'a {
+    let now = chrono::Utc::now();
+    row["waits"].as_array().into_iter().flatten().flat_map(move |w| {
+        // A drop for CI: the command that shows why.
+        let log = w["run"].as_u64().filter(|_| w["kind"] == "dropped").map(|run| format!("{indent}    mf ci log {run} shows why."));
+        [format!("{indent}  {}", wait_line(w, now))].into_iter().chain(log)
+    })
+}
+
 pub fn queue_by_state(v: &Value) -> String {
     let items = v.as_array().cloned().unwrap_or_default();
     if items.is_empty() {
         return "nothing open".to_string();
     }
     let mut out = vec![];
+    let repos: std::collections::BTreeSet<&str> = items.iter().filter_map(|i| i["repo"].as_str()).collect();
+    for repo in repos {
+        let said = queue_wait_lines(&items, repo);
+        if !said.is_empty() {
+            out.push(format!("{repo}:"));
+            out.extend(said);
+        }
+    }
     for (key, title) in [
         ("review", "Needs your review"),
+        ("dropped", "Dropped from the merge queue"),
         ("queue", "In the merge queue"),
         ("merge", "Ready to merge"),
+        ("threads", "Held by open review threads"),
         ("ci", "Waiting on CI"),
         ("agent", "Waiting on the agent"),
         ("run", "No CI yet"),
     ] {
-        let mut group: Vec<_> = items.iter().filter(|i| i["waiting_on"] == key).collect();
+        let mut group: Vec<_> = items.iter().filter(|i| group_and_why(i).0 == key).collect();
         if group.is_empty() {
             continue;
         }
@@ -1001,9 +1076,10 @@ pub fn queue_by_state(v: &Value) -> String {
                 "  {}/{branch} {} — {}{}{warn}",
                 i["repo"].as_str().unwrap_or(""),
                 &sha[..8.min(sha.len())],
-                i["why"].as_str().unwrap_or(""),
+                group_and_why(i).1,
                 if extra.is_empty() { String::new() } else { format!("; {extra}") }
             ));
+            out.extend(wait_lines(i, "  "));
         }
     }
     out.join("\n")
@@ -1065,6 +1141,7 @@ pub fn queue_by_issue(v: &Value) -> String {
         if let Some(p) = items.iter().filter(|i| i["repo"].as_str() == Some(repo.as_str())).find_map(|i| i["merge_queue"]["paused"].as_str()) {
             out.push(format!("  merge queue {p}"));
         }
+        out.extend(queue_wait_lines(&items, repo.as_str()));
         // The repo's batch sizing in force (mf-olrp): one line after the pause, the numbers
         // `mf queue --json` carries.
         if let Some(i) = items.iter().find(|i| i["repo"].as_str() == Some(repo.as_str()) && i.get("seen").is_some()) {
@@ -1084,9 +1161,9 @@ pub fn queue_by_issue(v: &Value) -> String {
                 let n: usize = issues.values().map(Vec::len).sum();
                 let label = if epic.is_empty() { "no issue".to_string() } else { epic.clone() };
                 let what = if issues.len() > 1 || issues.keys().any(|k| k != epic) {
-                    format!("{label}: {} issue(s), {n} branch(es)", issues.len())
+                    format!("{label}: {} issue(s), {n} {}", issues.len(), if n == 1 { "branch" } else { "branches" })
                 } else {
-                    format!("{label}: {n} branch(es)")
+                    format!("{label}: {n} {}", if n == 1 { "branch" } else { "branches" })
                 };
                 out.push(format!("  {what}"));
                 for (issue, branches) in issues {
@@ -1099,7 +1176,7 @@ pub fn queue_by_issue(v: &Value) -> String {
                     for i in branches {
                         let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
                         let sha = i["sha"].as_str().unwrap_or("");
-                        let mut said = i["why"].as_str().unwrap_or("").to_string();
+                        let mut said = group_and_why(i).1.to_string();
                         if let Some(m) = merge_phrase(i) {
                             said = format!("{said}; {m}");
                         }
@@ -1107,7 +1184,9 @@ pub fn queue_by_issue(v: &Value) -> String {
                             let paused = q.get("paused").and_then(Value::as_str).map(|p| format!(" ({p})")).unwrap_or_default();
                             said = format!("{said}; merge queue #{}{paused}: {}", q["place"], q["why"].as_str().unwrap_or(""));
                         }
-                        if let Some(d) = i["dropped"].as_str() {
+                        // Said once: a drop's own sentence is among the waits below.
+                        let in_waits = i["waits"].as_array().is_some_and(|w| w.iter().any(|w| w["kind"] == "dropped"));
+                        if let Some(d) = i["dropped"].as_str().filter(|_| !in_waits) {
                             said = format!("{said}; dropped from the merge queue: {d}");
                         }
                         let timing = queue_timing(i);
@@ -1119,12 +1198,13 @@ pub fn queue_by_issue(v: &Value) -> String {
                             said.push_str(&format!("; pass with warnings ({warnings} test warning(s))"));
                         }
                         out.push(format!("{indent}{branch} {} — {said}", &sha[..8.min(sha.len())]));
+                        out.extend(wait_lines(i, indent));
                     }
                 }
             }
         }
         if let Some(n) = idle.get(repo) {
-            out.push(format!("  and {n} branch(es) with no CI yet (mf ci run starts one; --json lists them)"));
+            out.push(format!("  and {n} {} with no CI yet (mf ci run starts one; --json lists them)", if *n == 1 { "branch" } else { "branches" }));
         }
     }
     out.join("\n")
@@ -1419,5 +1499,54 @@ mod tests {
         }] });
         let text = outcome_text(&v);
         assert!(text.contains("broke main: merge aaaaaaaaaaaa (main red at bbbbbbbbbbbb, run 20), fixed by a revert cccccccccccc"), "the outcome doesn't say it broke main: {text}");
+    }
+
+    #[test]
+    fn mf_queue_heads_a_dropped_or_held_branch_as_such_and_says_where_to_look() {
+        let row = |name: &str, on: &str, waits: serde_json::Value| serde_json::json!({ "repo": "r", "ref": format!("refs/heads/agent/{name}"), "sha": "a1a1a1a1", "waiting_on": on, "why": "green: ready to merge", "dropped": null, "waits": waits });
+        let rows = serde_json::json!([
+            row("gone", "merge", serde_json::json!([{ "kind": "dropped", "text": "The queue dropped it.", "run": 4 }])),
+            row("talk", "merge", serde_json::json!([{ "kind": "threads", "text": "1 review thread is open." }])),
+            row("seen", "review", serde_json::json!([{ "kind": "dropped", "text": "The queue dropped it." }, { "kind": "review", "text": "Waits for a review." }])),
+        ]);
+        let out = queue_by_state(&rows);
+        assert!(out.contains("Needs your review:\n  r/agent/seen"), "{out}");
+        assert!(out.contains("Dropped from the merge queue:\n  r/agent/gone a1a1a1a1 — dropped\n"), "{out}");
+        assert!(out.contains("Held by open review threads:\n  r/agent/talk a1a1a1a1 — threads open\n"), "{out}");
+        assert!(out.contains("mf ci log 4 shows why.") && !out.contains("ready to merge\n  r/agent/gone"), "{out}");
+        let tree = super::queue_by_issue(&rows);
+        assert!(tree.contains("agent/gone a1a1a1a1 — dropped") && tree.contains("agent/talk a1a1a1a1 — threads open") && tree.contains("mf ci log 4 shows why."), "{tree}");
+    }
+
+    #[test]
+    fn mf_queue_heads_threads_on_a_green_branch_and_names_a_log_only_for_a_drop() {
+        let row = |kind: &str| serde_json::json!({ "repo": "r", "ref": "refs/heads/agent/x", "sha": "a1a1a1a1", "waiting_on": "merge", "why": "green: ready to merge",
+            "waits": [{ "kind": kind, "text": "Said.", "run": 4 }] });
+        assert_eq!(super::group_and_why(&row("threads")), ("threads", "threads open"));
+        let said = |kind: &str| super::wait_lines(&row(kind), "").collect::<Vec<_>>().join("\n");
+        assert!(said("dropped").contains("mf ci log 4"));
+        assert!(!said("passed").contains("mf ci log"), "{}", said("passed"));
+    }
+
+    #[test]
+    fn mf_queue_prints_the_servers_sentences_with_their_times() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-26T12:46:00Z").unwrap().with_timezone(&chrono::Utc);
+        let w = serde_json::json!({ "text": "ci/test runs on n2.", "since": "2026-12-26T12:01:00Z", "until": "2026-12-26T13:00:00Z" });
+        assert_eq!(super::wait_line(&w, now), "ci/test runs on n2. (for 45m, since 12:01Z; until 13:00Z)");
+        let w = serde_json::json!({ "text": "Draft: its agent isn't done." });
+        assert_eq!(super::wait_line(&w, now), "Draft: its agent isn't done.");
+        let row = serde_json::json!({ "repo": "r", "ref": "refs/heads/agent/x", "sha": "a1a1a1a1", "waiting_on": "review", "why": "review requested",
+            "waits": [{ "text": "Waits for a review; a reviewer's verdict moves it." }], "queue_waits": [{ "text": "The queue is paused by alex: main is red. An owner resumes it." }] });
+        for said in [super::queue_by_issue(&serde_json::json!([row])), super::queue_by_state(&serde_json::json!([row]))] {
+            assert_eq!(said.matches("The queue is paused by alex").count(), 1, "{said}");
+            assert!(said.contains("Waits for a review; a reviewer's verdict moves it."), "{said}");
+        }
+        // A drop with its own sentence is said once; without one (a server before), its reason is.
+        let mut row = serde_json::json!({ "repo": "r", "ref": "refs/heads/agent/y", "sha": "a1a1a1a1", "waiting_on": "agent", "why": "fix CI", "dropped": "its CI failed",
+            "waits": [{ "kind": "dropped", "text": "Dropped: its CI failed. Push a fix or queue it again." }] });
+        let said = super::queue_by_issue(&serde_json::json!([row]));
+        assert!(said.matches("its CI failed").count() == 1 && !said.contains("dropped from"), "{said}");
+        row["waits"] = serde_json::json!([]);
+        assert!(super::queue_by_issue(&serde_json::json!([row])).contains("dropped from the merge queue: its CI failed"));
     }
 }

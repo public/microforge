@@ -638,3 +638,56 @@ fn a_branch_that_cant_be_read_ends_nothing() {
     std::fs::write(&object, good).unwrap();
     assert_eq!(t.state(&id), "open");
 }
+
+#[test]
+fn an_open_passkey_request_is_what_the_board_says_its_branch_waits_for() {
+    // mf-pg06.8: the request is made by mf's own code; the board says since when.
+    for reviewers in [false, true] {
+        let (t, head) = setup();
+        if reviewers {
+            t.f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"rev\"]\n");
+        }
+        let wait = || {
+            let board = t.f.forge.queue(None).unwrap();
+            let rows = board.as_array().unwrap_or_else(|| board["items"].as_array().unwrap());
+            rows.iter().find(|r| r["ref"] == FULL).unwrap()["waits"][0].clone()
+        };
+        if !reviewers {
+            let w = wait();
+            assert_eq!((w["kind"].as_str(), w["text"].as_str(), w["since"].as_str()), (Some("passkey"), Some("Needs a passkey: queue or merge it, and mf asks for one."), None), "{w}");
+        }
+        t.ask();
+        let id = t.need().expect("mf asked for a passkey");
+        let w = wait();
+        assert_eq!((w["kind"].as_str(), w["text"].as_str()), (Some("passkey"), Some("Waits for a passkey: approve it on What needs you.")), "reviewers {reviewers}: {w}");
+        let since = chrono::DateTime::parse_from_rfc3339(w["since"].as_str().unwrap()).unwrap().timestamp();
+        assert_eq!(since, t.row(&id).created, "{head}");
+    }
+}
+
+#[test]
+fn the_board_asks_no_passkey_of_a_branch_not_passed_or_already_signed() {
+    // mf-pg06.8: an ask stays open while a head's CI runs again, and a signed one needs none.
+    let (t, head) = setup();
+    t.ask();
+    let id = t.need().expect("mf asked for a passkey");
+    let gather = || crate::waiting::gather::Repo::read(&t.f.forge, "r", Default::default(), Default::default());
+    let kinds = || {
+        let row = json!({ "ref": FULL, "sha": head, "ci": "running", "waiting_on": "ci", "why": "CI has not finished" });
+        gather().row(&row, None, &Value::Null, &None).iter().map(|w| w.kind).collect::<Vec<_>>()
+    };
+    assert!(!kinds().contains(&"passkey"), "{:?}", kinds());
+    assert!(gather().unsigned_protected(FULL, &head), "protected, unsigned");
+    t.sign(&id).unwrap();
+    assert!(!gather().unsigned_protected(FULL, &head), "signed");
+}
+
+#[test]
+fn a_refused_plain_add_has_the_page_built_again() {
+    // mf-pg06.8: `mf merge --queue` asked for the passkey; the page must not go on saying to do so.
+    let (t, _) = setup();
+    let marker = crate::base::queue_board_dirty_marker(&t.f.forge.root.dir, "r");
+    let _ = std::fs::remove_file(&marker);
+    crate::merge_queue::add(&t.f.forge, &t.f.owner, "r", &[BRANCH.to_string()], false).unwrap_err();
+    assert!(marker.exists());
+}

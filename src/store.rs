@@ -205,6 +205,11 @@ pub fn open(root: &Path) -> Result<Connection> {
             fields   TEXT,
             PRIMARY KEY (repo, run, job, seq)
          );
+         -- How long a job's passes ran (mf-pg06.8), for the usual time said of a running one: see job_time_add.
+         CREATE TABLE IF NOT EXISTS job_times (
+            repo TEXT NOT NULL, job TEXT NOT NULL, github INTEGER NOT NULL, ran_s INTEGER NOT NULL, at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS job_times_job ON job_times (repo, job);
          -- The boxes mf spawned and has not seen end (mf-vgm): a restart adopts the ones wicket
          -- still runs, so a deploy needn't cut CI off. `secret` is the feed's slot, and `run_id`
          -- is wicket's run of the child.
@@ -600,6 +605,27 @@ mod tests {
 
     use super::*;
     use crate::config::{NewToken, Root};
+
+    #[test]
+    fn a_jobs_usual_time_is_the_median_of_its_newest_twenty_passes_in_our_own_boxes() {
+        // mf-pg06.8: "usually N min". GitHub's passes are kept apart and not said.
+        let d = tempfile::tempdir().unwrap();
+        let c = open(d.path()).unwrap();
+        for (i, s) in [600, 700].into_iter().enumerate() {
+            job_time_add(&c, "r", "ci/test", false, s, i as i64).unwrap();
+        }
+        job_time_add(&c, "r", "ci/test", true, 9000, 2).unwrap();
+        assert!(job_times_usual(&c, "r").unwrap().is_empty(), "two passes are no usual time");
+        job_time_add(&c, "r", "ci/test", false, 800, 3).unwrap();
+        assert_eq!(job_times_usual(&c, "r").unwrap().get("ci/test"), Some(&700));
+        assert!(job_times_usual(&c, "other").unwrap().is_empty());
+        for i in 0..20 {
+            job_time_add(&c, "r", "ci/test", false, 100, 10 + i).unwrap();
+        }
+        assert_eq!(job_times_usual(&c, "r").unwrap().get("ci/test"), Some(&100), "the older ones are gone");
+        let kept: i64 = c.query_row("SELECT count(*) FROM job_times WHERE github = 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 20);
+    }
 
     #[test]
     fn a_merger_mark_is_only_the_newest_pushs_head() {
@@ -1737,6 +1763,34 @@ pub fn run_time_add(c: &Connection, repo: &str, kind: i64, wait_s: u64, run_s: u
         rusqlite::params![repo, kind],
     )?;
     Ok(())
+}
+
+/// The running times of a job's passes (mf-pg06.8), for "usually N min": only passes that ran
+/// (never a kept one), GitHub's apart from our own boxes', whose times differ a lot. Only a job's
+/// newest 20 of each are kept. An older mf after a rollback neither reads nor writes the table,
+/// which stays as it was.
+pub fn job_time_add(c: &Connection, repo: &str, job: &str, github: bool, ran_s: u64, at: i64) -> Result<()> {
+    c.execute("INSERT INTO job_times (repo, job, github, ran_s, at) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![repo, job, github, ran_s as i64, at])?;
+    c.execute(
+        "DELETE FROM job_times WHERE repo = ?1 AND job = ?2 AND github = ?3 AND rowid NOT IN (SELECT rowid FROM job_times WHERE repo = ?1 AND job = ?2 AND github = ?3 ORDER BY at DESC, rowid DESC LIMIT 20)",
+        rusqlite::params![repo, job, github],
+    )?;
+    Ok(())
+}
+
+/// How long each of `repo`'s jobs usually runs in our own boxes: the median of its kept passes,
+/// once it has 3.
+pub fn job_times_usual(c: &Connection, repo: &str) -> Result<std::collections::HashMap<String, u64>> {
+    let mut st = c.prepare("SELECT job, ran_s FROM job_times WHERE repo = ?1 AND github = 0")?;
+    let mut by: std::collections::HashMap<String, Vec<u64>> = Default::default();
+    for r in st.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))? {
+        let (job, s) = r?;
+        by.entry(job).or_default().push(s);
+    }
+    Ok(by.into_iter().filter(|(_, v)| v.len() >= 3).map(|(job, mut v)| {
+        v.sort_unstable();
+        (job, v[v.len() / 2])
+    }).collect())
 }
 
 /// A job box's mean memory in MiB (mf-a0a). Only a job's newest 20 are kept.

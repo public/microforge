@@ -311,7 +311,7 @@ async function drawVersion() {
 /// and time), a failed batch's bisection, then the branches waiting for the next batch; the batch
 /// line is once above its table, and each row's state is short so the table fits the page.
 pub fn queue_page() -> String {
-    let page = PAGE_HEAD.to_string() + r#"<nav id="nav"><!--mf-logo--></nav><h1 id="h">Queue</h1><p id="sub"></p><div id="drain"></div><div id="body"></div><div id="out"></div>
+    let page = PAGE_HEAD.to_string() + r#"<nav id="nav"><!--mf-logo--></nav><h1 id="h">Queue</h1><p id="sub" hidden></p><div id="body" class="mf-flush"></div><div id="out"></div>
 <script>
 const parts = location.pathname.replace(/^\/ui\/queue\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0] || '';
@@ -341,89 +341,117 @@ const ciOf = b => {
   a.append(b.ci === 'pass' && b.warning_count > 0 ? el('span', 'pass with warnings', 's warn') : b.ci === 'pass' ? el('span', 'merging', 's running') : status(b.ci)); a.title = 'the merge queue\'s run of ' + b.candidate.slice(0, 12); return a;
 };
 const keyOf = b => [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.merge_queue ? b.merge_queue.why || '' : '') + ' ' + (b.threads_open || 0)];
-// Each job of a candidate's run: its own state (a running job whose box hasn't started is queued
-// for room), and how long it ran or has waited, never one total (mf-og6, mf-jvr).
-const jobLine = j => {
+// A job of a run going now, as its own row (Oval, 2026-12-24): "ci/test" and "running, 8 min". Each
+// job has its own state and time, never one total (mf-og6, mf-jvr); a job whose box hasn't started
+// is queued for room.
+const jobRow = (j, w) => {
   const secs = iso => Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
   let t = '';
-  if (j.state === 'running' && j.box_started) t = 'ran ' + took(secs(j.box_started));
+  if (/^running\b/.test(j.state || '') && j.box_started) t = took(secs(j.box_started));
   else if (j.state === 'queued for room' && j.started) t = 'waited ' + took(secs(j.started));
-  else if (j.ran_s != null) t = 'ran ' + took(j.ran_s) + (j.waited_s != null ? ' after waiting ' + took(j.waited_s) : '');
-  else if (j.duration_s != null) t = 'took ' + took(j.duration_s);
-  const w = el('span', j.job + ' ' + j.state + (t ? ' ' + t : ''), 'when');
-  if (j.summary) w.title = j.summary;
-  return w;
+  else if (j.ran_s != null) t = took(j.ran_s) + (j.waited_s != null ? ' after waiting ' + took(j.waited_s) : '');
+  else if (j.duration_s != null) t = took(j.duration_s);
+  // A state that says where it runs ("running on GitHub", mf-91te) keeps the running shape.
+  // A number stays with its unit where the state wraps.
+  const s = el('span', j.state + (t ? ', ' + t.replace(/(\d) (s|min|h|d)\b/g, '$1\u00a0$2') : ''), 's ' + (/^running\b/.test(j.state || '') ? 'running' : stateClass(j.state)));
+  if (j.summary) s.title = j.summary;
+  // Its machine, usual time and limit (mf-pg06.8), unless the top of the page says them already.
+  const said = w && !w.listed ? waitText(w).replace(j.job + ' ', '') : '';
+  const about = said.charAt(0).toUpperCase() + said.slice(1);
+  // A long name breaks after a "/" or "-" before it breaks inside a word (mf-pg06.8).
+  const name = el('span');
+  name.append(...j.job.split('/').flatMap((part, i, all) => i < all.length - 1 ? [part + '/', el('wbr')] : [part]));
+  return { name, end: s, cls: 'mf-jobrow', sub: [about] };
 };
-const jobsOf = e => {
-  const w = el('span');
-  (e.jobs || []).forEach((j, k) => { if (k) w.append(' · '); w.append(jobLine(j)); });
-  return w;
-};
-// The batch's one line (Alex, 2026-12-12: words about the batch, never commits or "candidates",
-// and short for a batch of any size): what is tested, by which run, and while a failed batch is
-// searched, how far the search has got. It is above the batch's table, never in a row.
+// A queue row's issue, unless the branch's name already says it (Oval, 2026-12-24): agent/mf-1-a
+// needs no "mf-1" under it. The queue's answer has no issue titles, so nothing in its place.
+const named = b => { const i = (b.issue || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); return !!i && new RegExp('(^|[/_-])' + i + '($|[^A-Za-z0-9.])').test(short(b.ref)); };
+const issueOf = b => named(b) ? '' : issueCell(b);
+const final = s => /^(passed|pass|failed|fail|error)$/.test(s || '');
+// The batch's one sentence when the batch is out of the ordinary (Alex, 2026-12-12: words about the
+// batch, never commits or "candidates"): a failed batch's search so far, a branch that broke it, or
+// a batch lingering for a due branch. An ordinary batch needs none: its run's line says it.
 const batchLine = bl => {
-  const n = bl.batch.length;
-  const size = bl.batch_size || n;
-  const at = r => r ? bl.batch.findIndex(e => e.ref === r.ref) + 1 : 0;
-  const runOf = r => { const e = r && bl.batch.find(x => x.ref === r.ref); return e && e.run != null ? ': run ' + e.run : ''; };
-  if (bl.bisect) {
-    // The search so far, by the table's place numbers (Alex, 2026-12-12: "why retest just A and not
-    // ABCD?" read "the first 1 of 8" as the first step): each failed stretch, then what is tested now.
-    const span = e => e.place === bl.batch[0].place ? '#' + e.place + ' alone' : '#' + bl.batch[0].place + '-#' + e.place;
-    const failed = bl.batch.filter(e => /^(failed|fail|error)$/.test(e.state || '')).sort((a, b) => b.place - a.place);
-    const now = bl.testing && bl.batch.find(e => e.ref === bl.testing.ref);
-    return 'The batch of ' + size + ' failed. ' + (failed.length ? failed.map(e => span(e) + ' failed').join(', ') + '; ' : '')
-      + (now ? 'now testing ' + span(now) + runOf(bl.testing) + ', to find which branch broke it.' : 'finding which branch broke it.');
-  }
+  const size = bl.batch_size || bl.batch.length;
+  // The search's runs say what was tested and how it ended: not said again here.
+  if (bl.bisect) return 'The batch of ' + size + ' failed; mf is finding which branch broke it.';
   if (bl.suspect) return short(bl.suspect.ref) + ' broke the batch: it is dropped, and the others are retested without it.';
   const due = bl.batch.map(e => e.why || '').find(w => w.includes('waiting up to'));
   if (due) return 'Batch of ' + size + ': ' + due.slice(due.indexOf(': ') + 2);
-  // The runs in flight, not one "batch of N" (Alex, 2026-12-13: two overlapping runs read as one): each
-  // with the places it tests and, below the top, that its pass merges them if it comes first.
-  const first = bl.batch.length ? bl.batch[0].place : 1;
-  const upTo = e => e.place === first ? '#' + e.place + ' alone' : '#' + first + '-#' + e.place;
-  const going = bl.batch.filter(e => e.run != null && !/^(passed|pass|failed|fail|error)$/.test(e.state || '')).sort((a, b) => b.place - a.place);
-  const cap = ' At most ' + size + ' branches per run.';
-  if (going.length) return going.map((e, k) => 'run ' + e.run + ' tests ' + upTo(e) + (k ? ', merges ' + (e.place === first ? 'it' : 'them') + ' if it passes first' : '')).join('; ').replace(/^r/, 'R') + '.' + cap;
-  return n === 1 ? 'The next run tests #' + first + ' alone; if it passes it merges.' + cap : 'The next run tests ' + upTo(bl.batch[n - 1]) + ' together; if it passes they merge.' + cap;
+  return '';
 };
-// The drain line fills in after the queue is drawn (mf-jvr): the merge queue view answers in 0.04 s,
-// /api/ci/drain took 0.9-4 s while it read a note per running run, and the page waited for both.
-let drawn = 0;
-function drainLine(drain, id) {
-  const box = document.getElementById('drain');
-  if (id !== drawn || !box) return; // a newer draw already replaced it
-  const said = [];
-  if (drain && (drain.draining || drain.turn != null)) {
-    const n = (drain.running || []).length;
-    const saidP = el('p', drain.draining ? 'CI is drained: no new runs start until mf restarts (' + n + ' still going).'
-      : 'CI is paused for a deploy: runs queued before it go on (' + (drain.before_turn || 0) + ' not started), later ones wait until it is done. Waiting for ' + n + ' run(s) still going.', 'ma-callout');
-    saidP.dataset.tone = 'live'; said.push(saidP);
-  }
-  if (drain && drain.nodes_text) document.getElementById('sub').textContent += ' ' + drain.nodes_text + '.';
-  // A warm base over 4 GiB (mf-sa6t): the prune's own report, as the jobs' logs carry it.
-  if (drain && drain.warm_sizes) said.push(el('p', 'Warm bases after the last main builds: ' + drain.warm_sizes + '.', 'ma-callout'));
-  if (drain && drain.warm_text) { const w = el('p', 'Warning: ' + drain.warm_text + '.', 'ma-callout'); w.dataset.tone = 'warn'; said.push(w); }
-  // The line of jobs waiting for a box, in the order they start (mf-8o9.1): class, how long, what it needs and why it waits.
-  const line = (drain && drain.waiting) || [];
-  if (line.length) {
-    // One job a line (mf-8h24): who and how long, then what it needs and why wicket said no, in
-    // mf's words (wicket's own text, which the API also gives, isn't shown here).
-    const p = el('div', null, 'ma-callout');
-    p.append(el('p', 'Waiting for a box, in order:'));
-    const ol = el('ol');
-    for (const j of line.slice(0, 8)) {
-      const li = el('li', (j.job ? j.repo + ' ' + j.run + ' ' + j.job + ' ' : '') + '(' + j.class + '), waiting ' + Math.floor(j.waited_s / 60) + ' min');
-      li.append(document.createElement('br'), (j.needs || j.size) + (j.reserve && j.reserve.text ? ', ' + j.reserve.text : '') + (j.refused ? '; ' + j.refused : ''));
-      ol.append(li);
-    }
-    p.append(ol);
-    if (line.length > 8) p.append(el('p', 'and ' + (line.length - 8) + ' more.'));
-    p.dataset.tone = 'live'; said.push(p);
-  }
-  box.replaceChildren(...said);
+// A clock time, in the reader's own zone: "12:16".
+const clock = secs => new Date(secs * 1000).toTimeString().slice(0, 5);
+// "Why isn't this moving?" (mf-pg06.8), at the top: the server's sentences, as `mf queue` prints
+// them. The queue's own and main's, then each held-up branch, the longest wait first; past five,
+// the rest behind one line. A branch the queue's sentence already speaks for isn't said again.
+const STUCK_SHOWN = 5;
+const since = w => took(Math.max(0, (Date.now() - Date.parse(w.since)) / 1000));
+const waitSince = w => w.since ? (() => { const e = el('span', since(w), 'when'); e.title = 'since ' + w.since; return e; })() : '';
+const waitUntil = w => w.until ? 'Until ' + clock(Date.parse(w.until) / 1000) + '.' : '';
+const waitText = w => [w.text, waitUntil(w)].filter(Boolean).join(' ');
+const sentence = (text, link, mark) => { const s = el('span', null); if (mark) s.append(mark, ' '); s.append(link ? text + ' ' : text); if (link) s.append(link); return s; };
+// "Nothing is stuck." only when nothing the page shows waits: no branch behind the batch, no
+// search of a failed one, no job without its box.
+function quiet(q) {
+  const bl = q.batch && q.batch.batch ? q.batch : null;
+  const places = (q.places || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref));
+  if (!places.length || !bl || bl.bisect || bl.suspect || (bl.next || []).length) return false;
+  const going = bl.batch.filter(e => e.run != null && !final(e.state));
+  if (!going.length || going.some(e => (e.jobs || []).some(j => /^(queued|waiting)/.test(j.state || '')))) return false;
+  const on = new Set(places.map(p => p.ref));
+  return (q.branches || []).every(b => !on.has(b.ref) || b.waits.every(w => ['running', 'github', 'in_batch'].includes(w.kind)));
 }
+function stuckSection(q) {
+  const queue = (q.waits || []).map(w => {
+    const main = /^main: /.test(w.text);
+    const run = main && w.run != null ? link('/ui/ci/' + encodeURIComponent(repo) + '/main', 'Run ' + w.run) : '';
+    return { w, name: el('span', main ? 'main' : 'The queue'), href: run, text: waitText(w).replace(/^main: /, '') };
+  });
+  const said = new Set((q.waits || []).map(w => w.text));
+  const places = new Map((q.places || []).map(p => [p.ref, p]));
+  const held = [];
+  for (const b of q.branches || []) {
+    const waits = b.waits.filter(w => w.listed && !said.has(w.text));
+    if (!waits.length) continue;
+    const p = places.get(b.ref) || {};
+    const lines = waits.map((w, i) => {
+      const commit = w.commit || p.candidate;
+      const log = '/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)) + (commit ? '?sha=' + commit : '');
+      // The branches page's triangle before "Dropped".
+      const mark = w.kind === 'dropped' ? el('span', null, 's fail') : null;
+      if (mark) mark.setAttribute('aria-hidden', 'true');
+      // The row's time is its first sentence's; a later one says its own.
+      const line = sentence(waitText(w) + (i && w.since ? ' For ' + since(w) + '.' : ''), w.run != null ? link(log, 'Run ' + w.run) : '', mark);
+      line.className = 'mf-said';
+      return line;
+    });
+    held.push({ w: waits[0], name: branchLink({ repo, ref: b.ref, threads_open: p.threads_open }), sub: lines, text: waits.map(w => w.text).join(' ') });
+  }
+  // The longest held branch first, by the time its row says.
+  const at = x => x.w.since ? Date.parse(x.w.since) : Infinity;
+  held.sort((a, b) => at(a) - at(b));
+  const rows = queue.map(x => ({ ...x, sub: [sentence(x.text, x.href)] })).concat(held).map(x => ({
+    key: ['stuck ' + x.w.kind + ' ' + x.name.textContent, x.text], name: x.name, end: waitSince(x.w), cls: 'mf-stuck', sub: x.sub,
+  }));
+  // Until the board has been built once, mf knows the queue's part only and claims no more.
+  if (!rows.length && !q.branches) return null;
+  // A rebuild that failed leaves the last copy: said, with since when (mf-pg06.8).
+  const old = q.stale_since ? el('p', oldWords(q.stale_since), 'mf-line') : null;
+  if (!rows.length) return old || (quiet(q) ? el('p', 'Nothing is stuck.', 'mf-line') : null);
+  const box = el('section', null, 'mf-section');
+  box.append(mfHead('Why isn\'t this moving?', rows.length));
+  if (old) box.append(old);
+  box.append(mfList(rows.slice(0, STUCK_SHOWN)));
+  if (rows.length > STUCK_SHOWN) {
+    const more = el('details', null, 'mf-more'); more.open = moreOpen;
+    more.addEventListener('toggle', () => { moreOpen = more.open; });
+    more.append(el('summary', (rows.length - STUCK_SHOWN) + ' more'), mfList(rows.slice(STUCK_SHOWN)));
+    box.append(more);
+  }
+  return box;
+}
+let moreOpen = false;
 const nav = document.getElementById('nav');
 const here = link('/ui/queue', 'Queue'); here.setAttribute('aria-current', 'page');
 nav.append(link('/ui/needs', 'What needs you'), here, link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/ci', 'CI'), link('/ui/packages', 'Packages'));
@@ -435,76 +463,92 @@ async function drawRepos() {
     const n = ((byRepo.get(r)?.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).length;
     return { name: link('/ui/queue/' + encodeURIComponent(r), r), end: n + (n === 1 ? ' branch' : ' branches') };
   });
-  document.getElementById('sub').textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
+  const sub = document.getElementById('sub');
+  sub.textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.'); sub.hidden = false;
   document.getElementById('body').replaceChildren(mfSection('Repos', rows));
 }
 async function drawQueue() {
   document.getElementById('h').textContent = 'Queue: ' + repo;
   const q = await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue');
-  const id = ++drawn;
   const live = ((q.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
   const out = [];
-  // The merge queue as blocks (mf-jvr): the batch under test, its candidates' runs and each
-  // job's state and time, a failed batch's bisection, then what waits for the next batch.
+  // What is tested now and since when, then what waits (mf-jvr, mf-vkss; Oval, 2026-12-24: each
+  // thing said once). The repo is in the title, so not in the headings; the sections have counts.
   const block = q.batch && q.batch.batch ? q.batch : null;
+  const runHref = e => '/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(e.ref)) + (e.candidate ? '?sha=' + e.candidate : '');
   if (!live.length) {
-    out.push(mfSection('Merge queue: ' + repo, []));
+    out.push(el('p', 'Nothing in the queue.', 'none'));
   } else if (!block) {
-    out.push(mfSection('Merge queue: ' + repo, live.map(b => ({
+    out.push(mfSection('In the queue', live.map(b => ({
       key: keyOf(b), id: '#' + b.merge_queue.place, name: branchLink(b),
-      end: state(b.merge_queue.state), sub: [issueCell(b), ciOf(b)],
+      end: state(b.merge_queue.state), sub: [issueOf(b), ciOf(b)],
     }))));
   } else {
     const byRef = new Map(live.map(b => [b.ref, b]));
-    // Which branches the run going now includes (Alex, 2026-12-12: the state column didn't make
-    // clear what was actually being run): one run at a time tests the batch's first k branches, so
-    // each row says whether it is in that run, cleared by an earlier passing one, or not in it.
-    const first = block.batch.length ? block.batch[0].place : 1;
-    const span = e => e.place === first ? '#' + e.place + ' alone' : '#' + first + '-#' + e.place;
-    const nowAt = block.testing ? block.batch.findIndex(e => e.ref === block.testing.ref) : -1;
-    const now = nowAt >= 0 ? block.batch[nowAt] : null;
-    const cleared = block.batch.reduce((k, e, i) => /^(passed|pass)$/.test(e.state || '') ? i : k, -1);
-    const inRun = i => now && i <= nowAt;
-    const rowState = (e, i) => {
-      if (inRun(i)) return el('span', now.run != null ? 'in run ' + now.run + ', running now' : 'in the next run, waiting for a CI slot', 's running');
-      if (i <= cleared) return el('span', 'cleared: passed in run ' + block.batch[cleared].run, 's pass');
-      return el('span', 'not in the current run', 's waiting');
-    };
-    const rows = block.batch.filter(e => byRef.has(e.ref)).map((e, i) => {
-      const b = byRef.get(e.ref);
-      return { key: keyOf(b), id: '#' + e.place, name: branchLink(b), sub: [issueCell(b)], end: rowState(e, i) };
-    });
-    const box = mfSection('Batch under test: ' + repo, rows);
-    // The batch's runs, newest first: what each tested and how it ended; the one going now with its jobs.
-    const runs = block.batch.filter(e => e.run != null).sort((a, b) => b.run - a.run).map(e => ({
-      id: link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(e.ref)) + (e.candidate ? '?sha=' + e.candidate : ''), 'run ' + e.run),
-      name: el('span', span(e)), end: state(e.state), sub: [now && e.ref === now.ref ? jobsOf(e) : ''],
-    }));
-    if (runs.length) box.append(mfSection('Runs of this batch', runs, { level: 'h3' }));
-    const line = el('p', batchLine(block), 'ma-meta-line');
-    box.querySelector('.ma-section-head').after(line);
-    // Just queued, before the first step built a candidate: only the next batch is there yet.
-    if (block.batch.length) out.push(box);
+    // Just queued, before the first step built a candidate (mf-7sx1): branches wait and none is
+    // under test, so there is nothing to draw as tested, only what waits.
+    if (block.batch.length) {
+      const first = block.batch[0].place;
+      const span = e => e.place === first ? '#' + e.place + ' alone' : '#' + first + '-#' + e.place;
+      // The runs going now, each one line: "Run 10234, since 12:19 (8 min)", the run its link,
+      // since its first job started; then its jobs, each its own row.
+      const going = block.batch.filter(e => e.run != null && !final(e.state)).sort((a, b) => b.place - a.place);
+      const said = [];
+      // Held over main, nothing is dropped and no next run is coming: the hold says it, above.
+      const held = (q.waits || []).some(w => w.kind === 'main');
+      const sentence = held ? '' : batchLine(block);
+      if (sentence) said.push(el('p', sentence, 'mf-line'));
+      for (const e of going) {
+        const since = (e.jobs || []).map(j => Date.parse(j.started || '')).filter(t => t > 0).sort((a, b) => a - b)[0];
+        const p = el('p', null, 'mf-line');
+        p.append(link(runHref(e), 'Run ' + e.run), block.bisect ? ', testing ' + span(e) : '', since ? ', since ' + clock(since / 1000) + ' (' + took((Date.now() - since) / 1000) + ')' : '');
+        said.push(p);
+        const waits = ((q.branches || []).find(b => b.ref === e.ref) || {}).waits || [];
+        if ((e.jobs || []).length) said.push(mfList(e.jobs.map(j => jobRow(j, waits.find(w => w.job === j.job)))));
+      }
+      if (!going.length && !held) said.push(el('p', 'The next run waits for a CI slot.', 'mf-line'));
+      // The branches as plain rows: one run tests the batch's first k branches, so a branch in the
+      // run going now needs no state. Only one that differs says how: cleared by an earlier run's
+      // pass, or not in this run (Alex, 2026-12-12: what is actually being run).
+      const top = going.length ? block.batch.findIndex(e => e.ref === going[0].ref) : block.batch.length - 1;
+      const cleared = block.batch.reduce((k, e, i) => /^(passed|pass)$/.test(e.state || '') ? i : k, -1);
+      const rowState = i => i <= cleared ? el('span', 'cleared, passed in run ' + block.batch[cleared].run, 's pass')
+        : i > top ? el('span', 'not in this run', 's waiting') : '';
+      const rows = block.batch.map((e, i) => [e, i]).filter(([e]) => byRef.has(e.ref)).map(([e, i]) => {
+        const b = byRef.get(e.ref);
+        const end = rowState(i);
+        return { key: keyOf(b), id: '#' + e.place, name: branchLink(b), sub: [issueOf(b)], end, cls: end ? '' : 'mf-plain' };
+      });
+      const box = el('section', null, 'mf-section');
+      box.append(mfHead(held && !going.length ? 'In the queue' : 'Testing now', rows.length), ...said, mfList(rows));
+      // A failed batch's search: its runs, newest first, each with what it tested and how it ended.
+      if (block.bisect) {
+        // Those that ended: the one still going is the run's own line above.
+        const runs = block.batch.filter(e => e.run != null && final(e.state)).sort((a, b) => b.run - a.run).map(e => {
+          const n = el('span'); n.append(link(runHref(e), 'Run ' + e.run), ' tested ' + span(e));
+          return { name: n, end: state(e.state) };
+        });
+        if (runs.length) box.append(mfSection('The search', runs, { level: 'h3' }));
+      }
+      out.push(box);
+    }
     if (block.next.length) {
       const next = block.next.filter(e => byRef.has(e.ref)).map(e => {
         const b = byRef.get(e.ref);
-        return { key: keyOf(b), id: '#' + e.place, name: branchLink(b), sub: [issueCell(b)], end: state('waiting') };
+        return { key: keyOf(b), id: '#' + e.place, name: branchLink(b), sub: [issueOf(b)], cls: 'mf-plain' };
       });
-      out.push(mfSection('Waiting for the next batch: ' + repo, next));
+      out.push(mfSection('Waiting', next));
     }
   }
-  // An owner's pause (mf-zy1d): said first, with who and why.
-  const paused = q.paused ? ' Paused by ' + q.paused.by + ': ' + q.paused.why : '';
-  document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch in the merge queue.' : ' branches in the merge queue.') + paused;
+  const stuck = stuckSection(q);
+  if (stuck) out.unshift(stuck);
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
-  // The drain line is the slow answer: asked for beside the queue, filled in when it comes.
-  get('/api/ci/drain').then(d => drainLine(d, id)).catch(() => {});
 }
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
 const draw = () => repo ? drawQueue() : drawRepos();
-const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say('Couldn\'t load the queue: ' + e.message + '. This page tries again every 10 seconds.')).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 tick();
 </script>"#;
@@ -513,7 +557,7 @@ tick();
 
 /// `GET /ui/branches` and `/ui/branches/<repo>` (mf-gs3): the branches not in a merge queue. A
 /// branch waiting for CI, one whose review was asked for, and one whose CI passed that nobody has
-/// queued (their agent runs `mf merge --queue <branch>`, or deletes them). Each state has its shape.
+/// queued. Each state has its shape.
 pub fn branches_page() -> String {
     let page = PAGE_HEAD.to_string() + r#"<nav id="nav"><!--mf-logo--></nav><h1 id="h">Branches</h1><p id="sub"></p><div id="body"></div><div id="out"></div>
 <script>
@@ -560,43 +604,73 @@ async function drawBranches() {
   document.getElementById('h').textContent = 'Branches: ' + repo;
   const queue = await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1');
   const live = queue.filter(b => !/^refs\/heads\/__dolt_/.test(b.ref) && !b.merge_queue);
-  const ci = live.filter(b => b.waiting_on === 'ci').sort((a, b) => a.repo.localeCompare(b.repo));
-  // A request stands for the branch until a verdict answers it (mf-a2w), oldest request first.
-  const review = live.filter(b => b.waiting_on === 'review' || b.requested).sort((a, b) => (a.requested_at || '').localeCompare(b.requested_at || ''));
-  const green = live.filter(b => b.waiting_on === 'merge');
-  const agent = live.filter(b => b.waiting_on === 'agent').length;
-  const pending = live.filter(b => b.waiting_on === 'pending').length;
+  // Queued when green and green already, a passkey holds it: its CI is over (mf-pg06.8).
+  const passed = b => b.waiting_on === 'ci' && b.ci === 'pass' && (b.waits || []).some(w => w.kind === 'passkey');
+  // A request stands for the branch until a verdict answers it (mf-a2w), oldest request first:
+  // requested_at is set only while unanswered, requested for any request on the head.
+  const review = live.filter(b => b.waiting_on === 'review' || b.requested_at).sort((a, b) => (a.requested_at || '').localeCompare(b.requested_at || ''));
+  // One row a branch (mf-pg06.8): one asked for review is listed there and nowhere else.
+  const others = live.filter(b => !review.includes(b));
+  const ci = others.filter(b => b.waiting_on === 'ci' && !passed(b)).sort((a, b) => a.repo.localeCompare(b.repo));
+  const green = others.filter(b => b.waiting_on === 'merge' || passed(b));
+  const agent = others.filter(b => b.waiting_on === 'agent').length;
+  const pending = others.filter(b => b.waiting_on === 'pending').length;
   const out = [];
-  // The server's reason says "queues when green" or "needs a passkey" when that is what waits.
-  const whyCell = b => b.why ? el('span', b.why, 'when') : '';
-  const greenEnd = b => {
-    const span = el('span', 'ready to merge', 's pass');
-    if (b.why === 'needs a passkey') span.textContent = 'needs a passkey';
+  // The server's reason says "queues when green" or "needs a passkey" when that is what waits;
+  // its "green" is its own word, never shown (mf-pg06.8).
+  const word = b => (b.why || '').replace(/^green[:,] /, '');
+  const whyCell = b => b.why ? el('span', word(b), 'when') : '';
+  // What it waits for, in the server's sentences (mf-pg06.8), where there is one, each a line.
+  const waitCell = b => {
+    if (!b.waits || !b.waits.length) return [whyCell(b)];
+    return b.waits.map(w => {
+      const s = el('span', [w.text, w.since ? 'For ' + took(Math.max(0, (Date.now() - Date.parse(w.since)) / 1000)) + '.' : ''].filter(Boolean).join(' '), 'mf-said');
+      // A run that isn't the branch's own (a dropped candidate's): its link.
+      if (w.commit) s.append(' ', link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)) + '?sha=' + w.commit, 'Run ' + w.run));
+      return s;
+    });
+  };
+  // What the queue did with it, or what holds it, over what else its state says (mf-pg06.8).
+  const has = (b, kind) => (b.waits || []).some(w => w.kind === kind);
+  const held = b => has(b, 'dropped') ? el('span', 'dropped', 's fail') : has(b, 'threads') ? el('span', 'threads open', 's open') : null;
+  const ready = b => b.why === 'needs a passkey' || has(b, 'passkey') ? el('span', 'needs a passkey', 's open') : el('span', 'ready to merge', 's pass');
+  // The sentence says who and since when; the state beside it is only its word.
+  const stateCell = b => {
+    const over = held(b) || (b.waiting_on === 'merge' ? ready(b) : null);
+    if (over) return over;
+    const why = word(b) || 'review requested';
+    const said = has(b, 'passkey') ? 'needs a passkey' : why.replace(/ \(asked by .*$/, '').replace(/^(review requested) .*$/, '$1');
+    const span = el('span', said, 's open');
+    if (said !== why) span.title = why;
     return span;
   };
+  const greenEnd = b => held(b) || ready(b);
   out.push(mfSection('Waiting for CI', ci.map(b => ({
     key: [b.repo + ' ' + b.ref, (b.ci || '') + ' ' + (b.threads_open || 0)],
-    name: branchLink(b), end: status(b.ci, b.warning_count), sub: [issueCell(b), whyCell(b), timing(b)],
+    name: branchLink(b), end: status(b.ci, b.warning_count), sub: [issueCell(b), ...waitCell(b), timing(b)],
   }))));
   out.push(mfSection('Review requested', review.map(b => ({
     key: [b.repo + ' ' + b.ref, (b.why || '') + ' ' + (b.threads_open || 0)],
-    name: branchLink(b), end: el('span', b.why || 'review requested', 's open'), sub: [issueCell(b)],
+    name: branchLink(b), end: stateCell(b), sub: [issueCell(b), ...((b.waits || []).length ? waitCell(b) : []), b.waiting_on === 'ci' && !passed(b) ? timing(b) : ''],
   }))));
   const greenBox = mfSection('CI passed, not queued', green.map(b => ({
     key: [b.repo + ' ' + b.ref, 'ready to merge ' + (b.threads_open || 0)],
-    name: branchLink(b), end: greenEnd(b), sub: [issueCell(b), whyCell(b)],
+    name: branchLink(b), end: greenEnd(b), sub: [issueCell(b), ...waitCell(b)],
   })));
-  const note = el('p', 'Branches whose CI passed that nobody has queued. Their agent runs mf merge --queue <branch>, or deletes them.', 'dim');
+  const note = el('p', 'CI passed, and not in a queue.', 'dim');
   greenBox.querySelector('.ma-section-head').after(note);
   out.push(greenBox);
   document.getElementById('sub').textContent = live.length + (live.length === 1 ? ' branch' : ' branches') + ' not in a merge queue: ' + ci.length + ' waiting for CI, ' + review.length + ' with review requested, ' + green.length + ' with CI passed; ' + agent + ' other branches wait on their agent' + (pending ? '; ' + pending + ' being worked out against main.' : '.');
+  // A rebuild that failed leaves the last copy: said, with since when (mf-pg06.8).
+  const stale = queue.find(b => b.stale_since);
+  if (stale) out.unshift(el('p', oldWords(stale.stale_since), 'dim'));
   document.getElementById('body').replaceChildren(...out);
   settle(document.getElementById('body'));
 }
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
 const draw = () => repo ? drawBranches() : drawRepos();
-const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say(e.message)).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say('Couldn\'t load the branches: ' + e.message + '. This page tries again every 10 seconds.')).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 tick();
 </script>"#;
@@ -965,14 +1039,13 @@ mod tests {
         assert!(!page.contains("el('span', took(j.duration_s), 'when')"), "the job table never shows one combined total");
         let branches = super::branches_page();
         assert!(branches.contains("ci_running_since"), "a waiting branch's timing starts with the job box");
-        // mf-30k: the sub line says which nodes CI is kept off, from the drain's own words.
+        // mf-vkss: the avoided nodes (mf-30k), the warm bases (mf-sa6t) and the list of jobs waiting
+        // for a box (mf-8h24) left the queue page; a wait for a box is a sentence the server writes
+        // (mf-pg06.8), never wicket's raw text.
         let queue = super::queue_page();
-        assert!(queue.contains("drain.nodes_text"), "the queue's sub line shows the avoided nodes");
-        assert!(queue.contains("drain.warm_text"), "the queue page warns of a warm base over 4 GiB (mf-sa6t)");
-        // mf-8h24: the waiting list is one job a line, in mf's words, never wicket's raw text.
-        assert!(queue.contains("j.needs") && queue.contains("'; ' + j.refused"), "each waiting job says what it needs and why");
-        assert!(!queue.contains("refused_raw"), "wicket's raw text isn't shown");
-        assert!(!queue.contains("j.refused.slice("), "no cut-off refusal");
+        for gone in ["nodes_text", "warm_text", "warm_sizes", "refused_raw", "j.refused.slice("] {
+            assert!(!queue.contains(gone), "{gone} left the queue page");
+        }
     }
 
     #[test]
@@ -1032,15 +1105,15 @@ mod tests {
         let page = super::queue_page();
         // A failed batch's search reads as its steps (Alex, 2026-12-12), and an issue links only
         // to an http(s) address.
-        assert!(page.contains("' failed').join(', ')") && page.contains("'now testing '"), "the search's steps");
+        assert!(page.contains("mf is finding which branch broke it.") && page.contains("', testing ' + span(e)"), "what a failed batch's search tests now");
         assert!(page.contains("/^https?:\\/\\//i.test(b.issue_url)"), "only http(s) issue links");
         assert!(page.contains("block.batch"), "the batch under test is one block, in order");
-        assert!(page.contains("jobsOf(e)") && page.contains("j.state"), "each job's state and time");
+        assert!(page.contains("jobRow(j, waits.find(w => w.job === j.job))") && page.contains("j.state + (t ? ', ' + t.replace("), "each job its own row, with its state and time");
         assert!(page.contains("batchLine(block)"), "the batch's one line: what is tested, and a failed batch's search");
-        assert!(page.contains("bl.batch_size") && page.contains("' branches per run.'") && page.contains("merges ' + (e.place"), "the line lists the runs in flight with what each tests and what its pass merges, and the repo's adaptive size (mf-dd7, mf-49m)");
+        assert!(!page.contains("' branches per run.'"), "mf's batch size is its inside, not the reader's (Oval, 2026-12-24)");
         assert!(page.contains("block.next"), "the branches waiting for the next batch");
         assert!(page.contains("waiting up to"), "the batch line says when it lingers for a due branch (mf-wbi.5)");
-        assert!(page.contains("state(e.state)") && page.contains("stateWord"), "each branch's own state, short and with a shape");
+        assert!(page.contains("state(e.state)") && page.contains("stateWord"), "each search run's own state, short and with a shape");
         assert!(!page.contains("'s candidate") && !page.contains("Bisecting") && !page.contains("'candidate'"), "words about the batch, not commits or candidates");
         assert!(page.contains("?sha="), "its run linked");
     }
@@ -1055,14 +1128,12 @@ mod tests {
             assert!(!page.contains(gone), "{gone} left the queue page: {page}");
         }
         assert_eq!(page.matches("batchLine(block)").count(), 1, "the batch line is drawn once, above the table");
-        assert!(page.contains("box.querySelector('.ma-section-head').after(line)"), "above the list, not in a row");
-        assert!(page.contains("mfSection('Batch under test: ' + repo, rows)"), "the section adds the count, once");
-        assert!(!page.contains("block.batch.length + ')'"), "the title doesn't add the count a second time");
-        assert!(page.contains("rowState(e, i)") && page.contains("id: '#' + e.place"), "short records only");
-        // Alex, 2026-12-12: what is actually being run. Each row says whether the run going now
-        // includes it; the batch's runs are listed apart, each with what it tested and its result.
-        assert!(page.contains("', running now'") && page.contains("'not in the current run'") && page.contains("'cleared: passed in run '"), "each row: in the run now, cleared, or not in it");
-        assert!(page.contains("mfSection('Runs of this batch', runs, { level: 'h3' })") && page.contains("'run ' + e.run"), "the batch's runs, apart");
+        assert!(page.contains("'Testing now', rows.length), ...said, mfList(rows))"), "the lines above the rows, the count once");
+        assert!(page.contains("rowState(i)") && page.contains("id: '#' + e.place"), "short records only");
+        // Alex, 2026-12-12: what is actually being run; Oval, 2026-12-24: said once. A row in the
+        // run going now has no state; only one cleared or not in it says so.
+        assert!(page.contains("'not in this run'") && page.contains("'cleared, passed in run '") && !page.contains("running now"), "a row's state only where it differs");
+        assert!(page.contains("if (block.bisect)") && page.contains("mfSection('The search', runs, { level: 'h3' })"), "the runs apart only for a failed batch's search");
     }
 
     #[test]
@@ -1081,7 +1152,7 @@ mod tests {
     fn the_queue_page_heads_what_waits_behind_the_batch_waiting_for_the_next_batch() {
         // mf-gs3 (f): the next batch is everything queued behind the batch under test.
         let page = super::queue_page();
-        assert!(page.contains("mfSection('Waiting for the next batch: ' + repo, next)"), "{page}");
+        assert!(page.contains("mfSection('Waiting', next)"), "the repo is in the title (Oval, 2026-12-24): {page}");
         assert!(!page.contains("mfSection('Next batch:"), "not just 'Next batch'");
     }
 
@@ -1095,11 +1166,10 @@ mod tests {
         assert!(page.contains("await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1')"), "one repo asks for its branches");
         assert!(page.contains("mfSection('Waiting for CI'") && page.contains("mfSection('Review requested'"));
         assert!(page.contains("mfSection('CI passed, not queued'"), "green, not queued is headed as asked");
-        assert!(page.contains("Branches whose CI passed that nobody has queued."), "what it is");
-        assert!(page.contains("mf merge --queue <branch>, or deletes them."), "what to do");
+        assert!(page.contains("CI passed, and not in a queue."), "what it is");
         assert!(page.contains("el('span', 'ready to merge', 's pass')"), "plain words, with the passed shape");
         assert!(!page.contains("green: ready to merge"), "not the queue answer's internal words");
-        assert!(page.contains("const stateWord") || page.contains("el('span', b.why || 'review requested', 's open')"), "states have the page's shapes");
+        assert!(page.contains("el('span', said, 's open')"), "states have the page's shapes");
     }
 
     #[test]
@@ -1121,21 +1191,12 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_page_says_what_each_waiting_job_reserves_beside_its_size() {
-        // mf-xpgf: "8g/4 cpus, reserves 3.1g/0.25"; a job with none says it reserves its limit.
+    fn the_queue_page_draws_from_one_answer() {
+        // mf-jvr: the page waited for /api/ci/drain (0.9-4 s) before drawing. What holds the queue
+        // is now in its own answer (mf-pg06.8).
         let page = super::queue_page();
-        assert!(page.contains("(j.needs || j.size) + (j.reserve && j.reserve.text ? ', ' + j.reserve.text : '')"), "the reservation follows the size on each waiting job's line");
-    }
-
-    #[test]
-    fn the_queue_page_draws_the_queue_before_the_drain_line_answers() {
-        // mf-jvr: /api/queue?known=1 answers in 0.04 s, /api/ci/drain took 0.9-4 s, and the page
-        // waited for both before drawing anything.
-        let page = super::queue_page();
-        assert!(!page.contains("Promise.all([get('/api/repos/'"), "one repo's queue waits for nothing else");
+        assert!(!page.contains("Promise.all([get('/api/repos/'") && !page.contains("/api/ci/drain"), "one repo's queue waits for nothing else");
         assert!(page.contains("const q = await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue');"), "drawn from its own merge queue answer");
-        assert!(page.contains("get('/api/ci/drain').then(d => drainLine(d, id))"), "the drain line fills in when its answer comes");
-        assert!(page.contains("id !== drawn"), "a late drain answer doesn't draw into a newer page");
     }
 
     #[test]
@@ -1156,6 +1217,477 @@ mod tests {
             assert!(page.contains("copyIds()"), "ma-id buttons copy");
         }
         assert!(crate::passkeys::enrol_page().contains("class=\"ma-form\""), "the enrol form is on ma's subgrid");
+    }
+
+    /// A small DOM for running a page's own scripts in node (mf-7sx1): elements with children,
+    /// text, classes, dataset and the few queries the pages use; `fetch` answers from `ANSWERS`.
+    /// After the page's first draw it prints `#body`'s and `#sub`'s text and `#out`'s (its error).
+    const FAKE_DOM: &str = r#"
+class Node {}
+class El extends Node {
+  constructor(tag) { super(); this.tag = tag; this.kids = []; this.className = ''; this.dataset = {}; this.style = {}; this.text = null; this.parent = null; }
+  get classList() { const e = this; return { add: c => { e.className = (e.className + ' ' + c).trim(); }, contains: c => e.className.split(' ').includes(c) }; }
+  set textContent(t) { this.kids = []; this.text = String(t); }
+  get textContent() { return (this.text || '') + this.kids.map((k, i) => (i && k.tag !== 'wbr' && this.kids[i - 1].tag !== 'wbr' ? ' ' : '') + k.textContent).join(''); }
+  append(...xs) { for (const x of xs) { const n = typeof x === 'string' ? new Text(x) : x; n.parent = this; this.kids.push(n); } }
+  replaceChildren(...xs) { this.kids = []; this.text = null; this.append(...xs); }
+  after(x) { const k = this.parent.kids; x.parent = this.parent; k.splice(k.indexOf(this) + 1, 0, x); }
+  setAttribute(k, v) { this[k] = v; }
+  addEventListener() {}
+  all() { return this.kids.flatMap(k => k instanceof El ? [k, ...k.all()] : []); }
+  querySelector(q) { return this.querySelectorAll(q)[0] || null; }
+  querySelectorAll(q) {
+    if (q === '[data-key]') return this.all().filter(e => e.dataset.key !== undefined);
+    if (q.startsWith('.')) return this.all().filter(e => e.className.split(' ').includes(q.slice(1)));
+    throw new Error('the fake DOM has no query ' + q);
+  }
+}
+class Text extends Node { constructor(t) { super(); this.t = t; } get textContent() { return this.t; } }
+// The drawn page as HTML (mf-vkss), for a snapshot someone can open in a browser.
+const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+El.prototype.inner = function () { return (this.text != null ? esc(this.text) : '') + this.kids.map(k => k instanceof El ? k.html() : esc(k.t)).join(''); };
+El.prototype.html = function () {
+  const a = [this.className && 'class="' + esc(this.className) + '"', ...Object.entries(this.dataset).map(([k, v]) => 'data-' + k + '="' + esc(v) + '"'),
+    ...['href', 'title', 'aria-current'].filter(k => this[k] != null).map(k => k + '="' + esc(this[k]) + '"'), this.hidden && 'hidden'].filter(Boolean);
+  return '<' + this.tag + (a.length ? ' ' + a.join(' ') : '') + '>' + this.inner() + '</' + this.tag + '>';
+};
+const byId = new Map();
+globalThis.Node = Node;
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.sessionStorage = { getItem: () => null, setItem: () => {} };
+globalThis.navigator = {};
+globalThis.location = { pathname: PATH, href: PATH };
+globalThis.document = {
+  visibilityState: 'visible',
+  getElementById: id => { if (!byId.has(id)) byId.set(id, new El('div')); return byId.get(id); },
+  createElement: t => new El(t),
+  createTextNode: t => new Text(t),
+  addEventListener: () => {},
+};
+globalThis.fetch = async path => {
+  const a = ANSWERS[path.split('?')[0]];
+  return a === undefined ? { ok: false, status: 404, json: async () => ({ error: 'no ' + path }) } : { ok: true, status: 200, json: async () => a };
+};
+const later = globalThis.setTimeout;
+globalThis.setTimeout = (f, ms) => ms ? 0 : later(f, 0);
+process.on('unhandledRejection', e => { console.log('UNHANDLED ' + e); });
+later(() => {
+  const text = id => document.getElementById(id).textContent.replace(/\s+/g, ' ').trim();
+  const html = Object.fromEntries([...byId].map(([k, e]) => [k, { inner: e.inner(), hidden: !!e.hidden }]));
+  console.log(JSON.stringify({ body: text('body'), sub: text('sub'), out: text('out'), html }));
+}, 200);
+"#;
+
+    /// Runs `page`'s scripts in node on FAKE_DOM at `path`, with `answers` for its API calls.
+    fn run_page(page: &str, path: &str, answers: serde_json::Value) -> serde_json::Value {
+        let mut js = format!("const PATH = {};\nconst ANSWERS = {answers};\n{FAKE_DOM}\n", serde_json::json!(path));
+        for part in page.split("<script>").skip(1) {
+            js.push_str(part.split("</script>").next().unwrap());
+            js.push('\n');
+        }
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("page.js");
+        std::fs::write(&f, js).unwrap();
+        let o = std::process::Command::new("node").env("TZ", "UTC").arg(&f).output().expect("node runs the page's scripts (it is in mf's CI image)");
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "node: {}\n{out}", String::from_utf8_lossy(&o.stderr));
+        let last = out.lines().last().unwrap_or_default();
+        assert!(!out.contains("UNHANDLED"), "{out}");
+        serde_json::from_str(last).unwrap_or_else(|e| panic!("{e}: {out}"))
+    }
+
+    #[test]
+    fn the_queue_page_with_branches_waiting_and_none_under_test_draws_them_without_an_error() {
+        // mf-7sx1: just queued, before the first step built a candidate, the batch is empty and
+        // the branch waits for the next one: batchLine read the empty batch's last place and threw,
+        // and the page drew nothing.
+        let b = serde_json::json!({ "repo": "microforge", "ref": "refs/heads/agent/mf-1-x", "issue": "mf-1", "ci": "pass", "merge_queue": { "place": 1, "state": "waiting" } });
+        let q = serde_json::json!({
+            "places": [b],
+            "batch": { "batch": [], "next": [{ "ref": "refs/heads/agent/mf-1-x", "place": 1 }], "batch_size": 4 },
+            "waits": [{ "kind": "paused", "text": "The queue is paused by alex: a deploy. An owner resumes it.", "listed": true }],
+        });
+        let got = run_page(&super::queue_page(), "/ui/queue/microforge", serde_json::json!({ "/api/repos/microforge/merge-queue": q, "/api/ci/drain": {} }));
+        let (body, sub, out) = (got["body"].as_str().unwrap(), got["sub"].as_str().unwrap(), got["out"].as_str().unwrap());
+        assert_eq!(out, "", "no error: {got}");
+        assert!(body.contains("The queue is paused by alex: a deploy."), "the pause, at the top: {got}");
+        assert!(body.contains("Waiting 1 #1 agent/mf-1-x"), "the waiting branch, with no state and no issue its name says: {got}");
+        assert!(!body.contains("Testing now") && !body.contains("waiting"), "nothing under test: {got}");
+        assert!(sub.is_empty() && super::queue_page().contains("<p id=\"sub\" hidden></p>"), "the sections have the counts: {got}");
+        snapshot("waiting-only", &super::queue_page(), &got);
+    }
+
+    /// The finished page as one self-contained HTML file (mf-vkss), for someone with a browser to
+    /// look at or photograph: the drawn DOM in place of the page's empty elements, no scripts, and
+    /// ma's and mf's CSS with the fonts inlined. Only when MF_PAGE_SNAPSHOTS names a directory.
+    fn snapshot(name: &str, page: &str, got: &serde_json::Value) {
+        let Ok(dir) = std::env::var("MF_PAGE_SNAPSHOTS") else { return };
+        let mut html = page.to_string();
+        while let Some(i) = html.find("<script>") {
+            let j = html[i..].find("</script>").unwrap() + i + "</script>".len();
+            html.replace_range(i..j, "");
+        }
+        for (id, e) in got["html"].as_object().unwrap() {
+            let Some(at) = html.find(&format!(" id=\"{id}\"")) else { continue };
+            let tag: String = html[html[..at].rfind('<').unwrap() + 1..at].to_string();
+            let open = html[at..].find('>').unwrap() + at + 1;
+            let close = html[open..].find(&format!("</{tag}>")).unwrap() + open;
+            let inner = if id == "nav" { html[open..close].to_string() + e["inner"].as_str().unwrap() } else { e["inner"].as_str().unwrap().to_string() };
+            html.replace_range(open..close, &inner);
+            if !e["hidden"].as_bool().unwrap() {
+                html = html.replacen(&format!(" id=\"{id}\" hidden>"), &format!(" id=\"{id}\">"), 1);
+            }
+        }
+        let css = |path: &str| String::from_utf8(super::asset(path).unwrap().0.to_vec()).unwrap();
+        let font = |f: &str| format!("url(\"data:font/woff2;base64,{}\")", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, super::asset(&format!("ma/fonts/{f}")).unwrap().0));
+        let mut fonts = css("ma/styles/fonts.css");
+        for f in ["Fraunces.woff2", "Fraunces-Italic.woff2", "InstrumentSans.woff2"] {
+            fonts = fonts.replace(&format!("url(\"../fonts/{f}\")"), &font(f));
+        }
+        let ma = ["tokens", "base", "layout", "controls", "parts"].map(|f| css(&format!("ma/styles/{f}.css"))).join("\n");
+        for (link, with) in [("ma/ma.css", format!("@layer ma.tokens, ma.base, ma.layout, ma.controls, ma.parts, ma.rooms;\n{fonts}\n{ma}")), ("ma/styles/rooms.css", css("ma/styles/rooms.css")), ("mf.css", css("mf.css"))] {
+            let tag = format!("<link rel=\"stylesheet\" href=\"/ui/static/{link}\">");
+            assert_eq!(html.matches(&tag).count(), 1, "{tag}");
+            html = html.replace(&tag, &format!("<style>{with}</style>"));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join(format!("queue-{name}.html")), html).unwrap();
+    }
+
+    /// A queue answer for the page's tests (mf-vkss): `batch` under test (the last of them testing,
+    /// in run 10234 since `since`), `next` waiting, each "agent/<name>".
+    fn queue_answer(batch: &[&str], next: &[&str], since: &str) -> serde_json::Value {
+        let full = |n: &str| format!("refs/heads/agent/{n}");
+        let places: Vec<serde_json::Value> = batch.iter().chain(next).enumerate().map(|(i, n)| serde_json::json!({ "repo": "microforge", "ref": full(n), "issue": format!("mf-{}", i + 1), "ci": "pass", "threads_open": if n.len() > 40 { 2 } else { 0 }, "merge_queue": { "place": i + 1, "state": if i < batch.len() { "testing" } else { "waiting" } } })).collect();
+        let k = batch.len();
+        let in_batch: Vec<serde_json::Value> = batch.iter().enumerate().map(|(i, n)| {
+            let testing = i + 1 == k;
+            serde_json::json!({ "place": i + 1, "ref": full(n), "candidate": format!("{:040}", i + 1), "ci": null, "run": if testing { serde_json::json!(10234) } else { serde_json::json!(null) }, "state": if testing { "testing" } else { "in the batch" },
+                "jobs": if testing { serde_json::json!([{ "job": "ci/test", "state": "running", "started": since, "box_started": since }, { "job": "ci/clippy", "state": "passed", "duration_s": 212 }]) } else { serde_json::json!([]) }, "why": "" })
+        }).collect();
+        let next: Vec<serde_json::Value> = next.iter().enumerate().map(|(i, n)| serde_json::json!({ "place": k + i + 1, "ref": full(n) })).collect();
+        let testing = (k > 0).then(|| serde_json::json!({ "place": k, "ref": full(batch[k - 1]), "candidate": format!("{k:040}"), "half": null, "state": "testing" }));
+        serde_json::json!({ "places": places, "batch": { "batch": in_batch, "batch_size": 4, "testing": testing, "bisect": null, "suspect": null, "next": next } })
+    }
+
+    /// The drain's answer as the queue page reads it, with the warm-base figures it no longer shows.
+    fn drain_answer(extra: serde_json::Value) -> serde_json::Value {
+        let mut d = serde_json::json!({ "draining": false, "running": [], "turn": null, "before_turn": 0, "waiting": [], "nodes_text": "CI avoids n2 (3 boxes died there)", "warm_sizes": "wicket tests/tests: 7.9 GB", "warm_text": "a warm base over 4 GiB" });
+        d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        d
+    }
+
+    fn queue_case(name: &str, q: serde_json::Value, d: serde_json::Value) -> serde_json::Value {
+        let page = super::queue_page();
+        let got = run_page(&page, "/ui/queue/microforge", serde_json::json!({ "/api/repos/microforge/merge-queue": q, "/api/ci/drain": d }));
+        assert_eq!(got["out"], "", "no error: {got}");
+        for gone in ["Warm", "warm", "7.9 GB", "CI avoids"] {
+            assert!(!got.to_string().contains(gone), "{gone} left the queue page (mf-vkss): {got}");
+        }
+        snapshot(name, &page, &got);
+        got
+    }
+
+    #[test]
+    fn the_queue_page_says_what_is_tested_since_when_what_waits_and_nothing_held_up_when_nothing_is() {
+        // mf-vkss (Alex, 2026-12-24): top to bottom, what is tested now and since when, what waits,
+        // and only if something is held up one short line why. No warm-base lines.
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let at = chrono::DateTime::parse_from_rfc3339(&since).unwrap().format("%H:%M").to_string();
+        let got = queue_case("batch-under-test", queue_answer(&["mf-1-a", "mf-2-b"], &["mf-3-c"], &since), drain_answer(serde_json::json!({})));
+        let body = got["body"].as_str().unwrap();
+        // Oval, 2026-12-24: one section, its run once with since when, each job its own row, and
+        // the branches in that run with no state of their own; the repo only in the title.
+        let want = format!("Testing now 2 Run 10234 , since {at} (8 min) ci/test running, 8 min ci/clippy passed, 4 min #1 agent/mf-1-a #2 agent/mf-2-b Waiting 1 #3 agent/mf-3-c");
+        assert_eq!(body, want, "{got}");
+        let html = got["html"]["body"]["inner"].as_str().unwrap();
+        assert!(html.contains("<a href=\"/ui/ci/microforge/agent/mf-2-b?sha=0000000000000000000000000000000000000002\">Run 10234</a>"), "the run is the link: {html}");
+        assert!(html.contains("class=\"mf-section\"") && !html.contains("ma-list-sub"), "no issue its branch's name says: {html}");
+        assert_eq!(got["sub"], "", "the sections have the counts");
+    }
+
+    fn waited(kind: &str, text: &str, min_ago: i64, listed: bool) -> serde_json::Value {
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(min_ago)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        serde_json::json!({ "kind": kind, "text": text, "since": since, "listed": listed })
+    }
+
+    fn stuck_on(q: serde_json::Value, waits: serde_json::Value, branches: serde_json::Value, name: &str) -> serde_json::Value {
+        let mut q = q;
+        q.as_object_mut().unwrap().extend([("waits".to_string(), waits), ("branches".to_string(), branches)]);
+        queue_case(name, q, drain_answer(serde_json::json!({})))
+    }
+
+    #[test]
+    fn an_old_board_is_said_above_its_rows_with_its_day_and_a_drop_wears_its_triangle() {
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut q = queue_answer(&["mf-1-a"], &[], &since);
+        q["stale_since"] = "2020-03-04T10:00:00Z".into();
+        let branches = serde_json::json!([{ "ref": "refs/heads/agent/mf-6-f", "waits": [waited("dropped", "Dropped: it broke.", 30, true)] }]);
+        let got = stuck_on(q, serde_json::json!([]), branches, "old-board");
+        let body = got["body"].as_str().unwrap();
+        let old = body.find("it shows how things stood at").unwrap_or_else(|| panic!("{got}"));
+        assert!(old < body.find("agent/mf-6-f").unwrap() && body.contains(" on 4 Mar."), "{got}");
+        assert!(got["html"]["body"]["inner"].as_str().unwrap().contains("s fail"), "{got}");
+    }
+
+    #[test]
+    fn why_it_isnt_moving_names_nothing_of_a_repo_its_reader_cant_read() {
+        // mf-pg06.8: the line for boxes and the drain are every repo's; the sentences of one repo
+        // name no other. The API's answers, what `mf queue` prints of them and the page.
+        let f = crate::testfx::fx();
+        f.forge.repo_create(&f.owner, "hush").unwrap();
+        let hush = f.forge.repo("hush").unwrap();
+        let note = |bare: &std::path::Path, sha: &str, branch: &str| {
+            let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({ "status": "pass", "run": 1, "sha": sha, "ref": format!("refs/heads/{branch}"), "started": "2026-12-26T10:00:00Z", "log": "", "jobs": [] })).unwrap();
+            f.forge.write_ci_note(bare, &n).unwrap();
+        };
+        note(&f.bare, &f.commit("agent/seen", Some("main"), "seen"), "agent/seen");
+        // The other repo's branch is committed in the work tree and put in that repo only.
+        f.git(&["checkout", "-q", "-B", "agent/hush-branch", "main"]);
+        f.git(&["commit", "-q", "--allow-empty", "-m", "hush"]);
+        let fetched = crate::testfx::git_bounded(std::process::Command::new("git").arg("--git-dir").arg(&hush).args(["fetch", "-q"]).arg(f.d.path().join("w")).args(["main:refs/heads/main", "agent/hush-branch:refs/heads/agent/hush-branch"]));
+        assert!(fetched.status.success(), "{}", String::from_utf8_lossy(&fetched.stderr));
+        note(&hush, &f.git(&["rev-parse", "agent/hush-branch"]), "agent/hush-branch");
+        let secret = f.forge.root.add_token("alex", crate::config::Role::Agent, &crate::config::NewToken { agent: Some("reader".into()), ..Default::default() }).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("DELETE FROM grants WHERE principal = 'reader'", []).unwrap();
+        crate::grants::put(&c, &crate::grants::Grant { principal: "reader".into(), repo: "r".into(), role: crate::grants::GrantRole::Read, push: None, expires: None, created_by: "t".into(), created: String::new() }).unwrap();
+        let forge = crate::forge::Forge::new(f.forge.root.clone());
+        assert!(forge.queue_fresh(None).unwrap().to_string().contains("hush"), "the other repo has a row to leak");
+        let url = crate::server::serve_here(forge);
+        let get = |path: &str| -> serde_json::Value { serde_json::from_str(&ureq::get(&format!("{url}{path}")).set("Authorization", &format!("Bearer {secret}")).call().unwrap().into_string().unwrap()).unwrap() };
+        let (board, queues, view) = (get("/api/queue?all=1"), get("/api/merge-queue"), get("/api/repos/r/merge-queue"));
+        for answer in [&board, &queues, &view] {
+            assert!(answer.to_string().contains("Ready to merge; nobody has queued it."), "a sentence is there: {answer}");
+            assert!(!answer.to_string().contains("hush"), "{answer}");
+        }
+        let said = crate::client::queue::queue_by_issue(&board);
+        assert!(said.contains("Ready to merge; nobody has queued it.") && !said.contains("hush"), "{said}");
+        let page = run_page(&super::queue_page(), "/ui/queue/r", serde_json::json!({ "/api/repos/r/merge-queue": view }));
+        assert!(page["body"].as_str().unwrap().contains("Ready to merge; nobody has queued it."), "{page}");
+        assert!(!page.to_string().contains("hush"), "{page}");
+    }
+
+    #[test]
+    fn the_queue_page_starts_with_why_it_isnt_moving_the_longest_wait_first() {
+        // mf-pg06.8: the server's sentences at the top, the queue's first, then each held-up branch.
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let q = queue_answer(&["mf-1-a"], &["mf-2-b"], &since);
+        let held = waited("paused", "The queue is paused by oval: the stall fix first. An owner resumes it.", 9, true);
+        let branch = |n: &str, waits: serde_json::Value| serde_json::json!({ "ref": format!("refs/heads/agent/{n}"), "waits": waits });
+        let got = stuck_on(
+            q.clone(),
+            serde_json::json!([held]),
+            serde_json::json!([
+                branch("mf-2-b", serde_json::json!([held])),
+                branch("mf-6-f", serde_json::json!([waited("review", "Waits for a review; a reviewer's verdict moves it.", 30, true)])),
+                branch("mf-7-g", serde_json::json!([waited("passkey", "Waits for a passkey: approve it on What needs you.", 120, true)])),
+                branch("mf-8-h", serde_json::json!([waited("agent", "Waits for its agent: changes were requested.", 500, false)])),
+            ]),
+            "stuck",
+        );
+        let body = got["body"].as_str().unwrap();
+        assert!(body.starts_with("Why isn't this moving? 3 The queue 9 min The queue is paused by oval: the stall fix first. An owner resumes it. agent/mf-7-g 2.0 h Waits for a passkey"), "{got}");
+        assert!(body.find("agent/mf-7-g").unwrap() < body.find("agent/mf-6-f").unwrap(), "the longest wait first: {got}");
+        assert_eq!(body.matches("The queue is paused").count(), 1, "said once, not per queued branch: {got}");
+        assert!(!body.contains("changes were requested"), "its row's only: {got}");
+        // Nothing held up: one short line. A board not built yet claims nothing.
+        // One that waits behind the batch says nothing of being stuck; neither does one with a job
+        // still without its box.
+        let got = stuck_on(q.clone(), serde_json::json!([]), serde_json::json!([]), "behind-the-batch");
+        assert!(!got["body"].as_str().unwrap().contains("stuck"), "{got}");
+        let mut waiting = queue_answer(&["mf-1-a"], &[], &since);
+        waiting["batch"]["batch"][0]["jobs"][0]["state"] = "queued for room".into();
+        let got = stuck_on(waiting, serde_json::json!([]), serde_json::json!([]), "job-without-a-box");
+        assert!(!got["body"].as_str().unwrap().contains("stuck"), "{got}");
+        let got = stuck_on(queue_answer(&["mf-1-a"], &[], &since), serde_json::json!([]), serde_json::json!([]), "nothing-stuck");
+        assert!(got["body"].as_str().unwrap().starts_with("Nothing is stuck. Testing now"), "{got}");
+        // Each of these alone keeps it from saying so.
+        for (name, change) in [("bisect", serde_json::json!({ "bisect": { "from": {}, "to": {} } })), ("suspect", serde_json::json!({ "suspect": { "place": 1, "ref": "refs/heads/agent/mf-1-a" } }))] {
+            let mut q = queue_answer(&["mf-1-a"], &[], &since);
+            for (k, v) in change.as_object().unwrap() {
+                q["batch"][k] = v.clone();
+            }
+            let got = stuck_on(q, serde_json::json!([]), serde_json::json!([]), name);
+            assert!(!got["body"].as_str().unwrap().contains("Nothing is stuck"), "{name}: {got}");
+        }
+        let got = stuck_on(queue_answer(&["mf-1-a"], &[], &since), serde_json::json!([]), serde_json::json!([branch("mf-1-a", serde_json::json!([waited("spool", "Waits for a CI worker.", 1, false)]))]), "a-wait-not-listed");
+        assert!(!got["body"].as_str().unwrap().contains("Nothing is stuck"), "{got}");
+        // Held over main, the batch says no drop and no next run.
+        let mut broke = queue_answer(&["mf-1-a"], &[], &since);
+        broke["batch"]["suspect"] = serde_json::json!({ "place": 1, "ref": "refs/heads/agent/mf-1-a" });
+        broke["batch"]["batch"][0]["state"] = "failed".into();
+        let got = stuck_on(broke.clone(), serde_json::json!([]), serde_json::json!([]), "broke");
+        let body = got["body"].as_str().unwrap();
+        assert!(body.contains("broke the batch") && body.contains("waits for a CI slot"), "{got}");
+        let got = stuck_on(broke, serde_json::json!([waited("main", "Held: main fails the same way (run 9).", 3, true)]), serde_json::json!([]), "broke-held");
+        let body = got["body"].as_str().unwrap();
+        assert!(body.contains("Held: main fails") && !body.contains("broke the batch") && !body.contains("waits for a CI slot"), "{got}");
+        // Nothing is under test then, so the list doesn't say it is.
+        let mut none = queue_answer(&["mf-1-a"], &[], &since);
+        none["batch"]["batch"][0]["state"] = "failed".into();
+        let got = stuck_on(none, serde_json::json!([waited("main", "Held: main fails the same way (run 9).", 3, true)]), serde_json::json!([]), "held-none-under-test");
+        let body = got["body"].as_str().unwrap();
+        assert!(body.contains("In the queue 1") && !body.contains("Testing now"), "{got}");
+        // Held with a run going all the same (--first): it is under test.
+        let got = stuck_on(queue_answer(&["mf-1-a"], &[], &since), serde_json::json!([waited("main", "Held: main fails the same way (run 9).", 3, true)]), serde_json::json!([]), "held-one-under-test");
+        assert!(got["body"].as_str().unwrap().contains("Testing now"), "{got}");
+        // A long job's name may break after its "/" or "-".
+        let mut long = queue_answer(&["mf-1-a"], &[], &since);
+        long["batch"]["batch"][0]["jobs"][0]["job"] = "ci/integration-tests".into();
+        let got = stuck_on(long, serde_json::json!([]), serde_json::json!([]), "long-job");
+        assert!(got["html"]["body"]["inner"].as_str().unwrap().contains("ci/<wbr></wbr>integration-tests"), "{got}");
+        let got = queue_case("board-not-built", q.clone(), drain_answer(serde_json::json!({})));
+        assert!(!got["body"].as_str().unwrap().contains("stuck"), "{got}");
+        // One branch is one row, its drop first, placed by the time its row says (the drop's).
+        let two = serde_json::json!([branch("mf-1-a", serde_json::json!([waited("dropped", "The queue dropped it.", 1, true), waited("review", "Waits for a review.", 90, true)])), branch("mf-2-b", serde_json::json!([waited("draft", "A draft.", 30, true)]))]);
+        let got = stuck_on(q.clone(), serde_json::json!([]), two, "one-branch-together");
+        let body = got["body"].as_str().unwrap();
+        let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("{s}: {got}"));
+        assert!(at("A draft.") < at("The queue dropped it.") && at("The queue dropped it.") < at("Waits for a review. For 1.5 h."), "{got}");
+        // Past five, the rest behind one line.
+        let many: Vec<serde_json::Value> = (1..=8).map(|i| branch(&format!("mf-{i}0-x"), serde_json::json!([waited("review", "Waits for a review; a reviewer's verdict moves it.", 100 - i, true)]))).collect();
+        let got = stuck_on(q.clone(), serde_json::json!([]), serde_json::json!(many), "many-waits");
+        let html = got["html"]["body"]["inner"].as_str().unwrap();
+        assert!(got["body"].as_str().unwrap().starts_with("Why isn't this moving? 8"), "{got}");
+        assert!(html.contains("3 more") && !html.contains("waiting less long"), "{got}");
+    }
+
+    #[test]
+    fn a_failed_load_says_so_plainly_and_that_the_page_tries_again() {
+        // mf-pg06.8: a load that fails, whatever the server said.
+        for (page, path, said) in [(super::queue_page(), "/ui/queue/r", "Couldn't load the queue: "), (super::branches_page(), "/ui/branches/r", "Couldn't load the branches: ")] {
+            let got = run_page(&page, path, serde_json::json!({}));
+            let out = got["out"].as_str().unwrap();
+            assert!(out.starts_with(said) && out.ends_with(". This page tries again every 10 seconds."), "{got}");
+        }
+    }
+
+    #[test]
+    fn the_branches_page_heads_a_row_dropped_or_held_by_threads_as_such() {
+        let row = |name: &str, kind: &str| serde_json::json!({ "repo": "r", "ref": format!("refs/heads/agent/{name}"), "sha": "a1", "waiting_on": "merge", "why": "ready to merge", "waits": [{ "kind": kind, "text": format!("Said of {name}.") }] });
+        let rows = serde_json::json!([row("gone", "dropped"), row("talk", "threads"), row("fine", "ready")]);
+        let got = run_page(&super::branches_page(), "/ui/branches/r", serde_json::json!({ "/api/queue": rows }));
+        let body = got["body"].as_str().unwrap();
+        for said in ["agent/gone dropped", "agent/talk threads open", "agent/fine ready to merge"] {
+            assert!(body.contains(said), "{said}: {got}");
+        }
+    }
+
+    #[test]
+    fn an_approved_branch_asked_for_review_is_headed_by_what_holds_it_never_by_the_servers_green() {
+        let row = |name: &str, waits: serde_json::Value| serde_json::json!({ "repo": "r", "ref": format!("refs/heads/agent/{name}"), "sha": "a1", "waiting_on": "merge", "requested": true, "requested_at": "2026-01-01T00:00:00Z", "why": "green: ready to merge", "waits": waits });
+        let rows = serde_json::json!([
+            row("talk", serde_json::json!([{ "kind": "ready", "text": "Said." }, { "kind": "threads", "text": "Held." }])),
+            row("gone", serde_json::json!([{ "kind": "dropped", "text": "Dropped.", "commit": "abc123", "run": 4 }])),
+            row("fine", serde_json::json!([])),
+        ]);
+        let got = run_page(&super::branches_page(), "/ui/branches/r", serde_json::json!({ "/api/queue": rows }));
+        let (body, html) = (got["body"].as_str().unwrap(), got["html"]["body"]["inner"].as_str().unwrap());
+        for said in ["agent/talk threads open", "agent/gone dropped", "agent/fine ready to merge"] {
+            assert_eq!(body.matches(said).count(), 1, "one row: {said}: {got}");
+        }
+        assert!(!body.contains("green:"), "{got}");
+        assert!(got["sub"].as_str().unwrap().contains("0 waiting for CI, 3 with review requested, 0 with CI passed; 0 other"), "{got}");
+        assert!(html.contains("?sha=abc123") && body.contains("Run 4"), "a dropped candidate's run is linked: {got}");
+    }
+
+    #[test]
+    fn an_answered_request_no_longer_lists_a_branch_under_review_requested() {
+        let row = |name: &str, on: &str| serde_json::json!({ "repo": "r", "ref": format!("refs/heads/agent/{name}"), "sha": "a1", "waiting_on": on, "requested": true, "requested_at": null });
+        let rows = serde_json::json!([row("changes", "agent"), row("approved", "merge")]);
+        let got = run_page(&super::branches_page(), "/ui/branches/r", serde_json::json!({ "/api/queue": rows }));
+        assert!(got["sub"].as_str().unwrap().contains("0 with review requested, 1 with CI passed; 1 other"), "{got}");
+    }
+
+    #[test]
+    fn a_green_branch_a_passkey_holds_from_queueing_itself_is_not_waiting_for_ci() {
+        let row = |name: &str, ci: &str, kind: &str| serde_json::json!({ "repo": "r", "ref": format!("refs/heads/agent/{name}"), "sha": "a1", "waiting_on": "ci", "ci": ci, "why": "queues when green (asked by x at t)", "waits": [{ "kind": kind, "text": "Said." }] });
+        let rows = serde_json::json!([row("key", "pass", "passkey"), row("running", "running", "passkey")]);
+        let got = run_page(&super::branches_page(), "/ui/branches/r", serde_json::json!({ "/api/queue": rows }));
+        assert!(got["sub"].as_str().unwrap().contains("1 waiting for CI, 0 with review requested, 1 with CI passed"), "{got}");
+    }
+
+    #[test]
+    fn one_branch_is_one_row_with_its_sentences_below_each_other_and_their_runs_linked() {
+        let branch = serde_json::json!([{ "ref": "refs/heads/agent/mf-1-a", "waits": [
+            { "kind": "passed", "text": "Its test run passed (run 4).", "run": 4, "listed": true },
+            { "kind": "dropped", "text": "Dropped.", "run": 5, "commit": "own456", "listed": true }] }]);
+        let mut q = queue_answer(&[], &[], "2026-12-26T10:00:00Z");
+        q["places"] = serde_json::json!([{ "repo": "r", "ref": "refs/heads/agent/mf-1-a", "candidate": "cand123" }]);
+        let got = stuck_on(q, serde_json::json!([]), branch, "one-row");
+        let (body, html) = (got["body"].as_str().unwrap(), got["html"]["body"]["inner"].as_str().unwrap());
+        assert!(body.starts_with("Why isn't this moving? 1 "), "{got}");
+        assert!(html.contains("?sha=cand123") && html.contains("?sha=own456"), "{got}");
+    }
+
+    #[test]
+    fn a_job_row_says_its_machine_usual_time_and_limit_once() {
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(8)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let q = queue_answer(&["mf-1-a"], &[], &since);
+        let mut w = waited("running", "ci/test runs on n2; usually 12 min. Its time limit ends it.", 8, false);
+        w["job"] = "ci/test".into();
+        w["until"] = "2026-12-26T12:16:00Z".into();
+        let got = stuck_on(q.clone(), serde_json::json!([]), serde_json::json!([{ "ref": "refs/heads/agent/mf-1-a", "waits": [w.clone()] }]), "running-job");
+        let body = got["body"].as_str().unwrap();
+        assert!(body.contains("ci/test running, 8 min Runs on n2; usually 12 min. Its time limit ends it. Until 12:16."), "{got}");
+        // A slow one is said at the top, so not again in its row.
+        (w["kind"], w["listed"]) = ("slow".into(), true.into());
+        let got = stuck_on(q, serde_json::json!([]), serde_json::json!([{ "ref": "refs/heads/agent/mf-1-a", "waits": [w] }]), "slow-job");
+        assert_eq!(got["body"].as_str().unwrap().matches("runs on n2").count(), 1, "{got}");
+    }
+
+    #[test]
+    fn the_queue_page_draws_long_branch_names_whole() {
+        // mf-vkss: long names overflowed the box. The page draws them whole; ma's list wraps a row's
+        // name, and mf.css lets a branch beside its threads, a section's title and a row's state wrap.
+        let long = "mf-vkss-the-queue-page-shows-only-what-someone-looking-at-the-queue-can-use-and-nothing-else";
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(42)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let got = queue_case("long-names", queue_answer(&["mf-1-a", long], &[&format!("{long}-and-a-second-one")], &since), drain_answer(serde_json::json!({})));
+        assert!(got["body"].as_str().unwrap().contains(&format!("agent/{long} 2 open threads")), "{got}");
+        let css = include_str!("../assets/mf.css");
+        assert!(css.contains(".branch > *, .ma-section-head > :is(h2, h3) { min-width: 0; overflow-wrap: anywhere; }"), "flex items may shrink below their longest word");
+        assert!(css.contains(".ma-list-end .s { white-space: normal;"), "a row's state wraps at phone width");
+    }
+
+    #[test]
+    fn the_queue_page_shows_a_failed_batchs_search_and_says_the_rest_once() {
+        // Oval, 2026-12-24: the batch's runs are listed only while a failed batch is searched, each
+        // run in the name column with what it tested; with no batch the rows keep their states.
+        let since = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut q = queue_answer(&["mf-1-a", "mf-2-b", "mf-3-c", "mf-4-d"], &["mf-5-e"], &since);
+        let b = &mut q["batch"];
+        let mut jobs = b["batch"][3]["jobs"].take();
+        jobs[0]["state"] = "running on GitHub".into(); // as mf-91te will say it
+        b["batch"][3] = serde_json::json!({ "place": 4, "ref": "refs/heads/agent/mf-4-d", "candidate": format!("{:040}", 4), "run": 10230, "state": "failed", "jobs": [], "why": "" });
+        b["batch"][1] = serde_json::json!({ "place": 2, "ref": "refs/heads/agent/mf-2-b", "candidate": format!("{:040}", 2), "run": 10235, "state": "testing", "jobs": jobs, "why": "" });
+        b["testing"] = serde_json::json!({ "place": 2, "ref": "refs/heads/agent/mf-2-b", "candidate": format!("{:040}", 2), "state": "testing" });
+        b["bisect"] = serde_json::json!({ "lo": 0, "hi": 2 });
+        let got = queue_case("failed-batch-searched", q.clone(), drain_answer(serde_json::json!({})));
+        let body = got["body"].as_str().unwrap();
+        assert!(body.starts_with("Testing now 4 The batch of 4 failed; mf is finding which branch broke it. Run 10235 , testing #1-#2 , since"), "{got}");
+        assert!(body.contains("ci/test running on GitHub, 5 min ci/clippy passed, 4 min"), "{got}");
+        assert!(got["html"]["body"]["inner"].as_str().unwrap().contains("<span class=\"s running\">running on GitHub, 5\u{a0}min</span>"), "{got}");
+        // The run still going is its own line above, not in what was tested.
+        assert!(body.contains("#1 agent/mf-1-a #2 agent/mf-2-b #3 agent/mf-3-c not in this run #4 agent/mf-4-d not in this run The search 1 Run 10230 tested #1-#4 failed Waiting 1"), "{got}");
+        // An ordinary batch has no search.
+        q["batch"]["bisect"] = serde_json::Value::Null;
+        let plain = run_page(&super::queue_page(), "/ui/queue/microforge", serde_json::json!({ "/api/repos/microforge/merge-queue": q.clone(), "/api/ci/drain": {} }));
+        assert!(!plain["body"].as_str().unwrap().contains("The search"), "{plain}");
+        // No batch: what is in the queue, each with its state; an empty queue says so.
+        q["batch"] = serde_json::Value::Null;
+        let none = run_page(&super::queue_page(), "/ui/queue/microforge", serde_json::json!({ "/api/repos/microforge/merge-queue": q, "/api/ci/drain": {} }));
+        assert!(none["body"].as_str().unwrap().starts_with("In the queue 5 #1 agent/mf-1-a testing"), "{none}");
+        let empty = run_page(&super::queue_page(), "/ui/queue/microforge", serde_json::json!({ "/api/repos/microforge/merge-queue": { "places": [] }, "/api/ci/drain": {} }));
+        assert_eq!(empty["body"], "Nothing in the queue.", "{empty}");
+        let built = run_page(&super::queue_page(), "/ui/queue/microforge", serde_json::json!({ "/api/repos/microforge/merge-queue": { "places": [], "waits": [], "branches": [] } }));
+        assert_eq!(built["body"], "Nothing in the queue.", "one line: {built}");
+        // Desktop and phone (Oval, 2026-12-24): rows start where their heading does, a plain row's
+        // name beside its place and a job's beside its state.
+        let css = include_str!("../assets/mf.css");
+        assert!(super::queue_page().contains("<div id=\"body\" class=\"mf-flush\">") && css.contains(".mf-flush { --ma-list-id: 1 / 6;"), "counted from #body's first column");
+        assert!(css.contains(".mf-flush li.mf-plain {") && css.contains(".mf-flush li.mf-jobrow {"), "no line with one short word on it");
     }
 
     #[test]

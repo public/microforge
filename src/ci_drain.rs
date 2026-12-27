@@ -307,10 +307,15 @@ pub fn in_flight_waits_if(repo: &str, sha: &str, run: u64, would_run: impl Fn(&c
 #[derive(Debug, Clone, Default)]
 struct DrainState {
     on: bool,
+    /// When it came on (unix seconds, mf-pg06.8).
+    since: i64,
     /// When a leased drain ends (unix seconds); 0 for a plain drain with no lease.
     until: i64,
     /// Who started it, as a job it holds says (mf-zo62): "paused by X until T".
     by: Option<String>,
+    /// Why, as its holder said (`mf ci drain --why`, mf-vkss): "wicket deploy". A renewal that
+    /// says none keeps it.
+    why: Option<String>,
     /// The runs it lets through (mf-ivaz), by (repo, commit): a deploy's own, whose build it
     /// must not hold back. A worker still takes them from the spool, and their jobs start.
     through: Vec<(String, String)>,
@@ -321,6 +326,15 @@ struct DrainState {
 }
 
 impl DrainState {
+    /// The drain in force at `now`, as [`paused`] gives it.
+    pub(crate) fn paused(&mut self, now: i64) -> Option<Paused> {
+        if !self.active(now) {
+            return None;
+        }
+        let until = (self.until > 0).then_some(self.until);
+        Some(Paused { since: (self.since > 0).then_some(self.since), by: self.by.clone(), why: self.why.clone(), until, through: self.through.clone(), said: paused_words(self.by.as_deref(), until, &self.except_words()) })
+    }
+
     /// Whether draining now; a lease whose time has passed clears itself and says so.
     fn active(&mut self, now: i64) -> bool {
         if !self.on {
@@ -330,6 +344,7 @@ impl DrainState {
             self.on = false;
             self.until = 0;
             self.by = None;
+            self.why = None;
             self.through.clear();
             self.started.clear();
             self.through_runs.clear();
@@ -339,9 +354,18 @@ impl DrainState {
         true
     }
 
-    fn set(&mut self, on: bool, lease: Option<u64>, now: i64, by: Option<&str>) {
+    fn set(&mut self, on: bool, lease: Option<u64>, now: i64, by: Option<&str>, why: Option<&str>) {
         if on {
+            // One that lapsed unnoticed is over: this is a new one.
+            self.active(now);
+            if !self.on {
+                self.since = now;
+                self.why = None;
+            }
             self.on = true;
+            if let Some(why) = why.map(str::trim).filter(|w| !w.is_empty()) {
+                self.why = Some(why.to_string());
+            }
             let secs = lease.unwrap_or(0).min(i64::MAX as u64 / 2) as i64;
             self.until = if lease.is_some() { now.saturating_add(secs) } else { 0 };
             if let Some(by) = by {
@@ -351,6 +375,7 @@ impl DrainState {
             self.on = false;
             self.until = 0;
             self.by = None;
+            self.why = None;
             self.through.clear();
             self.started.clear();
             self.through_runs.clear();
@@ -379,12 +404,16 @@ impl DrainState {
     }
 }
 
-static DRAIN_STATE: Mutex<DrainState> = Mutex::new(DrainState { on: false, until: 0, by: None, through: Vec::new(), started: Vec::new(), through_runs: Vec::new() });
+static DRAIN_STATE: Mutex<DrainState> = Mutex::new(DrainState { on: false, since: 0, until: 0, by: None, why: None, through: Vec::new(), started: Vec::new(), through_runs: Vec::new() });
 
 /// A drain in force, as a job it holds shows it (mf-zo62, mf-ivaz).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paused {
     pub by: Option<String>,
+    /// Why, as its holder said (mf-vkss).
+    pub why: Option<String>,
+    /// When it came on (unix seconds).
+    pub since: Option<i64>,
     /// When its lease ends (unix seconds); None for a drain with no lease.
     pub until: Option<i64>,
     /// The runs it lets through, as (repo, commit).
@@ -404,12 +433,7 @@ fn paused_words(by: Option<&str>, until: Option<i64>, except: &str) -> String {
 /// While CI is draining (mf-zo62): who started the drain (when known), when its lease ends, the
 /// runs it lets through (mf-ivaz), in words. None when not draining.
 pub fn paused() -> Option<Paused> {
-    let mut st = DRAIN_STATE.lock().unwrap();
-    if !st.active(chrono::Utc::now().timestamp()) {
-        return None;
-    }
-    let until = (st.until > 0).then_some(st.until);
-    Some(Paused { by: st.by.clone(), until, through: st.through.clone(), said: paused_words(st.by.as_deref(), until, &st.except_words()) })
+    DRAIN_STATE.lock().unwrap().paused(chrono::Utc::now().timestamp())
 }
 
 /// Whether the drain holds `repo`@`sha` back from the spool (mf-ivaz): draining, and not a run
@@ -503,13 +527,13 @@ pub fn drain_with(on: Option<bool>, lease: Option<u64>) -> (bool, Vec<(String, S
 
 /// `drain_with`, saying who starts it (mf-zo62): a job it holds says "paused by <by>".
 pub fn drain_by(on: Option<bool>, lease: Option<u64>, by: Option<&str>) -> (bool, Vec<(String, String)>) {
-    drain_through(on, lease, by, None).0
+    drain_through(on, lease, by, None, None).0
 }
 
 /// `drain_by`, naming the runs it lets through (mf-ivaz; None keeps those named before, and a
 /// drain that comes on keeps the runs going then as `started`). Also whether the drain's state
 /// changed (on, off, or the runs let through), for the audit.
-pub fn drain_through(on: Option<bool>, lease: Option<u64>, by: Option<&str>, through: Option<Vec<(String, String)>>) -> ((bool, Vec<(String, String)>), bool) {
+pub fn drain_through(on: Option<bool>, lease: Option<u64>, by: Option<&str>, through: Option<Vec<(String, String)>>, why: Option<&str>) -> ((bool, Vec<(String, String)>), bool) {
     let now = chrono::Utc::now().timestamp();
     let (draining, changed, moved) = {
         let mut st = DRAIN_STATE.lock().unwrap();
@@ -517,7 +541,7 @@ pub fn drain_through(on: Option<bool>, lease: Option<u64>, by: Option<&str>, thr
         let was_on = st.on;
         let was_through = st.through.clone();
         if let Some(on) = on {
-            st.set(on, lease, now, by);
+            st.set(on, lease, now, by, why);
             if !on {
                 TURN.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
             }
@@ -574,13 +598,13 @@ mod tests {
     fn a_job_a_drain_holds_says_who_paused_ci_and_until_when() {
         // mf-zo62: "paused by X until T", not "queued for room".
         let mut d = DrainState::default();
-        d.set(true, Some(600), 1_798_000_000, Some("oval"));
+        d.set(true, Some(600), 1_798_000_000, Some("oval"), None);
         assert_eq!(d.by.as_deref(), Some("oval"));
         assert_eq!(paused_words(d.by.as_deref(), Some(d.until), ""), "paused by oval until 04:36 UTC: CI is draining");
         assert_eq!(paused_words(None, None, ""), "paused until the drain is lifted: CI is draining");
-        d.set(true, Some(600), 1_798_000_100, None);
+        d.set(true, Some(600), 1_798_000_100, None, None);
         assert_eq!(d.by.as_deref(), Some("oval"), "a renewal that names nobody keeps who started it");
-        d.set(false, None, 1_798_000_200, None);
+        d.set(false, None, 1_798_000_200, None, None);
         assert_eq!(d.by, None);
     }
 
@@ -589,7 +613,7 @@ mod tests {
         // mf-ivaz (16:34Z): a drain held back the build of the very deploy it was turned on for,
         // and the jobs of runs already going. Only a run neither named nor going is held.
         let mut d = DrainState::default();
-        d.set(true, Some(600), 1_798_000_000, Some("oval"));
+        d.set(true, Some(600), 1_798_000_000, Some("oval"), None);
         d.through = vec![("microforge".into(), "deploy1".into())];
         d.started = vec![("microforge".into(), "going1".into())];
         assert!(!d.holds("microforge", "deploy1"), "the deploy's own run goes on");
@@ -599,24 +623,73 @@ mod tests {
         assert_eq!(d.except_words(), ", except microforge@deploy1");
         d.through_runs.push(("microforge".into(), "deploy1".into(), 10234));
         assert_eq!(paused_words(d.by.as_deref(), Some(d.until), &d.except_words()), "paused by oval until 04:36 UTC, except run 10234: CI is draining");
-        d.set(false, None, 1_798_000_100, None);
+        d.set(false, None, 1_798_000_100, None, None);
         assert!(d.through.is_empty() && d.started.is_empty() && !d.holds("microforge", "later1"), "off: nothing held, nothing kept");
+    }
+
+    #[test]
+    fn a_drain_says_since_when_it_came_on_and_a_renewal_keeps_that() {
+        // mf-pg06.8: the page's drain sentence.
+        let mut d = DrainState::default();
+        d.set(true, Some(10), 100, None, None);
+        assert_eq!(d.since, 100);
+        d.set(true, Some(10), 108, None, None);
+        assert_eq!(d.since, 100, "renewed");
+        // Lapsed with nobody having looked: the next is a new drain.
+        d.set(true, Some(10), 500, None, None);
+        assert_eq!(d.since, 500);
+        d.set(false, None, 505, None, None);
+        d.set(true, None, 900, None, None);
+        assert_eq!(d.since, 900);
+    }
+
+    #[test]
+    fn the_queues_drain_sentence_is_since_the_drain_came_on_and_says_a_lease() {
+        // mf-pg06.8: from the drain's own state to the sentence, without the process's one drain.
+        use crate::waiting::{Queue, gather::drain_of, queue_wait};
+        for (lease, leased) in [(Some(10), true), (None, false)] {
+            let mut d = DrainState::default();
+            d.set(true, lease, 1_000_000_000, Some("oval"), Some("a deploy"));
+            let w = queue_wait(&Queue { drain: d.paused(1_000_000_005).map(drain_of), ..Queue::default() }).unwrap();
+            assert_eq!(w.since.as_deref(), Some("2001-09-09T01:46:40Z"));
+            assert_eq!(w.text.contains("stops renewing"), leased, "{}", w.text);
+            assert!(w.text.starts_with("New jobs are on hold by oval: a deploy."), "{}", w.text);
+        }
     }
 
     #[test]
     fn a_drain_lease_that_is_not_renewed_ends_by_itself() {
         let mut d = DrainState::default();
-        d.set(true, Some(10), 100, None);
+        d.set(true, Some(10), 100, None, None);
         assert!(d.active(109), "the lease holds while it has time left");
-        d.set(true, Some(10), 118, None); // renewed
+        d.set(true, Some(10), 118, None, None); // renewed
         assert!(d.active(127), "a renewed lease holds to its new end");
         assert!(!d.active(128), "an unrenewed lease ends by itself");
         assert!(!d.on, "and the state is cleared");
-        d.set(true, Some(10), 200, None);
-        d.set(true, None, 200, None);
+        d.set(true, Some(10), 200, None, None);
+        d.set(true, None, 200, None, None);
         assert!(d.active(10_000), "a plain drain has no lease and does not lapse");
-        d.set(false, None, 10_000, None);
+        d.set(false, None, 10_000, None, None);
         assert!(!d.active(10_000));
+    }
+
+    #[test]
+    fn a_drain_keeps_why_its_holder_said_through_renewals_and_forgets_it_when_it_ends() {
+        // mf-vkss: the queue page says "on hold until 12:16 (alex: wicket deploy)".
+        let mut d = DrainState::default();
+        d.set(true, Some(600), 100, Some("alex"), Some("wicket deploy"));
+        assert_eq!(d.why.as_deref(), Some("wicket deploy"));
+        d.set(true, Some(600), 400, Some("alex"), None);
+        assert_eq!(d.why.as_deref(), Some("wicket deploy"), "a renewal that says no why keeps it");
+        d.set(true, Some(600), 500, Some("alex"), Some("  "));
+        assert_eq!(d.why.as_deref(), Some("wicket deploy"), "a blank why is none");
+        assert!(!d.active(1_100), "the lease lapsed");
+        assert_eq!(d.why, None, "a lapsed drain forgets why");
+        d.set(true, None, 2_000, Some("oval"), None);
+        assert_eq!(d.why, None, "a new drain doesn't inherit an old why");
+        d.set(true, None, 2_000, None, Some("restart"));
+        d.set(false, None, 2_100, None, None);
+        assert_eq!(d.why, None, "off forgets it");
     }
 
     /// The turn is process-wide: its tests take turns.

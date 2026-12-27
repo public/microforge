@@ -896,3 +896,15 @@ fn needs_hides_a_standing_merge_ask_of_a_repo_the_token_has_no_grant_on() {
         line.release_ticket(mine);
         crate::ci_line::run_ended("r", run);
     }
+
+#[test]
+fn a_board_whose_rebuild_failed_says_on_each_row_since_when_it_is_old() {
+    // mf-pg06.8. A path no other test's board is cached under.
+    let path = Path::new("/nonexistent/stale-board.git");
+    let built = chrono::DateTime::parse_from_rfc3339("2026-12-26T09:00:00Z").unwrap().with_timezone(&chrono::Utc);
+    board_cache_put(path, vec![json!({})], built, built);
+    let rows = || aged(board_cached(path).unwrap(), 1);
+    assert!(rows()[0]["stale_since"].is_null(), "{:?}", rows());
+    board_cache_failed(path);
+    assert_eq!(rows()[0]["stale_since"], "2026-12-26T09:00:00Z");
+}

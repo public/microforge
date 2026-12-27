@@ -1434,13 +1434,13 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let page = agent.get(&format!("{}/ui/needs", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(page.contains("/api/needs") && !page.contains("/api/queue") && page.contains("textContent"), "drawn from /api/needs alone, as text");
     let queue = agent.get(&format!("{}/ui/queue", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(queue.contains("/api/merge-queue") && !queue.contains("/api/queue") && queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page reads only the merge queue, from the API, as text");
+    assert!(queue.contains("/api/merge-queue") && !queue.contains("/api/queue") && !queue.contains("/api/ci/drain") && queue.contains("textContent"), "the queue page reads only the merge queue, from the API, as text: what holds it up comes with it (mf-pg06.8)");
     // mf-gs3: one queue page per repo, a branches page for what isn't queued, and the logo's home.
     let repoq = agent.get(&format!("{}/ui/queue/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
     assert!(repoq.contains("'/api/repos/' + encodeURIComponent(repo) + '/merge-queue'") && !repoq.contains("/api/queue") && repoq.contains("'/ui/branches/' + encodeURIComponent(repo)") && repoq.contains("class=\"mf-logo\" href=\"/ui/needs\""), "{repoq}");
     assert!(!repoq.contains("Waiting for CI") && !repoq.contains("Green, not queued"), "the queue page is only the queue: {repoq}");
     let branches = agent.get(&format!("{}/ui/branches/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(branches.contains("CI passed, not queued") && branches.contains("mf merge --queue <branch>, or deletes them."), "{branches}");
+    assert!(branches.contains("CI passed, not queued") && branches.contains("CI passed, and not in a queue."), "{branches}");
     assert!(branches.contains("await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1')") && branches.contains("ready to merge"), "{branches}");
     let action = approve(&id, 10);
     assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
@@ -4530,7 +4530,9 @@ fn the_merge_queue_squashes_a_branch_that_merged_main_and_says_why_it_dropped_on
         }
     });
     let q = ok(&a(&["queue"]));
-    assert!(q.contains("dropped from the merge queue: conflicts with main: shared"), "no drop reason shown: {q}");
+    // Said once, as the drop's own sentence (mf-pg06.8).
+    assert!(q.contains("Dropped: conflicts with main: shared"), "no drop reason shown: {q}");
+    assert!(!q.contains("dropped from the merge queue"), "{q}");
 }
 
 #[test]
@@ -5250,7 +5252,7 @@ fn queue_says_who_each_branch_waits_on() {
     assert!(human.contains("Waiting on the agent:") && human.contains("agent/mf-6-red"), "{human}");
     // By issue: each branch under its issue, with its merge state (mf-grr.1).
     let human = ok(&o(&["queue"]));
-    assert!(human.contains("mf-7: 1 branch(es)") && human.contains("conflicts with main: which"), "{human}");
+    assert!(human.contains("mf-7: 1 branch\n") && human.contains("conflicts with main: which"), "{human}");
 }
 
 /// `base` scaled by the machine's load: times the 1-minute load average per CPU when that is over

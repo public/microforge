@@ -472,6 +472,8 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             why.push(format!("{} isn't queued: it changes human-only paths ({}) and waits for {}'s passkey approval{}; once given, it queues by itself", full.trim_start_matches("refs/heads/"), hold.paths.join(", "), hold.user, if url.is_empty() { String::new() } else { format!(" at {url}") }));
         }
         why.sort();
+        // The page says what each of these waits for now: built again at once (mf-pg06.8).
+        crate::base::mark_queue_dirty(&forge.root.dir, repo);
         bail!("{}", why.join("; "));
     }
     let c = db(forge)?;
@@ -952,7 +954,7 @@ fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Resul
 /// falls back to its time; a verdict in the same second counts as after it (stop rather than
 /// queue). Unreadable reviews are Err: the request stays and is tried again.
 fn when_green_reviews(forge: &Forge, repo_dir: &Path, w: &WhenGreen) -> std::result::Result<(ReviewMark, Option<(String, String)>), String> {
-    let reviews = forge.reviews(repo_dir, &w.sha).map_err(|x| format!("{x:?}"))?;
+    let reviews = forge.reviews(repo_dir, &w.sha).map_err(|x| x.to_string())?;
     let conf = crate::repoconf::RepoConfig::load_or_default(repo_dir);
     let added = chrono::DateTime::parse_from_rfc3339(&w.at).ok();
     let baseline = w.seen.as_ref().and_then(|m| m.for_head(&w.sha));
@@ -1644,9 +1646,9 @@ fn reuse_head_ci(ci: &dyn CiResults, repo: &Path, e: &Entry, head: &str, cand: &
 }
 
 /// The reason each branch's latest queue entry was dropped, while the branch is where it was then
-/// and isn't queued again: (repo, ref, why). mf queue shows it (mf-ab8): a branch dropped for a
+/// and isn't queued again. mf queue shows it (mf-ab8): a branch dropped for a
 /// conflict otherwise just left the queue.
-pub fn drops(forge: &Forge) -> Vec<(String, String, String, String)> {
+pub fn drops(forge: &Forge) -> Vec<Drop> {
     let q = load(forge).unwrap_or_default();
     let mut latest: std::collections::HashMap<(String, String), &Entry> = Default::default();
     for e in &q {
@@ -1655,7 +1657,16 @@ pub fn drops(forge: &Forge) -> Vec<(String, String, String, String)> {
             latest.insert(k, e);
         }
     }
-    latest.into_values().filter(|e| e.state == "dropped").map(|e| (e.repo.clone(), e.git_ref.clone(), e.why.clone(), e.head.clone().or(e.sha.clone()).unwrap_or_default())).collect()
+    latest.into_values().filter(|e| e.state == "dropped").map(|e| Drop { repo: e.repo.clone(), git_ref: e.git_ref.clone(), why: e.why.clone(), head: e.head.clone().or(e.sha.clone()).unwrap_or_default(), candidate: e.sha.clone() }).collect()
+}
+
+/// One of [`drops`]: the branch's head when it was dropped, and the candidate last built for it.
+pub struct Drop {
+    pub repo: String,
+    pub git_ref: String,
+    pub why: String,
+    pub head: String,
+    pub candidate: Option<String>,
 }
 
 /// Entries per repo stacked into one batch (mf-myo.1), sized from the repo's exponentially
@@ -2200,18 +2211,25 @@ struct QueueSeams<'a> {
 /// Drops an entry and tells its branch's owner why (Alex, 2026-12-06: agents hear about their
 /// CI): a drop said nothing, and a fix dropped at 03:14 sat unnoticed for five hours. The same
 /// message channel as a CI result or a merge (mf-7b2.4), kind "queue_dropped".
-fn drop_entry(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, why: String) {
-    drop_with(forge, name, seams, repo, e, why, serde_json::json!({}));
+fn drop_entry(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, judged: Option<&str>, why: String) {
+    drop_with(forge, name, seams, repo, e, judged, why, serde_json::json!({}));
 }
 
 /// Drop `e`, telling its owner why, with `more` (a failed run's number and jobs) in the message.
-fn drop_with(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, why: String, more: serde_json::Value) {
+#[allow(clippy::too_many_arguments)]
+fn drop_with(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, judged: Option<&str>, why: String, more: serde_json::Value) {
     let refs = seams.refs;
     let changes = seams.changes;
     set_ref(refs, &cand_ref(e), None);
     e.state = "dropped".into();
     e.why = why.clone();
-    let sha = refs.resolve(&e.git_ref).ok().flatten().or_else(|| e.head.clone()).unwrap_or_default();
+    // The drop is shown while the branch stays on the head that was judged (`drops`): a moved
+    // head, or the candidate the branch was put on before a refused merge, is not the one first
+    // queued, and a push since it was judged ends the drop. Without one, where the branch is.
+    let sha = judged.map(str::to_string).or_else(|| refs.resolve(&e.git_ref).ok().flatten()).or_else(|| e.head.clone()).unwrap_or_default();
+    if !sha.is_empty() {
+        e.head = Some(sha.clone());
+    }
     let mut body = serde_json::json!({ "why": why });
     if let (Some(b), Some(m)) = (body.as_object_mut(), more.as_object()) {
         b.extend(m.clone());
@@ -2271,7 +2289,7 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
     let head = refs.resolve(&e.git_ref)?.or(e.head.clone()).unwrap_or_default();
-    drop_entry(forge, repo, &seams, &r, e, format!("its author owned the batch's failure: {why}"));
+    drop_entry(forge, repo, &seams, &r, e, e.head.clone().as_deref(), format!("its author owned the batch's failure: {why}"));
     // Owned is named: the branches sharing its files hear of it (mf-gey1).
     let how = json!({ "how": "owned", "reason": why, "read": format!("mf status {}", e.git_ref.trim_start_matches("refs/heads/")) });
     crate::wake::queue_failed_nearby(&forge.root, repo, &e.git_ref, &head, how);
@@ -2832,7 +2850,7 @@ fn standing_chain(
             continue;
         }
         let Some(head) = refs.resolve(&e.git_ref)? else {
-            drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
+            drop_entry(forge, name, seams, repo, e, None, "the branch is gone".into());
             continue;
         };
         if let Some(m) = main
@@ -2896,7 +2914,7 @@ fn merge_passing_batch(
         if let Some((by, said)) = change {
             let head = refs.resolve(&e.git_ref)?.unwrap_or_default();
             let why = changes_dropped_why(&head, &by, &said);
-            drop_with(forge, name, seams, repo, e, why, json!({ "reviewer": by }));
+            drop_with(forge, name, seams, repo, e, Some(&head), why, json!({ "reviewer": by }));
         } else if let Some(x) = err {
             e.why = format!("its reviews can't be read ({x}); waiting to try again");
         }
@@ -2913,7 +2931,7 @@ fn merge_passing_batch(
             Ok((seen, None)) => seen,
             Ok((_, Some((by, said)))) => {
                 let why = changes_dropped_why(&head, &by, &said);
-                drop_with(forge, name, seams, repo, e, why, json!({ "reviewer": by }));
+                drop_with(forge, name, seams, repo, e, Some(&head), why, json!({ "reviewer": by }));
                 break;
             }
             Err(x) => {
@@ -2972,11 +2990,16 @@ fn merge_passing_batch(
                         ""
                     }
                 };
-                drop_entry(forge, name, seams, repo, e, format!("the merge was refused: {v}{requeue}"));
+                // The link is for whoever is told of the drop: the words leave it out.
+                let why = format!("the merge was refused: {}{requeue}", refusal_words(&crate::base::Error::Refused(v.clone())));
+                drop_with(forge, name, seams, repo, e, Some(cand), why, json!({ "url": v["approval"]["url"] }));
                 break;
             }
             Err(x) => {
-                drop_entry(forge, name, seams, repo, e, format!("the merge was refused: {x:?}"));
+                if let crate::base::Error::Internal(x) = &x {
+                    eprintln!("mf merge queue: {name}: merging {}: {x:#}", e.git_ref);
+                }
+                drop_entry(forge, name, seams, repo, e, Some(cand), format!("the merge was refused: {}", refusal_words(&x)));
                 break;
             }
         }
@@ -3019,7 +3042,8 @@ fn drop_failed_front(
         let nearby = note.as_ref().filter(|n| !infra_only(n)).map(|n| failed_tests_how(forge, name, cand, n));
         let head = e.head.clone().or_else(|| e.approved.clone()).unwrap_or_default();
         apply_verdict(forge, name, batch, settings, false, Some(&head))?;
-        drop_with(forge, name, seams, repo, e, why, more);
+        let judged = e.head.clone();
+        drop_with(forge, name, seams, repo, e, judged.as_deref(), why, more);
         if let Some(how) = nearby {
             crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
         }
@@ -3112,7 +3136,10 @@ fn unaccepted_head(forge: &Forge, name: &str, repo: &Path, e: &mut Entry, head: 
                 }
                 Some(format!("its head moved to {short} after it was queued; {} approved it, and {why}: it queues by itself once green", app.by))
             }
-            Err(x) => Some(format!("its head moved to {short} after it was queued; {} approved it, but its own CI can't be read: {x:#}", app.by)),
+            Err(x) => {
+                eprintln!("mf merge queue: {name}: reading {}'s CI at {short}: {x:#}", e.git_ref);
+                Some(format!("its head moved to {short} after it was queued; {} approved it, but its own CI can't be read", app.by))
+            }
         };
     }
     Some(format!("its head moved to {short} after it was queued, and the new commits were never reviewed: a token that may not merge pushed them; ask for a review of the new head"))
@@ -3330,7 +3357,7 @@ fn queued_changes(forge: &Forge, repo: &Path, e: &Entry, head: &str) -> std::res
     // The current head's review count comes from the same read that is judged here (mf-bi3l
     // round 4): a caller that records a mark must not re-read after this check.
     let head_count = if marks.is_empty() {
-        let reviews = forge.reviews(repo, head).map_err(|x| format!("{x:?}"))?;
+        let reviews = forge.reviews(repo, head).map_err(|x| x.to_string())?;
         let count = reviews.len() as i64;
         collect_counting(&mut latest, &reviews, head, None, false, &conf, added);
         count
@@ -3339,7 +3366,7 @@ fn queued_changes(forge: &Forge, repo: &Path, e: &Entry, head: &str) -> std::res
         // its own verdicts come after the earlier heads, latest per reviewer deciding.
         let mut head_count = None;
         for (mh, seen) in &marks {
-            let reviews = forge.reviews(repo, mh).map_err(|x| format!("{x:?}"))?;
+            let reviews = forge.reviews(repo, mh).map_err(|x| x.to_string())?;
             if mh == head {
                 head_count = Some(reviews.len() as i64);
             }
@@ -3348,7 +3375,7 @@ fn queued_changes(forge: &Forge, repo: &Path, e: &Entry, head: &str) -> std::res
         match head_count {
             Some(count) => count,
             None => {
-                let reviews = forge.reviews(repo, head).map_err(|x| format!("{x:?}"))?;
+                let reviews = forge.reviews(repo, head).map_err(|x| x.to_string())?;
                 let count = reviews.len() as i64;
                 collect_counting(&mut latest, &reviews, head, None, false, &conf, added);
                 count
@@ -3362,6 +3389,40 @@ fn queued_changes(forge: &Forge, repo: &Path, e: &Entry, head: &str) -> std::res
         }
     }
     Ok((mark, None))
+}
+
+/// Why the merge refused a queued branch, in the words its drop is said in: on the queue page, in
+/// `mf queue`, to its agent and in the audit log. Never the refusal's JSON or an error's debug form;
+/// an error of mf's own is logged by the caller, not said.
+fn refusal_words(x: &crate::base::Error) -> String {
+    use crate::base::Error;
+    let v = match x {
+        Error::Refused(v) => v,
+        Error::Internal(_) => return "mf could not merge it because of an error of its own; its log has the details".to_string(),
+        x => return x.to_string(),
+    };
+    let strs = |v: &serde_json::Value| v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect::<Vec<_>>();
+    if matches!(v["approval"]["state"].as_str(), Some("waiting" | "expired")) {
+        let user = v["approval"]["user"].as_str().unwrap_or("its owner");
+        return format!("it changes human-only paths ({}), so it waits for {user}'s passkey approval", strs(&v["human_only"]).join(", "));
+    }
+    if let Some(who) = v["approver"].as_str() {
+        return format!("{who} refused the passkey approval of its protected files");
+    }
+    if let Some(open) = v["threads"].as_array() {
+        let branch = v["ref"].as_str().unwrap_or_default().trim_start_matches("refs/heads/");
+        let mut first: Vec<String> = open.iter().take(3).map(|t| format!("thread {}{}", t["id"].as_str().map(str::to_string).unwrap_or_else(|| t["id"].to_string()), t["at"].as_str().unwrap_or_default())).collect();
+        if open.len() > 3 {
+            first.push(format!("and {} more", open.len() - 3));
+        }
+        let (are, hold, them) = if open.len() == 1 { ("review thread is", "holds", "it") } else { ("review threads are", "hold", "them") };
+        return format!("{} {are} open and {hold} the merge: {}. Resolve or dismiss {them} (mf review threads {branch} --open), then queue it again", open.len(), first.join(", "));
+    }
+    let reasons = strs(&v["reasons"]);
+    match reasons.is_empty() {
+        true => x.to_string(),
+        false => reasons.join("; "),
+    }
 }
 
 fn changes_dropped_why(head: &str, by: &str, said: &str) -> String {
@@ -3489,14 +3550,14 @@ fn rebuild_open_candidates(
             continue;
         }
         let Some(head) = refs.resolve(&e.git_ref)? else {
-            drop_entry(forge, name, seams, repo, e, "the branch is gone".into());
+            drop_entry(forge, name, seams, repo, e, None, "the branch is gone".into());
             continue;
         };
         // The head the entry was last checked for, before accepting a new one overwrites it.
         let checked = e.approved.clone().or_else(|| e.head.clone());
         // A head the queue never accepted is not queued (mf-14i7).
         if let Some(why) = unaccepted_head(forge, name, repo, e, &head, main) {
-            drop_entry(forge, name, seams, repo, e, why);
+            drop_entry(forge, name, seams, repo, e, Some(&head), why);
             continue;
         }
         // A counting reviewer's changes on the queued head after queueing stops it (mf-bi3l).
@@ -3505,7 +3566,7 @@ fn rebuild_open_candidates(
             Ok((seen, None)) => seen,
             Ok((_, Some((by, said)))) => {
                 let why = changes_dropped_why(&head, &by, &said);
-                drop_with(forge, name, seams, repo, e, why, json!({ "reviewer": by }));
+                drop_with(forge, name, seams, repo, e, Some(&head), why, json!({ "reviewer": by }));
                 continue;
             }
             Err(x) => {
@@ -3522,7 +3583,9 @@ fn rebuild_open_candidates(
                 // Unread is not unprotected (mf-4ep3): a moved head whose protected paths can't be
                 // checked is not taken.
                 Err(x) => {
-                    drop_entry(forge, name, seams, repo, e, format!("its head moved to {} and its protected paths can't be checked ({x:#}): queue it again", &head[..12.min(head.len())]));
+                    let short = &head[..12.min(head.len())];
+                    eprintln!("mf merge queue: {name}: {} at {short}: checking its protected paths: {x:#}", e.git_ref);
+                    drop_entry(forge, name, seams, repo, e, Some(&head), format!("its head moved to {short} and mf can't check which protected paths it changes: queue it again"));
                     continue;
                 }
             };
@@ -3532,7 +3595,7 @@ fn rebuild_open_candidates(
                 if let Err(x) = record_when_green(forge, &w) {
                     eprintln!("mf merge queue: {name}: recording {}'s passkey request: {x:#}", e.git_ref);
                 }
-                drop_entry(forge, name, seams, repo, e, format!("its head now changes human-only paths ({}) without {user}'s passkey approval: asked again{}; it queues by itself once approved", paths.join(", "), if url.is_empty() { String::new() } else { format!(" at {url}") }));
+                drop_entry(forge, name, seams, repo, e, Some(&head), format!("its head now changes human-only paths ({}) without {user}'s passkey approval: asked again{}; it queues by itself once approved", paths.join(", "), if url.is_empty() { String::new() } else { format!(" at {url}") }));
                 continue;
             }
         }
@@ -3543,8 +3606,8 @@ fn rebuild_open_candidates(
         let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str), pusher.as_deref())? {
             Ok(cand) => cand,
             Err(files) => {
-                let on = if ahead > 0 { format!(" (with the {ahead} branch(es) ahead of it in the queue)") } else { String::new() };
-                drop_entry(forge, name, seams, repo, e, format!("conflicts with main: {}{on}", files.join(", ")));
+                let on = if ahead > 0 { format!(" (with the {ahead} {} ahead of it in the queue)", if ahead == 1 { "branch" } else { "branches" }) } else { String::new() };
+                drop_entry(forge, name, seams, repo, e, Some(&head), format!("conflicts with main: {}{on}", files.join(", ")));
                 let branch = e.git_ref.trim_start_matches("refs/heads/");
                 let how = json!({ "how": "conflicts", "files": files, "read": format!("mf status {branch}") });
                 crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
@@ -3638,6 +3701,54 @@ fn tell_batch_failure(
 struct Linger {
     remaining_s: u64,
     due: Option<String>,
+}
+
+/// The branch a repo's batch is waiting a little for, and until when (mf-pg06.8's sentence). The
+/// stretch's row outlives a linger that ended early, so it is said only while `batch_linger` would
+/// still give it: a queue with no batch under test or --first, and that branch's head still asked
+/// for when green with its CI running.
+pub(crate) fn lingering_for(forge: &Forge, repo: &str) -> Option<(String, i64)> {
+    let read = || -> Result<Option<(String, i64)>> {
+        let c = db(forge)?;
+        let now = chrono::Utc::now().timestamp();
+        let mut st = c.prepare("SELECT git_ref, sha, until FROM linger_stretched WHERE repo = ?1 AND until > ?2 ORDER BY until DESC")?;
+        let rows = st.query_map(rusqlite::params![repo, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let q: Vec<Entry> = load(forge)?.into_iter().filter(|e| e.repo == repo).collect();
+        if q.is_empty() || q.iter().any(|e| e.first) {
+            return Ok(None);
+        }
+        let path = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let ci = crate::ci_results::CiNotes::new(forge, &path);
+        let spool = crate::store::open(&forge.root.dir)?;
+        for e in &q {
+            if let Some(cand) = e.sha.as_deref()
+                && (ci_status_of(&ci, cand, &e.added, e.died)?.is_some() || crate::store::spool_holds(&spool, repo, cand)?)
+            {
+                return Ok(None);
+            }
+        }
+        // The ordinary linger may outlast the stretch: then nothing waits for that branch.
+        let linger = crate::repoconf::RepoConfig::load_or_default(&path).batch_linger_s as i64;
+        let normal_until = q.iter().filter_map(|e| rfc3339_time(&e.added)).max().map(|t| t + linger);
+        let asked = when_green_requests(forge)?;
+        let refs = crate::refs::BareRefs::new(&path);
+        for (git_ref, sha, until) in rows {
+            if linger == 0 || normal_until.is_some_and(|n| n >= until) || !asked.iter().any(|w| w.repo == repo && w.git_ref == git_ref && w.sha == sha) || refs.resolve(&git_ref)? != Some(sha.clone()) {
+                continue;
+            }
+            if ci.result(&sha)?.is_some_and(|n| n.sha == sha && n.git_ref == git_ref && n.status == "running") {
+                return Ok(Some((git_ref.trim_start_matches("refs/heads/").to_string(), until)));
+            }
+        }
+        Ok(None)
+    };
+    read().unwrap_or_else(|e| {
+        eprintln!("mf queue: {repo}: reading what its batch waits for: {e:#}");
+        None
+    })
 }
 
 /// The linger (mf-49m): a batch's first run waits batch_linger_s after its newest branch joined,

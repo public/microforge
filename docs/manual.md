@@ -363,6 +363,27 @@ An owner may pause a repo's queue, saying why: `mf queue pause -m "<why>"`, then
 going finishes and is acted on after the resume, and `mf merge --queue` still takes branches.
 `mf queue` and the queue page say `paused by <who>: <why>`.
 
+**Why isn't this moving? (mf-pg06.8).** The queue page starts with one plain sentence for each
+queue and branch that is held up: what it waits for, since when, and what releases it; past five,
+the longest waits show and the rest fold away, and "Nothing is stuck." stands only when nothing the page shows waits.
+`mf queue` prints the same sentences under its rows, and they are in the API (`waits` on a row of
+`/api/queue`, the queue's own as `queue_waits`, and `waits` and `branches` in a repo's merge queue
+view): `kind`, `text`, `since`, `until`, `run`, `job`, `commit` (the run's, when it isn't the
+branch's own). A branch the queue dropped says so, with its run, until it is pushed to or queued
+again, since the time the audit log gives the drop; a refused merge is said in words, never as
+mf's own data, and a review asked for or changes requested since are said beside it. Where main's
+policy holds merges on unresolved threads, a branch on its way to main says how many are open, and
+is not called ready to merge. A branch waiting for its own agent, and a
+job running as usual, say it in their own rows only. A running job says its machine, the usual time
+(the median of its last 20 passes in mf's own boxes, from the third on) and when its time limit
+ends it, and "much slower than usual" past twice that and five minutes over. The sentences are made
+while the board is built in the background, so a mf just started shows the queue's own only. They
+name no other repository, though its boxes and the drain are shared. **What an owner writes in
+`mf ci drain --why`, and the names of machines, are read by everyone who can read any
+repository**: put nothing there that they may not see. mf can't say why a machine is
+slow, when a person will act or when room frees; a job can say what it waits for itself with the
+`waiting` mark (Marked lines, below).
+
 ## Credentials
 
 Tokens live in the server's SQLite database, `MF_ROOT/mf.db` (mf-chb.1; an older `users.toml`
@@ -996,6 +1017,10 @@ git config --global credential.https://home1.local:20000.helper \
   - `error`, `warning`, `notice`: an annotation, as in `annotations.jsonl`. Keys `file`, `line`,
     `title`, `gate`; a message.
   - `progress`: keys `n` (required) and `total`, integers; the latest wins.
+  - `waiting`: key `until` (required, unix seconds); the message says what the job waits for. The
+    queue page and `mf queue` show it until then (mf-pg06.8); the latest wins. A deploy's wait for
+    its next turn, say. A job that goes on before that time ends the wait with a mark whose
+    `until` is now (`until=$(date +%s)`, with any message).
 
   In values escape `%`, CR, LF, space and `:` as `%25`, `%0D`, `%0A`, `%20` and `%3A`; in the
   message `%`, CR and LF (the first `::` ends the keys). Keys are lowercase, each at most once;

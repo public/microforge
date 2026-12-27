@@ -381,6 +381,8 @@ struct CachedBoard {
     items: Vec<Value>,
     started: chrono::DateTime<chrono::Utc>,
     built: chrono::DateTime<chrono::Utc>,
+    /// The last rebuild failed: what is shown is older than it should be (mf-pg06.8).
+    failed: bool,
 }
 
 static BOARD_CACHE: Mutex<Option<std::collections::HashMap<PathBuf, CachedBoard>>> = Mutex::new(None);
@@ -398,7 +400,31 @@ fn board_cache_put(repo: &Path, items: Vec<Value>, started: chrono::DateTime<chr
     if m.len() > 1000 {
         m.clear();
     }
-    m.insert(repo.to_path_buf(), CachedBoard { items, started, built });
+    m.insert(repo.to_path_buf(), CachedBoard { items, started, built, failed: false });
+}
+
+fn board_cache_failed(repo: &Path) {
+    if let Some(c) = BOARD_CACHE.lock().unwrap().as_mut().and_then(|m| m.get_mut(repo)) {
+        c.failed = true;
+    }
+}
+
+/// A cached board's rows, each saying how old they are.
+fn aged(c: CachedBoard, age: i64) -> Vec<Value> {
+    let stale = stale_since(&c);
+    let mut rows = c.items;
+    for o in rows.iter_mut().filter_map(Value::as_object_mut) {
+        o.insert("queue_age_s".into(), json!(age));
+        if let Some(since) = &stale {
+            o.insert("stale_since".into(), json!(since));
+        }
+    }
+    rows
+}
+
+/// Since when a board is old, when its rebuild failed: the time the copy shown was built.
+fn stale_since(c: &CachedBoard) -> Option<String> {
+    c.failed.then(|| c.built.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 fn queue_is_building(repo: &Path) -> bool {
@@ -1129,7 +1155,7 @@ impl Forge {
         if crate::policy::unresolved_threads_hold(&repo)
             && let Some((_, at, _)) = crate::review::of_branch(&repo, &full)?.filter(|(_, _, d)| d.closed.is_none())
         {
-            let open: Vec<String> = crate::review::threads(&repo, &at)?
+            let open: Vec<(String, Value)> = crate::review::threads(&repo, &at)?
                 .into_iter()
                 .filter(|t| matches!(t.state.as_str(), "open" | "addressed"))
                 .map(|t| {
@@ -1142,13 +1168,13 @@ impl Forge {
                         })
                         .unwrap_or_default();
                     let said = t.messages.first().and_then(|m| m.body.as_deref()).and_then(|b| b.lines().next()).unwrap_or("");
-                    format!("thread {} is {}{at}: {said}", t.id, t.state)
+                    (format!("thread {} is {}{at}: {said}", t.id, t.state), json!({ "id": t.id, "at": at }))
                 })
                 .collect();
             if !open.is_empty() {
-                let mut reasons = open;
+                let (mut reasons, threads): (Vec<String>, Vec<Value>) = open.into_iter().unzip();
                 reasons.push(format!("this repo's policy holds merges on unresolved threads: resolve or dismiss them (mf review threads {} --open)", full.trim_start_matches("refs/heads/")));
-                return Err(Error::Refused(json!({ "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons })));
+                return Err(Error::Refused(json!({ "error": "merge refused", "ref": full, "sha": sha, "reasons": reasons, "threads": threads })));
             }
         }
         // Human-only paths (mf-spl.1, mf-spl.6): a merge changing one needs the person's passkey
@@ -1173,7 +1199,7 @@ impl Forge {
                             "id": ask.id, "user": action.user, "action": action.text, "url": ask.url, "state": "expired"
                         })),
                         crate::approvals::Approval::Refused(why) => {
-                            return Err(Error::Refused(json!({ "error": format!("approval refused: {why}") })));
+                            return Err(Error::Refused(json!({ "error": format!("approval refused: {why}"), "approver": p.user })));
                         }
                     }
                 }
@@ -1396,7 +1422,7 @@ impl Forge {
 
     /// Whether the person who was asked about `full`'s merge has signed what `sha`'s needs
     /// (mf-elq1). False when nobody was asked or it can't be told.
-    fn passkey_signed(&self, repo_name: &str, repo: &std::path::Path, full: &str, sha: &str) -> bool {
+    pub(crate) fn passkey_signed(&self, repo_name: &str, repo: &std::path::Path, full: &str, sha: &str) -> bool {
         let Some(user) = crate::merge_asks::asked_of(&self.root, repo_name, full) else { return false };
         matches!(crate::merge_queue::passkey_needed(self, repo, repo_name, full, sha, &user), Ok(None))
     }
@@ -1452,7 +1478,7 @@ impl Forge {
         // best effort because taking the mark only controls when the cache next rebuilds.
         take_board_dirty(&self.root.dir, name);
         let started = chrono::Utc::now();
-        let items = self.queue_with(Some(name), fill_threads, None, None, false)?.as_array().cloned().unwrap_or_default();
+        let items = self.queue_with(Some(name), fill_threads, None, None, false).inspect_err(|_| board_cache_failed(path))?.as_array().cloned().unwrap_or_default();
         board_cache_put(path, items.clone(), started, chrono::Utc::now());
         Ok(items)
     }
@@ -1516,13 +1542,7 @@ impl Forge {
                 if board_dirty(&self.root.dir, &name) || age >= 30 {
                     self.kick_board_build(&name, &path, 2);
                 }
-                let mut rows = c.items;
-                for row in rows.iter_mut() {
-                    if let Some(o) = row.as_object_mut() {
-                        o.insert("queue_age_s".into(), json!(age));
-                    }
-                }
-                items.append(&mut rows);
+                items.append(&mut aged(c, age));
                 continue;
             }
             // Cold: no copy yet. One guarded build (up to BOARD_READ_WAIT) or a fast 503.
@@ -1543,13 +1563,7 @@ impl Forge {
                 None => match board_cached(&path) {
                     Some(c) => {
                         let age = (chrono::Utc::now() - c.built).num_seconds().max(0);
-                        let mut rows = c.items;
-                        for row in rows.iter_mut() {
-                            if let Some(o) = row.as_object_mut() {
-                                o.insert("queue_age_s".into(), json!(age));
-                            }
-                        }
-                        items.append(&mut rows);
+                        items.append(&mut aged(c, age));
                     }
                     None => return Err(Error::Unavailable(format!("{name}'s queue board is still being built: retry shortly"))),
                 },
@@ -1778,8 +1792,13 @@ impl Forge {
             .and_then(|git_ref| batch.get("batch").and_then(Value::as_array)?.iter().find(|b| b["ref"] == git_ref).cloned())
             .unwrap_or(Value::Null);
         let next = batch.get("next").cloned().unwrap_or_else(|| json!([]));
+        // The queue's own sentences (mf-pg06.8); each branch's come from the board's copy.
+        let queued_at = crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)).unwrap_or_default();
+        let gather = crate::waiting::gather::Repo::read(self, name, queued_at, self.spooled()?);
+        let main = git::resolve(&repo, MAIN)?;
         Ok(json!({
             "repo": name,
+            "waits": gather.top(main.as_deref()),
             "paused": crate::merge_queue::pause::paused(&self.root, name),
             "places": places,
             "batch": batch,
@@ -1846,6 +1865,16 @@ impl Forge {
                 }
                 None => self.merge_queue_view(&name)?,
             };
+            let mut view = view;
+            // What each branch waits for, from the board's copy (mf-pg06.8): no work on this
+            // request. Absent until the board has been built once.
+            if let (Some(board), Some(o)) = (board_cached(&path), view.as_object_mut()) {
+                let rows: Vec<Value> = board.items.iter().filter(|i| i["waits"].as_array().is_some_and(|w| !w.is_empty())).map(|i| json!({ "ref": i["ref"], "waits": i["waits"] })).collect();
+                o.insert("branches".into(), json!(rows));
+                if let Some(since) = stale_since(&board) {
+                    o.insert("stale_since".into(), json!(since));
+                }
+            }
             out.push(view);
         }
         if only.is_some() {
@@ -1979,6 +2008,10 @@ impl Forge {
             let review_notes = &base.review_notes;
             let newest = &base.newest;
             let stacked = &base.stacked;
+            // Why each branch and the queue aren't moving (mf-pg06.8).
+            let gather = crate::waiting::gather::Repo::read(self, &name, since.clone(), spooled.clone());
+            let queue_held = gather.held();
+            let top = gather.top(main.as_deref());
             for (full, sha) in branches.clone() {
                 let check = owned.as_ref().is_none_or(|mine| mine.contains(&full));
                 let mut pending = false;
@@ -2119,7 +2152,7 @@ impl Forge {
                     None
                 };
                 let stacked_on = stacked.get(&full).map(|r| r.trim_start_matches("refs/heads/").to_string());
-                let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why, "paused": paused }));
+                let queued = entry.map(|(n, e)| json!({ "place": n, "state": e.state, "why": e.why, "paused": paused, "added": e.added }));
                 // A queue entry being tested waits on its candidate's run (the branch on main, with
                 // the `on: merge_queue` jobs), not the branch's own, which has long passed: show that
                 // run (Alex, 2026-12-06: finished-looking rows sat in the queue for minutes).
@@ -2136,6 +2169,7 @@ impl Forge {
                     None => (sha.clone(), ci.clone().filter(|n| n.sha == sha), ci_status.clone(), if full == MAIN { crate::store::RUN_MAIN } else { crate::store::RUN_BRANCH }),
                 };
                 let running = run_note.as_ref().filter(|n| n.status == "running");
+                let dropped = drops.iter().find(|d| d.repo == name && d.git_ref == full && d.head == sha && queued.is_none());
                 let mut row = json!({
                     "repo": name,
                     "ref": full,
@@ -2154,7 +2188,8 @@ impl Forge {
                     "ci_duration_s": run_note.as_ref().and_then(|n| n.duration_s),
                     "warning_count": run_note.as_ref().map(|n| n.warning_count()).unwrap_or(0),
                     // Why the queue dropped it, while it's where it was then (mf-ab8).
-                    "dropped": drops.iter().find(|(r, f, _, at)| r == &name && f == &full && at == &sha && queued.is_none()).map(|(_, _, why, _)| why.clone()),
+                    "dropped": dropped.map(|d| d.why.clone()),
+                    "dropped_candidate": dropped.and_then(|d| d.candidate.clone()),
                     "ahead": ahead,
                     "epic": issue.as_deref().and_then(epic_of),
                     "merge": merge["merge"],
@@ -2188,6 +2223,9 @@ impl Forge {
                     "waiting_on": waiting_on,
                     "why": why,
                 });
+                let waits = gather.row(&row, run_note.as_ref(), &batch, &queue_held);
+                row["waits"] = json!(waits);
+                row["queue_waits"] = json!(top);
                 // The repo's batch sizing in force (mf-olrp): n per batch, pass rate p, its
                 // weighted seen/bad history, and the settings read from main.
                 if let Some(o) = row.as_object_mut() {
@@ -3837,7 +3875,7 @@ fn whole(had: &[FileInfo], files: &[(String, PathBuf)], signing: Option<&Vec<&(S
 mod tests;
 
 /// The repo a merge ask names (`merge <ref> at <sha> into main of <repo>, ...`); None for any other ask.
-fn merge_ask_repo(action: &str) -> Option<&str> {
+pub(crate) fn merge_ask_repo(action: &str) -> Option<&str> {
     let rest = action.strip_prefix("merge ")?;
     let (_, rest) = rest.split_once(" at ")?;
     let (_, rest) = rest.split_once(" into main of ")?;

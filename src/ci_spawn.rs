@@ -4621,6 +4621,10 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         w.no_run_by = None;
         w.deadline_probe = None;
         w.name_said = None;
+        if let Some(rec) = w.record.as_ref().filter(|_| w.job_box) {
+            let ends_at = chrono::Utc::now().timestamp() + rec.timeout.as_secs() as i64;
+            crate::waiting::job_box(&rec.job.repo, rec.job.run, &rec.job.job, feed.node(&w.secret), ends_at);
+        }
         if w.run.is_some() {
             w.queued = None;
         }
@@ -5789,6 +5793,10 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
         spawned: None,
         spawned_unix: b.started,
     };
+    // One found already running: its time counts from its recorded start (mf-wi4z).
+    if b.job_box && b.fetched && b.started > 0 {
+        crate::waiting::job_box(&b.repo, b.run.max(0) as u64, &b.job, feed.node(&b.secret), b.started + b.timeout_s.max(0));
+    }
     ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), root: root.to_path_buf(), watch, done: Some(done) }));
 }
 

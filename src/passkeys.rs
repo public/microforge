@@ -775,7 +775,9 @@ function say(t) { document.getElementById('out').textContent = t; }
 // How long ago an RFC 3339 time was, and a duration in seconds, as people say them (mf-v5v).
 function ago(iso) { const t = Date.parse(iso); if (!t) return ''; const s = Math.max(0, (Date.now() - t) / 1000);
   return s < 60 ? 'now' : s < 3600 ? Math.round(s / 60) + ' min ago' : s < 86400 ? Math.round(s / 3600) + ' h ago' : Math.round(s / 86400) + ' d ago'; }
-function took(s) { return s == null ? '' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h'; }
+// A board that couldn't be rebuilt (mf-pg06.8): since when, with the day when that isn't today.
+function oldWords(at) { const d = new Date(at), day = d.toDateString() === new Date().toDateString() ? '' : ' on ' + d.getDate() + ' ' + 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[d.getMonth()]; return 'mf couldn\'t work this out again: it shows how things stood at ' + d.toTimeString().slice(0, 5) + day + '.'; }
+function took(s) { return s == null ? '' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 86400 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' d'; }
 </script><body class="ma-grid">"#;
 
 /// `GET /ui/enrol?code=...`: makes a passkey for the code's person.

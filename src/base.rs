@@ -158,6 +158,16 @@ pub struct LiveJob {
     pub progress_n: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_total: Option<u64>,
+    /// What it said it waits for (the `waiting` mark, mf-pg06.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<LiveWait>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveWait {
+    /// Unix seconds.
+    pub until: i64,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

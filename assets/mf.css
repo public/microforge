@@ -32,9 +32,9 @@ a { color: var(--ma-fg); text-underline-offset: .2em; }
 /* The page's sections and lists are ma's subgrids: #body is the 12 content columns, each section
    a subgrid of it, and each .ma-list row a subgrid of the section (ma's layout and parts). */
 #body { grid-column: 2 / -2; }
-#body, .mf-section, .file { display: grid; grid-template-columns: subgrid; min-width: 0; }
-.mf-section, .file { grid-column: 1 / -1; }
-#body > *, .mf-section > *, .file > * { grid-column: 1 / -1; }
+#body, .mf-section, .file, .mf-more { display: grid; grid-template-columns: subgrid; min-width: 0; }
+.mf-section, .file { grid-column: 1 / -1; } .mf-more::details-content { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; }
+#body > *, .mf-section > *, .file > *, .mf-more > * { grid-column: 1 / -1; }
 .mf-job { cursor: pointer; }
 .mf-job:hover, .mf-job.on { background: var(--ma-raised); }
 
@@ -54,10 +54,38 @@ a { color: var(--ma-fg); text-underline-offset: .2em; }
 [data-key].mf-settle { animation: mf-settle var(--ma-t3) var(--ma-settle); }
 @keyframes mf-settle { from { opacity: 0; translate: 0 var(--ma-h); } }
 
-.when { color: var(--ma-fg-2); white-space: nowrap; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
+.when { color: var(--ma-fg-2); white-space: nowrap; font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); } .ma-list-sub .when { white-space: normal; }
 
 /* A queue row's branch with its open threads after it. */
 .branch { display: inline-flex; flex-wrap: wrap; gap: 0 var(--ma-r2); }
+
+/* The queue's lines (mf-vkss): a run's, under its section's head. They are sentences in the page's
+   ink. */
+.mf-line { margin: var(--ma-h) 0; color: var(--ma-fg-2); } .mf-said { display: block; }
+/* The waits past the fifth (mf-pg06.8). */
+.mf-more > summary { cursor: pointer; color: var(--ma-fg-2); margin-block: var(--ma-h); }
+/* The queue's rows start where their heading does (Oval, 2026-12-24). ma places a list's parts on the
+   page grid, whose first column is the margin; #body is already the content columns, so ma's places
+   put every row one column in. Here they are counted from #body's first column, and a row's state
+   reaches its right edge. */
+.mf-flush { --ma-list-id: 1 / 6; --ma-list-end: 6 / -1; --ma-list-name: 1 / -1; --ma-list-sub: 1 / -1; --ma-list-actions: 1 / -1; }
+/* On a phone a row with no state has its name beside its place, and a job (no place) its name beside
+   its state: neither leaves a line with one short word on it. */
+.mf-flush li.mf-plain { --ma-list-id: 1 / 3; --ma-list-name: 3 / -1; --ma-list-sub: 3 / -1; }
+.mf-flush li.mf-jobrow { --ma-list-name: 1 / -1; --ma-list-end: 1 / -1; } /* a phone: the job's name has the row, its state the next */
+/* A wait's name is a branch, often long: its time takes the last quarter only (mf-pg06.8). */
+.mf-flush li.mf-stuck { --ma-list-name: 1 / 10; --ma-list-end: 10 / -1; }
+@media (min-width: 56rem) {
+  .mf-flush, .mf-flush li.mf-plain, .mf-flush li.mf-stuck { --ma-list-id: 1 / 2; --ma-list-name: 2 / 10; --ma-list-end: 10 / -1; --ma-list-sub: 2 / 10; --ma-list-actions: 10 / -1; }
+  .mf-flush li.mf-jobrow { --ma-list-id: 1 / 2; --ma-list-name: 2 / 7; --ma-list-end: 7 / -1; --ma-list-sub: 2 / -1; }
+  /* A wait has no place in a list: its name and sentence start where the heading does (mf-pg06.8). */
+  .mf-flush li.mf-stuck { --ma-list-name: 1 / 10; --ma-list-sub: 1 / 10; }
+}
+/* Long names wrap onto the next baseline, never widen the page: a branch beside its threads, a
+   section's title, a row's state at phone width. */
+.branch > *, .ma-section-head > :is(h2, h3) { min-width: 0; overflow-wrap: anywhere; }
+.ma-list-end .s { white-space: normal; line-height: var(--ma-lh); }
+.ma-list-end .s::before { align-self: flex-start; margin-top: calc((1lh - .62em) / 2); } /* level with the first line */
 .branch > a + a { color: var(--ma-fg-2); font-size: var(--ma-size-small); }
 
 /* The review page: its filters, threads and their words (the authored voice). */

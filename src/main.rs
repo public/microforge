@@ -73,6 +73,7 @@ mod policy;
 mod prior_failures;
 mod refs;
 mod reviews;
+mod waiting;
 mod web;
 mod token_api;
 mod token_renewal;
@@ -902,6 +903,10 @@ enum CiCmd {
         /// and CI goes on (for a deploy that renews it while it waits).
         #[arg(long = "for", value_name = "SECONDS", conflicts_with_all = ["off", "status", "in_turn", "wait"])]
         lease: Option<u64>,
+        /// Why CI is drained, in a few words ("wicket deploy"): the queue page says it with who
+        /// and until when (mf-vkss). A renewal without it keeps the last one.
+        #[arg(long, conflicts_with_all = ["off", "status", "in_turn"])]
+        why: Option<String>,
     },
     /// The GitHub box's program (mf-200p): push the request's commit to GitHub, wait for its
     /// run, print its report, delete the branch, write the result. Run by mf in its own box.
@@ -1732,7 +1737,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             return Ok(if passed { 0 } else { 1 });
         }
         Cmd::Ci { cmd: CiCmd::Run { branch, first } } => client()?.ci_run(&repo()?, branch, *first)?,
-        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait, except, lease } } => {
+        Cmd::Ci { cmd: CiCmd::Drain { off, status, in_turn, wait, except, lease, why } } => {
             if *lease == Some(0) {
                 bail!("--for needs a positive number of seconds");
             }
@@ -1741,7 +1746,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             let except = except.clone().or_else(|| std::env::var("MF_SHA").ok().filter(|s| !s.is_empty()).and_then(|sha| repo().ok().map(|r| format!("{r}@{sha}"))));
             let except = &except;
             let lets_through = (!*off && !*status && !*in_turn).then_some(except.as_deref()).flatten();
-            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain_except(!*off, *in_turn, *lease, lets_through)? };
+            let mut v = if *status { c.ci_drain_state()? } else { c.ci_drain_why(!*off, *in_turn, *lease, lets_through, why.as_deref())? };
             let mine = |r: &serde_json::Value| except.as_deref().is_some_and(|e| e.split_once('@').is_some_and(|(repo, sha)| r["repo"] == repo && r["sha"] == sha));
             let busy = |v: &serde_json::Value| v["running"].as_array().is_some_and(|r| r.iter().any(|x| !mine(x))) || v["before_turn"].as_u64().unwrap_or(0) > 0;
             if let Some(secs) = wait {
@@ -1765,7 +1770,13 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
             let n = v["running"].as_array().map_or(0, Vec::len);
             let state = match (v["draining"] == true, v["turn"].as_i64()) {
-                (true, _) => "draining: no new runs start".to_string(),
+                (true, _) => {
+                    // Until when and why (mf-vkss), as the queue page says them, after the words
+                    // scripts look for.
+                    let until = v["until"].as_i64().and_then(|u| chrono::DateTime::from_timestamp(u, 0)).map(|t| format!(" until {}", t.format("%H:%M UTC"))).unwrap_or_default();
+                    let why = v["why"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
+                    format!("draining: no new runs start{until}{why}")
+                }
                 (false, Some(_)) => format!("draining in turn: {} queued commit(s) still run first, later ones wait", v["before_turn"].as_u64().unwrap_or(0)),
                 (false, None) => "not draining".to_string(),
             };

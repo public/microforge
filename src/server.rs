@@ -809,7 +809,7 @@ fn need(body: &Value, query: &str, key: &str) -> Result<String, Error> {
 /// a repo whose runs keep failing (a ref mf can't write) shows here, with when each is due.
 /// What people call wicket's node "local" (`[ci.spawn] local_node`, mf-8h24), for the waiting
 /// list's words; None when CI doesn't spawn boxes or its config can't be read.
-fn local_node(forge: &Forge) -> Option<String> {
+pub(crate) fn local_node(forge: &Forge) -> Option<String> {
     match crate::ci_settings::Settings::load(&forge.root) {
         Ok(s) => match s.sandbox {
             crate::ci_settings::Sandbox::Spawn(r) => r.local_node,
@@ -882,6 +882,16 @@ fn drain_except(body: &Value) -> Result<Option<Vec<(String, String)>>, Error> {
     Ok(Some(list.into_iter().map(one).collect::<Result<Vec<_>, _>>()?))
 }
 
+/// A drain's `why` (mf-vkss): the holder's own words, which the queue page says beside who and
+/// until when; None when not given.
+fn drain_why(body: &Value) -> Result<Option<&str>, Error> {
+    match body.get("why") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(w)) if w.chars().count() <= 200 && !w.chars().any(char::is_control) => Ok(Some(w.as_str())),
+        Some(_) => Err(Error::BadRequest("why: a short line of text, at most 200 characters".into())),
+    }
+}
+
 /// A drain that came on, went off or lets other runs through (mf-ivaz), in every repo's audit: it
 /// holds them all. A lease's renewal is not audited.
 fn audit_drain(forge: &Forge, p: &Principal, draining: bool, lease: Option<u64>) {
@@ -908,7 +918,10 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     let as_json = |v: Vec<(String, String)>| -> Vec<Value> { v.into_iter().map(|(r, s)| json!({ "repo": r, "sha": s })).collect() };
     let turn = crate::ci_drain::turn(forge)?;
     let nodes = crate::ci_nodes::suspects_json(&forge.root.dir);
-    Ok(json!({ "draining": draining, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "warm_text": crate::ci_prune::warning(&forge.root.dir), "warm_sizes": crate::ci_prune::sizes_text(&forge.root.dir), "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
+    // Who holds the drain, until when (unix seconds; none without a lease) and why (mf-vkss).
+    let pz = crate::ci_drain::paused().filter(|_| draining);
+    let (by, until, why) = pz.map_or((None, None, None), |z| (z.by, z.until, z.why));
+    Ok(json!({ "draining": draining, "by": by, "until": until, "why": why, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "warm_text": crate::ci_prune::warning(&forge.root.dir), "warm_sizes": crate::ci_prune::sizes_text(&forge.root.dir), "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
 }
 
 /// The longest a CI status request (`wait=`), or a wait for a repo's change (`changes`), waits.
@@ -1125,7 +1138,11 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             if through.is_some() && (on != Some(true) || in_turn) {
                 return Err(Error::BadRequest("except needs drain: true and cannot be used with in_turn".into()));
             }
-            let ((draining, running), moved) = crate::ci_drain::drain_through(if in_turn { None } else { on }, lease, Some(&p.actor()), through);
+            let why = drain_why(body)?;
+            if why.is_some() && (on != Some(true) || in_turn) {
+                return Err(Error::BadRequest("why needs drain: true and cannot be used with in_turn".into()));
+            }
+            let ((draining, running), moved) = crate::ci_drain::drain_through(if in_turn { None } else { on }, lease, Some(&p.actor()), through, why);
             if moved {
                 audit_drain(forge, p, draining, lease);
             }
@@ -1528,6 +1545,17 @@ mod tests {
         assert_eq!(drain_except(&json!({ "except": ["a@1", "b@2"] })).unwrap().map(|v| v.len()), Some(2));
         for bad in [json!({ "except": "abc" }), json!({ "except": "@abc" }), json!({ "except": [1] }), json!({ "except": 3 })] {
             assert!(matches!(drain_except(&bad), Err(Error::BadRequest(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_drain_says_why_in_a_short_line_or_is_a_bad_request() {
+        // mf-vkss: `mf ci drain --why "wicket deploy"`; the queue page shows it.
+        assert_eq!(drain_why(&json!({})).unwrap(), None);
+        assert_eq!(drain_why(&json!({ "why": null })).unwrap(), None);
+        assert_eq!(drain_why(&json!({ "why": "wicket deploy" })).unwrap(), Some("wicket deploy"));
+        for bad in [json!({ "why": 3 }), json!({ "why": "x".repeat(201) }), json!({ "why": "two\nlines" })] {
+            assert!(matches!(drain_why(&bad), Err(Error::BadRequest(_))), "{bad}");
         }
     }
 

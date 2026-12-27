@@ -7,8 +7,9 @@
 //! ```
 //!
 //! is a mark: `test-failed` (keys `test`, required, `classname`, `file`, `line`), `error`,
-//! `warning` or `notice` (keys `file`, `line`, `title`, `gate`; a message), or `progress` (keys
-//! `n`, required, and `total`). Values escape `%`, CR, LF, space and `:` as `%25`, `%0D`, `%0A`,
+//! `warning` or `notice` (keys `file`, `line`, `title`, `gate`; a message), `progress` (keys
+//! `n`, required, and `total`), or `waiting` (key `until`, required, in unix seconds; a message
+//! saying what the job waits for, which the queue page and `mf queue` show until then, mf-pg06.8). Values escape `%`, CR, LF, space and `:` as `%25`, `%0D`, `%0A`,
 //! `%20` and `%3A`; the message escapes `%`, CR and LF. Unknown keys are ignored; an unknown kind,
 //! a missing required key, a bad escape or a line over 8 KiB makes the line ignored (named in the
 //! job's log at its end). A line with another marker, or not at column 0, is ordinary output, so
@@ -135,6 +136,8 @@ pub enum Mark {
     /// An annotation, as `annotations.jsonl` has it (checked).
     Annotation(serde_json::Value),
     Progress { n: u64, total: Option<u64> },
+    /// The job waits for something until then, and says what (mf-pg06.8).
+    Waiting { until: i64, why: String },
 }
 
 fn unescape(s: &str) -> Result<String, String> {
@@ -190,6 +193,14 @@ fn parse_rest(len: usize, rest: &str) -> Result<Mark, String> {
             crate::ci::check_annotation(&a.to_string()).map(Mark::Annotation)
         }
         "progress" => Ok(Mark::Progress { n: num("n")?.ok_or("progress needs n=")?, total: num("total")? }),
+        "waiting" => {
+            let until = num("until")?.and_then(|u| i64::try_from(u).ok()).ok_or("waiting needs until=, unix seconds")?;
+            let why: String = message.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').chars().take(200).collect();
+            if why.is_empty() {
+                return Err("waiting needs a message: what it waits for".into());
+            }
+            Ok(Mark::Waiting { until, why })
+        }
         other => Err(format!("unknown kind {other:?}")),
     }
 }
@@ -230,6 +241,8 @@ pub struct Marks {
     pub tests: Vec<Mark>,
     pub annotations: Vec<serde_json::Value>,
     pub progress: Option<(u64, Option<u64>)>,
+    /// The last `waiting` mark: until when, and for what.
+    pub waiting: Option<(i64, String)>,
     pub wrong: Vec<String>,
 }
 
@@ -246,6 +259,10 @@ impl Marks {
             }
             Some(Ok(Mark::Progress { n, total })) => {
                 self.progress = Some((n, total));
+                false
+            }
+            Some(Ok(Mark::Waiting { until, why })) => {
+                self.waiting = Some((until, why));
                 false
             }
             Some(Ok(m @ Mark::TestFailed { .. })) => {
@@ -329,6 +346,7 @@ impl Marks {
             errors: self.annotations.iter().filter(|a| a["level"] == "error").take(LIVE_ERRORS_MAX).map(|a| a["title"].as_str().or(a["message"].as_str()).unwrap_or("").chars().take(200).collect()).collect(),
             progress_n: self.progress.map(|p| p.0),
             progress_total: self.progress.and_then(|p| p.1),
+            waiting: self.waiting.clone().map(|(until, why)| crate::base::LiveWait { until, why }),
         }
     }
 }
@@ -356,6 +374,7 @@ struct Watch {
     news_since: Option<Instant>,
     last_news: Instant,
     progress_said: Option<(u64, Option<u64>)>,
+    waiting_said: Option<(i64, String)>,
     progress_at: Instant,
     on_live: std::sync::Arc<OnLive>,
     /// A call of on_live under way (one at a time; the next one carries the latest report), and
@@ -374,7 +393,7 @@ pub fn watch(log: &Path, mark: &str, on_live: OnLive) {
     let now = Instant::now();
     let mut w = WATCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     w.retain(|x| x.log != log);
-    w.push(Watch { log: log.to_path_buf(), mark: mark.into(), offset: 0, lines: 0, partial: vec![], marks: Marks::default(), news_since: None, last_news: now, progress_said: None, progress_at: now, on_live: std::sync::Arc::new(on_live), busy: Default::default(), gone: Default::default() });
+    w.push(Watch { log: log.to_path_buf(), mark: mark.into(), offset: 0, lines: 0, partial: vec![], marks: Marks::default(), news_since: None, last_news: now, progress_said: None, waiting_said: None, progress_at: now, on_live: std::sync::Arc::new(on_live), busy: Default::default(), gone: Default::default() });
     drop(w);
     WATCHER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("mf-marks".into()).spawn(|| {
@@ -465,13 +484,16 @@ fn tick() {
             let tell = w.news_since.is_some_and(|s| now.duration_since(w.last_news) >= QUIET || now.duration_since(s) >= MAX_WAIT);
             let progress = w.marks.progress != w.progress_said && now.duration_since(w.progress_at) >= PROGRESS_EVERY;
             // One call at a time per job: what this one would say waits for the next tick.
-            if !(tell || progress) || w.busy.swap(true, SeqCst) {
+            // What a job waits for is on its note at once: somebody may be asking.
+            let waits = w.marks.waiting != w.waiting_said;
+            if !(tell || progress || waits) || w.busy.swap(true, SeqCst) {
                 continue;
             }
             if tell {
                 w.news_since = None;
             }
             w.progress_said = w.marks.progress;
+            w.waiting_said = w.marks.waiting.clone();
             w.progress_at = now;
             calls.push((w.on_live.clone(), w.marks.live(), tell, Idle(w.busy.clone()), w.gone.clone()));
         }
@@ -516,6 +538,19 @@ mod tests {
         for bad in [format!("::{M} bogus::x"), format!("::{M} test-failed file=a.rs::x"), format!("::{M} error::%zz"), format!("::{M} error file=/etc/passwd::x"), format!("::{M} progress n=-1::"), format!("::{M} error::{}", "x".repeat(LINE_MAX))] {
             assert!(p(&bad).unwrap().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_waiting_mark_says_on_the_live_report_what_the_job_waits_for_and_until_when() {
+        // mf-pg06.8: a deploy script's wait, which mf can't know otherwise.
+        let log = format!("::{M} waiting until=1798290000::one  deploy per 30 minutes.\n::{M} waiting until=1798290600::room on home1\n");
+        let m = Marks::of_text(&log, M);
+        assert_eq!(m.live().waiting.map(|w| (w.until, w.why)), Some((1798290600, "room on home1".to_string())), "the last one stands");
+        assert!(m.final_annotations().is_empty() && m.wrong.is_empty(), "{:?}", m.wrong);
+        for bad in [format!("::{M} waiting::room"), format!("::{M} waiting until=soon::room"), format!("::{M} waiting until=1798290000::")] {
+            assert!(parse_line(&bad, M).unwrap().is_err(), "{bad}");
+        }
+        assert_eq!(parse_line(&format!("::{M} waiting until=1798290000::a.\tb"), M).unwrap().unwrap(), Mark::Waiting { until: 1798290000, why: "a. b".into() });
     }
 
     #[test]
