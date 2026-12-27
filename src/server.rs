@@ -1298,7 +1298,9 @@ fn lfs_error(e: Error) -> Resp {
             (500, "internal error".to_string())
         }
     };
-    lfs_json(code, &json!({ "message": m }))
+    let resp = lfs_json(code, &json!({ "message": m }));
+    // An LFS 503 is a wait (a GC pass deleting that object, mf-7ljf); git-lfs tries again.
+    if code == 503 { resp.with_header("Retry-After", "30") } else { resp }
 }
 
 /// The body of an LFS request, as JSON (the batch's and verify's are small).
@@ -1510,6 +1512,13 @@ mod tests {
     use super::*;
     use crate::config::{NewToken, Role, Root};
     use std::time::Duration;
+
+    #[test]
+    fn an_lfs_503_says_when_to_try_again() {
+        let retry = |e| lfs_error(e).header_value("Retry-After");
+        assert_eq!(retry(Error::Unavailable("cleaning up".into())), Some("30".into()));
+        assert_eq!(retry(Error::NotFound("no".into())), None);
+    }
 
     #[test]
     fn a_drain_names_the_runs_it_lets_through_as_repo_at_commit() {

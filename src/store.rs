@@ -335,6 +335,16 @@ pub fn open(root: &Path) -> Result<Connection> {
     // reports. One row, replaced by each pass: only the newest one is worth keeping, and a row
     // already present when a restored mf.db arrives must be replaced, not fail its insert.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_gc (id INTEGER PRIMARY KEY CHECK (id = 1), at TEXT NOT NULL, objects INTEGER NOT NULL, chunks INTEGER NOT NULL, claims INTEGER NOT NULL, grace_days INTEGER NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
+    // What keeps a GC pass and the store's writers off each other's keys (mf-7ljf, lfs/guard.rs).
+    // An older mf ignores both.
+    retry_busy(|| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lfs_written (seq INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS lfs_deleting (id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, key TEXT NOT NULL, pass TEXT NOT NULL, at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS lfs_deleting_hash ON lfs_deleting (hash);",
+        )
+    })
+    .with_context(|| format!("setting up {}", path.display()))?;
     // Identities (mf-7b2.4): a principal (an actor: an agent's name or a person) as known to another
     // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -2241,6 +2251,19 @@ pub fn with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T
     r
 }
 
+/// Like `with_file_lock`, but shared: any number of holders at once, and none beside a
+/// `with_file_lock` of the same path.
+pub fn with_shared_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).with_context(|| format!("opening {}", path.display()))?;
+    lock.lock_shared().with_context(|| format!("locking {}", path.display()))?;
+    let r = f();
+    let _ = lock.unlock();
+    r
+}
+
 /// Like `with_file_lock`, but returns `None` instead of waiting when another holder has `path`:
 /// for an optional off-path job (a mirror push after a merge) that must never park a thread.
 pub fn try_with_file_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
@@ -3008,8 +3031,18 @@ pub fn lfs_objects(c: &Connection) -> Result<Vec<LfsObject>> {
 
 /// Say an object was referenced in this pass: every repo's row for it moves together, so the
 /// grace starts from the last ref any of them reaches, not one repo's older upload.
-pub fn lfs_touch(c: &Connection, oid: &str, seen: &str) -> Result<()> {
-    c.execute("UPDATE lfs_objects SET seen = ?1 WHERE oid = ?2", params![seen, oid])?;
+pub fn lfs_touch(c: &Connection, oid: &str, seen: &str) -> Result<usize> {
+    Ok(c.execute("UPDATE lfs_objects SET seen = ?1 WHERE oid = ?2", params![seen, oid])?)
+}
+
+/// `lfs_touch` if `repo` holds `oid`, both in one statement: whether it does.
+pub fn lfs_touch_if_held(c: &Connection, repo: &str, oid: &str, seen: &str) -> Result<bool> {
+    Ok(c.execute("UPDATE lfs_objects SET seen = ?1 WHERE oid = ?2 AND EXISTS (SELECT 1 FROM lfs_objects WHERE repo = ?3 AND oid = ?2)", params![seen, oid, repo])? > 0)
+}
+
+/// `lfs_touch` for a GC pass, whose `seen` is when it started: a later one, written since, stays.
+pub fn lfs_touch_forward(c: &Connection, oid: &str, seen: &str) -> Result<()> {
+    c.execute("UPDATE lfs_objects SET seen = ?1 WHERE oid = ?2 AND (seen IS NULL OR seen < ?1)", params![seen, oid])?;
     Ok(())
 }
 

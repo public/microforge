@@ -17,6 +17,8 @@
 //! Which repo holds which object is in mf.db (store.rs, `lfs_objects`): the store has objects, not
 //! repos, and a repo serves only the oids recorded for it.
 
+mod guard;
+
 use crate::config::Principal;
 use crate::base::Error;
 use crate::s3::{Client, S3Config};
@@ -104,8 +106,8 @@ pub struct Chunk {
     pub zstd: bool,
 }
 
-/// A chunk no manifest names is swept only once it's this old: an upload puts its chunk, then its
-/// manifest, outside the GC lock, and a pass between the two mustn't take the chunk.
+/// A chunk no manifest names is swept only once the store says it is this old. What keeps a pass off
+/// an upload's chunk is its writer's row (lfs/guard.rs); this is for an mf older than that.
 const CHUNK_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 /// An object at most this large carries its bytes in its manifest itself (mf-1l2.13), so it is one
@@ -140,8 +142,12 @@ pub struct UploadTimes {
     pub compress_ms: u64,
     pub chunk_put_ms: u64,
     pub manifest_put_ms: u64,
-    /// Waiting for the lock an upload shares with a GC pass.
+    /// Waiting for the lock an upload's record shares with a GC pass (only an older mf's pass
+    /// holds it in the way).
     pub lock_ms: u64,
+    /// Waiting for a GC pass's delete of this same object to be answered (mf-7ljf).
+    #[serde(default)]
+    pub mark_ms: u64,
     /// mf.db's lookups and the record, under that lock.
     pub record_ms: u64,
     pub cache_ms: u64,
@@ -169,6 +175,8 @@ pub struct UploadSummary {
     pub chunk_put: UploadStep,
     pub manifest_put: UploadStep,
     pub lock: UploadStep,
+    #[serde(default)]
+    pub mark: UploadStep,
     pub record: UploadStep,
     pub cache: UploadStep,
     pub chunk_puts: u64,
@@ -181,13 +189,14 @@ impl UploadSummary {
     pub fn line(&self) -> String {
         let s = |s: &UploadStep| format!("{}/{}", s.median_ms, s.p90_ms);
         format!(
-            "mf lfs: last {} uploads: read+hash {} ms, compress {} ms, chunk PUT {} ms, manifest PUT {} ms, lock {} ms, record {} ms, cache {} ms (medians and p90)",
+            "mf lfs: last {} uploads: read+hash {} ms, compress {} ms, chunk PUT {} ms, manifest PUT {} ms, lock {} ms, delete wait {} ms, record {} ms, cache {} ms (medians and p90)",
             self.uploads,
             s(&self.read_hash),
             s(&self.compress),
             s(&self.chunk_put),
             s(&self.manifest_put),
             s(&self.lock),
+            s(&self.mark),
             s(&self.record),
             s(&self.cache)
         )
@@ -258,6 +267,7 @@ impl UploadWindow {
             chunk_put: step(|t| t.chunk_put_ms),
             manifest_put: step(|t| t.manifest_put_ms),
             lock: step(|t| t.lock_ms),
+            mark: step(|t| t.mark_ms),
             record: step(|t| t.record_ms),
             cache: step(|t| t.cache_ms),
             chunk_puts: self.samples.iter().map(|t| t.chunk_puts).sum(),
@@ -392,6 +402,8 @@ pub struct Lfs {
     root: PathBuf,
     /// The cache's cap in bytes, from `cache_gb` (kept apart so a test can hold a small one).
     pub(crate) cache: u64,
+    /// How long a writer waits for a GC pass's delete of its object (kept apart for a test).
+    mark_wait: std::time::Duration,
 }
 
 impl Lfs {
@@ -410,7 +422,7 @@ impl Lfs {
 
     pub fn new(cfg: LfsConfig, s3: Client, root: PathBuf) -> Lfs {
         let cache = cfg.cache_gb << 30;
-        Lfs { cfg, s3, root, cache }
+        Lfs { cfg, s3, root, cache, mark_wait: guard::MARK_WAIT }
     }
 
     fn max_object(&self) -> u64 {
@@ -476,10 +488,15 @@ impl Lfs {
                 }
                 // The repo already holds it: nothing to send, and the href's size would be a guess.
                 // It's about to be pushed again, so it is seen now: a GC pass that has already
-                // judged it unreferenced finds its record changed and leaves it (mf-1l2.6).
-                if self.held(repo, oid)?.is_some() {
+                // judged it unreferenced finds its record changed and leaves it (mf-1l2.6). The
+                // mark asks for this repo's row again in the same statement: if a pass dropped it
+                // since the first look, the object is asked for.
+                if self.held(repo, oid)?.is_some() && {
+                    #[cfg(test)]
+                    tests::in_pass(tests::Step::BatchFoundHeld);
                     let c = crate::store::open(&self.root).map_err(Error::Internal)?;
-                    crate::store::lfs_touch(&c, oid, &crate::base::now()).map_err(Error::Internal)?;
+                    crate::store::lfs_touch_if_held(&c, repo, oid, &crate::base::now()).map_err(Error::Internal)?
+                } {
                     out.push(json!({ "oid": oid, "size": size }));
                     continue;
                 }
@@ -560,53 +577,65 @@ impl Lfs {
         }
         tmp.as_file().sync_all()?;
         times.read_hash_ms = millis(started.elapsed());
-        // The store's writes happen outside the GC lock, so uploads run side by side (under it,
-        // they went one at a time: 0.9 MB/s for pen's 54 GB of references). An object some repo
-        // already holds is in the store, so its bytes aren't sent again. A pass can't take what this
-        // puts: it sweeps no chunk younger than CHUNK_SWEEP_AGE, and deletes manifests only of
-        // objects it has records for, which this one gets only below (mf-1l2.6).
+        // The store's writes happen outside any lock, so uploads run side by side (under one,
+        // they went one at a time: 0.9 MB/s for pen's 54 GB of references), and none waits for a
+        // GC pass. Registering the object first keeps a pass's deletes off it from here on, and
+        // waits out one already on its way (lfs/guard.rs, mf-7ljf). An object some repo already
+        // holds is in the store, so its bytes aren't sent again: registered, then looked up.
+        self.register(oid, &mut times)?;
         let started = std::time::Instant::now();
         let stored = {
             let c = crate::store::open(&self.root).map_err(Error::Internal)?;
             crate::store::lfs_holders(&c, oid).map_err(Error::Internal)? > 0
         };
         times.record_ms += millis(started.elapsed());
-        if !stored {
+        let mut put = !stored;
+        if put {
             self.put_object(oid, got, tmp.path(), &mut times).map_err(Error::Internal)?;
         }
-        // The record, under the lock, with a last look: if the object was skipped as stored but a
-        // pass has since removed its last holder (and so its manifest), it's put again here. And
-        // an object this upload put itself, outside the lock, may have been put in the gap of a
-        // pass that had dropped its record and then deletes the manifest it judged: the manifest
-        // is read back here, and put again if it's gone (mf-ut29).
         #[cfg(test)]
         tests::before_record(&self.root);
-        let started = std::time::Instant::now();
-        crate::store::with_file_lock(&self.gc_lock(), || -> anyhow::Result<()> {
-            times.lock_ms = millis(started.elapsed());
+        // The record, in one transaction with a last look at who holds it. The lock is shared
+        // with a pass of this mf, which therefore never holds it up; an older mf's pass takes it
+        // alone.
+        loop {
             let started = std::time::Instant::now();
-            let c = crate::store::open(&self.root)?;
-            if crate::store::lfs_held(&c, repo, oid)?.is_some() {
-                // Held already: uploaded again because a push is coming, so it is seen now.
-                crate::store::lfs_touch(&c, oid, &crate::base::now())?;
-                times.record_ms += millis(started.elapsed());
-                return Ok(());
+            let recorded = self
+                .with_gc_lock_shared(|| {
+                    times.lock_ms += millis(started.elapsed());
+                    let c = crate::store::open(&self.root)?;
+                    // An older mf's pass registers nothing to look at, and may have deleted the
+                    // manifest this put after dropping its record. It held the lock until that
+                    // delete was done, so read it back here, and put it again if it's gone
+                    // (mf-ut29). Outside the transaction: no network under mf.db's write lock. The
+                    // row from before the first PUT still refuses a newer pass's mark.
+                    if put && crate::store::lfs_held(&c, repo, oid)?.is_none() && self.read_manifest(&self.s3.key(&format!("lfs/manifests/{oid}"))).is_err() {
+                        self.put_object(oid, got, tmp.path(), &mut times)?;
+                    }
+                    let started = std::time::Instant::now();
+                    let recorded = crate::store::in_transaction(&c, || {
+                        // Held already: uploaded again because a push is coming, so it is seen now.
+                        if crate::store::lfs_held(&c, repo, oid)?.is_some() {
+                            crate::store::lfs_touch(&c, oid, &crate::base::now())?;
+                        } else if put || crate::store::lfs_holders(&c, oid)? > 0 {
+                            crate::store::lfs_record(&c, repo, oid, got, &crate::base::now())?;
+                        } else {
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    })?;
+                    times.record_ms += millis(started.elapsed());
+                    Ok(recorded)
+                })
+                .map_err(Error::Internal)?;
+            if recorded {
+                break;
             }
-            times.record_ms += millis(started.elapsed());
-            let gone_since = if stored {
-                crate::store::lfs_holders(&c, oid)? == 0
-            } else {
-                self.read_manifest(&self.s3.key(&format!("lfs/manifests/{oid}"))).is_err()
-            };
-            if gone_since {
-                self.put_object(oid, got, tmp.path(), &mut times)?;
-            }
-            let started = std::time::Instant::now();
-            crate::store::lfs_record(&c, repo, oid, got, &crate::base::now())?;
-            times.record_ms += millis(started.elapsed());
-            Ok(())
-        })
-        .map_err(Error::Internal)?;
+            // Skipped as stored, but its last holder has gone since: put it after all.
+            self.register(oid, &mut times)?;
+            self.put_object(oid, got, tmp.path(), &mut times).map_err(Error::Internal)?;
+            put = true;
+        }
         let started = std::time::Instant::now();
         self.cache_put(oid, tmp.path())?;
         times.cache_ms = millis(started.elapsed());
@@ -733,14 +762,31 @@ impl Lfs {
             anyhow::bail!("the bytes the source sent hash to {sum}, not {oid}");
         }
         tmp.as_file().sync_all()?;
+        guard::register(&self.root, oid, self.mark_wait).map_err(|e| anyhow::anyhow!("{e}"))?;
         self.put_object(oid, size, tmp.path(), &mut UploadTimes::default())?;
         Ok(n)
     }
 
-    /// The lock an upload and a GC pass share, so the pass never sees an upload's chunk without
-    /// the manifest that names it.
+    /// [`guard::register`], its wait for a pass's delete counted in `times`.
+    fn register(&self, hash: &str, times: &mut UploadTimes) -> Result<(), Error> {
+        times.mark_ms += millis(guard::register(&self.root, hash, self.mark_wait)?);
+        Ok(())
+    }
+
+    /// The lock an older mf's GC pass holds alone for its whole run, and its uploads' records with
+    /// it. A pass and a record of this mf take it shared: they keep an older one out, and never
+    /// wait for each other (lfs/guard.rs keeps those apart).
     fn gc_lock(&self) -> PathBuf {
         self.root.join("lfs/gc.lock")
+    }
+
+    fn with_gc_lock_shared<T>(&self, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        crate::store::with_shared_file_lock(&self.gc_lock(), f)
+    }
+
+    /// Held by one pass at a time, a dry run too, for as long as it runs.
+    fn pass_lock(&self) -> PathBuf {
+        self.root.join("lfs/gc-pass.lock")
     }
 
     /// The object, from the cache when it is there, otherwise rebuilt from the store (its
@@ -1020,18 +1066,33 @@ impl Lfs {
         self.gc_at(chrono::Utc::now(), dry_run)
     }
 
-    /// The pass itself, at `now` so a test can put the grace behind it without waiting. It holds
-    /// the same lock as an upload's store writes: a chunk is never deleted between an upload
-    /// putting it and the manifest that names it (the upload holds the lock across both).
+    /// The pass itself, at `now` so a test can put the grace behind it without waiting. One runs at
+    /// a time (the pass lock); uploads and imports go on beside it, and lfs/guard.rs says why it
+    /// deletes nothing of theirs.
     pub fn gc_at(&self, now: chrono::DateTime<chrono::Utc>, dry_run: bool) -> anyhow::Result<GcReport> {
         let now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        crate::store::with_file_lock(&self.gc_lock(), || self.gc_locked(&now, dry_run))
+        crate::store::with_file_lock(&self.pass_lock(), || {
+            // The marks' lock only once nothing is left to wait for: held while an older mf's
+            // pass is waited out, it would keep the last pass's marks alive all that while.
+            self.with_gc_lock_shared(|| {
+                if dry_run {
+                    self.gc_locked(&now, true)
+                } else {
+                    crate::store::with_file_lock(&guard::marks_lock(&self.root), || self.gc_locked(&now, false))
+                }
+            })
+        })
     }
 
     fn gc_locked(&self, now: &str, dry_run: bool) -> anyhow::Result<GcReport> {
         let now_at = parse_time(now)?;
         let grace = chrono::Duration::days(self.cfg.gc_grace_days as i64);
         let c = crate::store::open(&self.root)?;
+        // First: what writers register from here on, this pass leaves.
+        let mut pass = guard::Pass::start(&c, now_at, dry_run)?;
+        if !dry_run {
+            pass.prune(&c)?;
+        }
         let rows = crate::store::lfs_objects(&c)?;
         let repos = self.repo_dirs()?;
         let names: HashSet<String> = repos.iter().map(|(n, _)| n.clone()).collect();
@@ -1098,35 +1159,64 @@ impl Lfs {
             report.objects.push(GcObject { oid: oid.clone(), size: holders[0].size, repos: held_by, why, cached: self.cache_path(&oid).exists() });
         }
         // Its record goes first, in the transaction of a last look at it: if a batch or upload
-        // marked it seen since it was judged (a push of it is on its way), it stays this pass.
-        // Once the record is gone a batch finds the object not held and has it uploaded again,
-        // and that upload waits for this lock. A crash after this leaves a manifest no record
-        // names: kept, never an object a ref needs and the store lost (mf-1l2.6).
+        // marked it seen since it was judged (a push of it is on its way), or a writer's row
+        // protects it, it stays this pass, record and manifest both. Once the record is gone a
+        // batch finds the object not held and has it uploaded again. A crash after this leaves a
+        // manifest no record names: kept, never an object a ref needs and the store lost
+        // (mf-1l2.6).
         if !dry_run {
-            gc_writes(&c, &seen, |oid| crate::store::lfs_touch(&c, oid, now))?;
-            gc_writes(&c, &report.claims, |r| crate::store::lfs_forget_claim(&c, &r.repo, &r.oid))?;
+            gc_writes(&c, &seen, |oid| crate::store::lfs_touch_forward(&c, oid, now))?;
+            let mut dropped: HashSet<(String, String)> = HashSet::new();
+            #[cfg(test)]
+            tests::in_pass(tests::Step::DroppingClaims);
+            gc_writes(&c, &report.claims, |g| {
+                // A repo of that name may have been made since the pass looked, and have claimed
+                // the object for itself.
+                if !self.root.join("repos").join(format!("{}.git", g.repo)).is_dir() {
+                    crate::store::lfs_forget_claim(&c, &g.repo, &g.oid)?;
+                    dropped.insert((g.repo.clone(), g.oid.clone()));
+                }
+                Ok(())
+            })?;
+            report.claims.retain(|g| dropped.contains(&(g.repo.clone(), g.oid.clone())));
         }
         #[cfg(test)]
         tests::after_judging(&self.root);
-        if !dry_run {
+        if dry_run {
+            let mut unprotected = vec![];
+            for o in report.objects {
+                if !pass.protects(&c, &o.oid)? {
+                    unprotected.push(o);
+                }
+            }
+            report.objects = unprotected;
+        } else {
             let mut forgotten: HashSet<String> = HashSet::new();
             gc_writes(&c, &report.objects, |o| {
                 let want = judged.get(&o.oid).cloned().unwrap_or_default();
-                if crate::store::lfs_forget_unchanged_within(&c, &o.oid, &want)? {
+                if !pass.protects(&c, &o.oid)? && crate::store::lfs_forget_unchanged_within(&c, &o.oid, &want)? {
                     forgotten.insert(o.oid.clone());
                 }
                 Ok(())
             })?;
             report.objects.retain(|o| forgotten.contains(&o.oid));
         }
-        let doomed: BTreeSet<String> = report.objects.iter().map(|o| o.oid.clone()).collect();
         // Manifests first. If this stops part way, no manifest can name a chunk that has gone;
         // the chunks it named are simply unreferenced, and every pass removes those below.
         if !dry_run {
-            for oid in &doomed {
-                self.s3.delete(&self.s3.key(&format!("lfs/manifests/{oid}"))).with_context(|| format!("deleting the manifest of {oid} from the store"))?;
+            let mut deleted: HashSet<String> = HashSet::new();
+            for o in &report.objects {
+                let key = self.s3.key(&format!("lfs/manifests/{}", o.oid));
+                if pass.delete(&c, &o.oid, &key, || self.s3.delete(&key).with_context(|| format!("deleting the manifest of {} from the store", o.oid)))? {
+                    deleted.insert(o.oid.clone());
+                }
             }
+            pass.finish(&c)?;
+            report.objects.retain(|o| deleted.contains(&o.oid));
         }
+        let doomed: BTreeSet<String> = report.objects.iter().map(|o| o.oid.clone()).collect();
+        #[cfg(test)]
+        tests::in_pass(tests::Step::ReadingManifests);
         let manifest_keys = self.s3.list(&self.s3.key("lfs/manifests/"))?;
         let mut manifests = BTreeMap::new();
         for key in manifest_keys {
@@ -1150,16 +1240,23 @@ impl Lfs {
             if named.contains_key(&hash) {
                 continue;
             }
-            // An upload puts its chunk before its manifest, outside this lock: a young chunk may
-            // be one whose manifest is on its way. A store that gives no time (a test's) is old.
+            // A young chunk may be one whose manifest is on its way, from an mf that registers
+            // nothing. A store that gives no time (a test's) is old.
             if let Ok(at) = parse_time(&obj.modified)
                 && now_at.signed_duration_since(at) < chrono::Duration::from_std(CHUNK_SWEEP_AGE).unwrap() {
                     continue;
                 }
-            report.chunks.push(GcChunk { hash: hash.clone(), why: "no remaining manifest names it".into() });
-            if !dry_run {
-                self.s3.delete(&key).with_context(|| format!("deleting chunk {hash} from the store"))?;
+            let go = if dry_run {
+                !pass.protects(&c, &hash)? && (doomed.contains(&hash) || crate::store::lfs_holders(&c, &hash)? == 0)
+            } else {
+                pass.delete(&c, &hash, &key, || self.s3.delete(&key).with_context(|| format!("deleting chunk {hash} from the store")))?
+            };
+            if go {
+                report.chunks.push(GcChunk { hash, why: "no remaining manifest names it".into() });
             }
+        }
+        if !dry_run {
+            pass.finish(&c)?;
         }
         // The cache follows the store, and the claim goes only after the manifest is really gone.
         for o in &report.objects {
@@ -1416,10 +1513,9 @@ fn gc_writes<T>(c: &rusqlite::Connection, items: &[T], mut write: impl FnMut(&T)
 }
 
 /// Record the objects an import put in the store as the new repo's (mf-1l2.8): only once the repo
-/// is in place, under the lock an upload's record takes, so a GC pass sees the repo's refs and its
-/// claims together. A claim recorded while the repo is still `.import-<name>-<pid>.git` names a
-/// repo the data root doesn't list, and a pass in that window drops it as a gone repo's, leaving
-/// the import without it.
+/// is in place, so a GC pass that sees its claims sees its refs. A claim recorded while the repo is
+/// still `.import-<name>-<pid>.git` names a repo the data root doesn't list, and a pass in that
+/// window drops it as a gone repo's, leaving the import without it.
 pub fn record_imported(root: &crate::config::Root, name: &str, imported: &Imported) -> anyhow::Result<()> {
     if imported.fetched.is_empty() {
         return Ok(());
@@ -1428,15 +1524,17 @@ pub fn record_imported(root: &crate::config::Root, name: &str, imported: &Import
         anyhow::bail!("LFS is not enabled here any more ([lfs] in mf.toml): {name}'s LFS objects are in no store");
     };
     let now = crate::base::now();
-    crate::store::with_file_lock(&lfs.gc_lock(), || -> anyhow::Result<()> {
+    lfs.with_gc_lock_shared(|| {
         let c = crate::store::open(&lfs.root)?;
         for (oid, size) in &imported.fetched {
-            if crate::store::lfs_held(&c, name, oid)?.is_some() {
-                // Held already: recorded again because an import brought it once more.
-                crate::store::lfs_touch(&c, oid, &now)?;
-                continue;
-            }
-            crate::store::lfs_record(&c, name, oid, *size, &now)?;
+            crate::store::in_transaction(&c, || {
+                if crate::store::lfs_held(&c, name, oid)?.is_some() {
+                    // Held already: recorded again because an import brought it once more.
+                    crate::store::lfs_touch(&c, oid, &now)?;
+                    return Ok(());
+                }
+                crate::store::lfs_record(&c, name, oid, *size, &now)
+            })?;
         }
         Ok(())
     })
@@ -1614,6 +1712,7 @@ impl Status {
                     ("chunk PUT", &u.chunk_put),
                     ("manifest PUT", &u.manifest_put),
                     ("lock", &u.lock),
+                    ("delete wait", &u.mark),
                     ("record", &u.record),
                     ("cache", &u.cache),
                 ] {

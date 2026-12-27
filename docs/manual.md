@@ -1424,6 +1424,21 @@ stays), then the cache copy. A pass that stops between steps leaves only a manif
 nothing names: kept or removed later, never an object a ref needs. mf serve runs the
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
+
+Uploads and imports go on while a pass runs; one pass runs at a time. A pass removes nothing put
+into the store since it began, nor in the 7 days before (so an object uploaded in the last 7 days
+stays even with a shorter `gc_grace_days`). An upload of the very object a pass is deleting waits
+for that delete, at most 10 seconds. If a delete did not succeed (the store did not answer it, or
+answered with an error), or the pass was killed in the middle of one, uploads of that one object
+are refused for 15 minutes, because the store may still apply it: HTTP 503, "this object is being
+cleaned up; try again in N minute(s)". git-lfs 3.3.0 tried such an upload 9 times before it failed
+with that sentence: over 36 seconds when each answer came at once, over about 2 minutes when each
+came after 10 seconds.
+
+Do not run an older mf's `mf lfs gc` beside a newer server. Every upload then waits for that pass's
+whole run, and the pass does not see what the newer server has registered, so it can delete what an
+upload or an import is putting.
+
 `mf lfs status` shows the cache's size against its cap, the store's object count and bytes (from
 `mf.db`, so it asks the store nothing), and what the last GC pass removed. It also shows the last
 upload summary: every 100 uploads (or a minute with uploads) mf serve writes one stderr line with

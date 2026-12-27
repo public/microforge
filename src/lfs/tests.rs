@@ -120,8 +120,10 @@
         s3.objects.lock().unwrap().contains_key(&format!("mf/{}", chunk_key(hash)))
     }
 
+    /// As if `oid` had been uploaded at `at`: its records and its writer's row.
     fn set_added(f: &crate::testfx::Fx, oid: &str, at: &str) {
         let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE lfs_written SET at = ?1 WHERE hash = ?2", rusqlite::params![at, oid]).unwrap();
         c.execute("UPDATE lfs_objects SET added = ?1 WHERE oid = ?2", rusqlite::params![at, oid]).unwrap();
     }
 
@@ -159,6 +161,45 @@
         if let Some(f) = BEFORE_RECORD.lock().unwrap().as_ref() {
             f(root);
         }
+    }
+
+    /// Where a GC pass is, for a test to act at, on the pass's own thread.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) enum Step {
+        /// Not a pass's: a batch has found the repo holds an object and is about to mark it seen.
+        BatchFoundHeld,
+        /// The manifest deletes done, the listing and reads of manifests about to start.
+        ReadingManifests,
+        /// About to drop the claims of repos that are gone.
+        DroppingClaims,
+        /// About to take the last look at a key and mark it.
+        BeforeMark(String),
+        /// The key is marked and its DELETE not sent yet.
+        Marked(String),
+    }
+
+    type InPass = Box<dyn FnMut(&Step)>;
+    type AtWait = Box<dyn FnMut()>;
+    thread_local! {
+        static IN_PASS: std::cell::RefCell<Option<InPass>> = std::cell::RefCell::new(None);
+        static AT_MARK_WAIT: std::cell::RefCell<Option<AtWait>> = std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn in_pass(step: Step) {
+        IN_PASS.with_borrow_mut(|f| {
+            if let Some(f) = f {
+                f(&step);
+            }
+        });
+    }
+
+    /// Called by a writer each time it finds a live mark, before it sleeps, on its own thread.
+    pub(super) fn at_mark_wait() {
+        AT_MARK_WAIT.with_borrow_mut(|f| {
+            if let Some(f) = f {
+                f();
+            }
+        });
     }
 
     fn writer() -> Principal {
@@ -1785,4 +1826,613 @@
         ] {
             assert_eq!(parse_pointer(bad.as_bytes()), None, "{bad:?}");
         }
+    }
+
+    // mf-7ljf: uploads go on beside a GC pass, and the pass deletes nothing of theirs. The tests
+    // act from inside a pass, at the steps it names, on the pass's own thread; a writer that has to
+    // wait for the pass runs on a thread of its own and says so through `AT_MARK_WAIT`.
+
+    /// Run `then` at each step of a pass on this thread while `run` runs it.
+    fn during_pass<T>(then: impl FnMut(&Step) + 'static, run: impl FnOnce() -> T) -> T {
+        IN_PASS.set(Some(Box::new(then)));
+        let r = run();
+        IN_PASS.set(None);
+        r
+    }
+
+    /// Whether an upload's record can take the lock it takes, so a test of a pass that holds it
+    /// fails there rather than hang.
+    fn record_lock_is_free(root: &Path) -> bool {
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("lfs/gc.lock")).unwrap().try_lock_shared().is_ok()
+    }
+
+    fn downloads(l: &Lfs, repo: &str, body: &[u8]) {
+        let oid = sha(body);
+        std::fs::remove_file(l.cache_path(&oid)).ok();
+        let (mut file, n) = l.download(repo, &oid).expect("the object downloads from the store");
+        let mut got = vec![];
+        std::io::Read::read_to_end(&mut file, &mut got).unwrap();
+        assert_eq!((got.len(), n, sha(&got)), (body.len(), body.len() as u64, oid));
+    }
+
+    /// The store holds `body`'s chunk and no manifest, record or cache: what a dropped object leaves
+    /// when its chunk's delete was missed, long enough ago that no writer's row protects it.
+    fn an_old_unnamed_chunk(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3, l: &Lfs, body: &[u8]) -> String {
+        let oid = upload(l, "r", body);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_forget_claim(&c, "r", &oid).unwrap();
+        assert!(s3.objects.lock().unwrap().remove(&format!("mf/lfs/manifests/{oid}")).is_some());
+        std::fs::remove_file(l.cache_path(&oid)).unwrap();
+        oid
+    }
+
+    fn text(c: &rusqlite::Connection, sql: &str) -> Vec<String> {
+        c.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    fn minutes_ago(n: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::minutes(n)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    #[test]
+    fn an_upload_is_recorded_while_a_pass_reads_manifests() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("uploaded while a pass reads\n");
+        let recorded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, l2, b) = (recorded.clone(), lfs(&f, &s3, 1 << 20), body.clone());
+        let report = during_pass(
+            move |step| {
+                if *step == Step::ReadingManifests && record_lock_is_free(&l2.root) {
+                    let oid = upload(&l2, "r", &b);
+                    seen.set(l2.held("r", &oid).unwrap() == Some(b.len() as u64));
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(recorded.get(), "the upload was recorded before the pass read any manifest");
+        assert!(report.objects.is_empty() && report.chunks.is_empty(), "{}", report.text());
+        downloads(&l, "r", &body);
+    }
+
+    #[test]
+    fn an_old_chunk_uploaded_again_between_the_listing_and_its_delete_stays() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("dropped earlier, offered again\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let again = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (thread, l2, s3_objects, b) = (again.clone(), lfs(&f, &s3, 1 << 20), s3.objects.clone(), body.clone());
+        let manifest = format!("mf/lfs/manifests/{oid}");
+        let chunk = format!("mf/{}", chunk_key(&oid));
+        let at = Step::BeforeMark(chunk.clone());
+        let report = during_pass(
+            move |step| {
+                if *step != at {
+                    return;
+                }
+                if record_lock_is_free(&l2.root) {
+                    upload(&l2, "r", &b);
+                } else {
+                    // A pass that holds the record's lock: the upload gets as far as the store and
+                    // records once the pass is done.
+                    let (root, endpoint, cfg, b) = (l2.root.clone(), l2.s3.clone(), l2.cfg.clone(), b.clone());
+                    *thread.borrow_mut() = Some(std::thread::spawn(move || {
+                        upload(&Lfs::new(cfg, endpoint, root), "r", &b);
+                    }));
+                    while !s3_objects.lock().unwrap().contains_key(&manifest) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        if let Some(t) = again.borrow_mut().take() {
+            t.join().unwrap();
+        }
+        assert!(has_chunk(&s3, &oid), "the chunk that was just uploaded is still there: {}", report.text());
+        assert!(report.chunks.is_empty(), "and the report does not say it went: {}", report.text());
+        downloads(&l, "r", &body);
+    }
+
+    /// Upload `body` for `repo` on a thread of its own, and return once it is waiting for a mark.
+    fn upload_that_waits(l: &Lfs, repo: &str, body: &[u8]) -> std::thread::JoinHandle<Result<(), Error>> {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let l = Lfs::new(l.cfg.clone(), l.s3.clone(), l.root.clone());
+        let (repo, body) = (repo.to_string(), body.to_vec());
+        let t = std::thread::spawn(move || {
+            AT_MARK_WAIT.set(Some(Box::new(move || {
+                let _ = tx.send(());
+            })));
+            l.upload(&repo, &sha(&body), body.len() as u64, &mut Cursor::new(&body[..]))
+        });
+        rx.recv().expect("the upload waits for the mark, rather than go on beside the delete");
+        t
+    }
+
+    #[test]
+    fn uploads_of_an_object_being_deleted_wait_for_the_delete_and_put_it_after() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("being deleted as it comes back\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let waiting = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let (threads, l2, b, puts) = (waiting.clone(), lfs(&f, &s3, 1 << 20), body.clone(), s3.puts.clone());
+        let at = Step::Marked(format!("mf/{}", chunk_key(&oid)));
+        let report = during_pass(
+            move |step| {
+                if *step == at {
+                    let before = puts.load(Ordering::SeqCst);
+                    // Two repos at once.
+                    for repo in ["a", "b"] {
+                        threads.borrow_mut().push(upload_that_waits(&l2, repo, &b));
+                    }
+                    assert_eq!(puts.load(Ordering::SeqCst), before, "nothing is put before the DELETE is answered");
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert_eq!(report.chunks.len(), 1, "the old chunk went: {}", report.text());
+        let threads: Vec<_> = waiting.borrow_mut().drain(..).collect();
+        assert_eq!(threads.len(), 2);
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        downloads(&l, "a", &body);
+        downloads(&l, "b", &body);
+        assert!(measured_uploads(&f.forge.root.dir).unwrap().mark.p90_ms > 0, "the wait is in the upload summary");
+    }
+
+    #[test]
+    fn a_mark_holds_however_old_while_its_pass_runs() {
+        // A pass stalled between its mark and the DELETE: the mark must not expire under it.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("a stalled pass\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let answer = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (said, mut l2, b) = (answer.clone(), lfs(&f, &s3, 1 << 20), body.clone());
+        l2.mark_wait = std::time::Duration::ZERO;
+        let at = Step::Marked(format!("mf/{}", chunk_key(&oid)));
+        during_pass(
+            move |step| {
+                if *step == at {
+                    crate::store::open(&l2.root).unwrap().execute("UPDATE lfs_deleting SET at = ?1", [minutes_ago(60)]).unwrap();
+                    *said.borrow_mut() = Some(l2.upload("r", &sha(&b), b.len() as u64, &mut Cursor::new(&b[..])));
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        let said = answer.borrow_mut().take().expect("the hook ran");
+        assert!(matches!(said, Err(Error::Unavailable(_))), "{said:?}");
+    }
+
+    #[test]
+    fn a_delete_that_fails_leaves_its_mark_to_settle_and_the_next_pass_finishes() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let mut l = lfs(&f, &s3, 1 << 20);
+        l.mark_wait = std::time::Duration::ZERO;
+        let body = large("a delete with no answer\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        *s3.fail_delete.lock().unwrap() = Some("mf/lfs/chunks/".into());
+        let e = l.gc_at(later(15), false).unwrap_err();
+        assert!(format!("{e:#}").contains("deleting chunk"), "{e:#}");
+        *s3.fail_delete.lock().unwrap() = None;
+        // The store may yet apply that DELETE: no upload of the object until it has settled.
+        let e = l.upload("r", &oid, body.len() as u64, &mut Cursor::new(&body[..])).unwrap_err();
+        assert!(matches!(&e, Error::Unavailable(m) if m == "this object is being cleaned up; try again in 15 minute(s)"), "{e:?}");
+        assert_eq!(l.held("r", &oid).unwrap(), None);
+        // Another object is not held up.
+        upload(&l, "r", b"another one\n");
+        let report = l.gc_at(later(15), false).unwrap();
+        assert!(report.chunks.iter().any(|c| c.hash == oid) && !has_chunk(&s3, &oid), "the next pass finishes: {}", report.text());
+        // The first DELETE's mark is still its own, and a later pass, running for however long,
+        // does not bring it back to life once it has settled.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(text(&c, "SELECT hash FROM lfs_deleting"), std::slice::from_ref(&oid));
+        let recorded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, mut l2, b) = (recorded.clone(), lfs(&f, &s3, 1 << 20), body.clone());
+        l2.mark_wait = std::time::Duration::ZERO;
+        during_pass(
+            move |step| {
+                if *step == Step::ReadingManifests && record_lock_is_free(&l2.root) {
+                    // Aged here, the pass's own pruning done.
+                    crate::store::open(&l2.root).unwrap().execute("UPDATE lfs_deleting SET at = ?1", [minutes_ago(16)]).unwrap();
+                    upload(&l2, "r", &b);
+                    seen.set(true);
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(recorded.get());
+        downloads(&l, "r", &body);
+    }
+
+    #[test]
+    fn an_object_a_writers_row_protects_keeps_its_record_as_well_as_its_manifest() {
+        // Forgetting the record and keeping the manifest would keep it for ever: nothing judges a
+        // manifest no record names.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("recorded long ago, put again just now\n");
+        let oid = upload(&l, "r", &body);
+        set_record_only(&f, &oid, "2000-01-01T00:00:00Z");
+        let report = l.gc(false).unwrap();
+        assert!(report.objects.is_empty(), "{}", report.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid));
+        assert_eq!(l.held("r", &oid).unwrap(), Some(body.len() as u64), "the record stays, to be judged again");
+        let report = l.gc_at(later(8), false).unwrap();
+        assert_eq!(report.objects.len(), 1, "a week on, it goes: {}", report.text());
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
+    }
+
+    fn set_record_only(f: &crate::testfx::Fx, oid: &str, at: &str) {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE lfs_objects SET added = ?1 WHERE oid = ?2", rusqlite::params![at, oid]).unwrap();
+    }
+
+    #[test]
+    fn what_an_import_has_put_and_not_yet_recorded_stays_under_an_older_record_that_expires() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("imported, not yet recorded\n");
+        let oid = upload(&l, "old", &body);
+        set_added(&f, &oid, "2000-01-01T00:00:00Z");
+        // The import's part: register and put, its record to follow.
+        guard::register(&f.forge.root.dir, &oid, l.mark_wait).unwrap();
+        let report = l.gc(false).unwrap();
+        assert!(report.objects.is_empty(), "{}", report.text());
+        write_config(&f, &lfs_cfg(&f, &s3));
+        record_imported(&f.forge.root, "new", &Imported { fetched: vec![(oid.clone(), body.len() as u64)], ..Default::default() }).unwrap();
+        downloads(&l, "new", &body);
+    }
+
+    #[test]
+    fn a_holder_that_appears_after_the_record_was_dropped_keeps_the_manifest_and_chunk() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("held again before its delete\n");
+        let oid = upload(&l, "r", &body);
+        let (root, size, hash) = (f.forge.root.dir.clone(), body.len() as u64, oid.clone());
+        let at = Step::BeforeMark(format!("mf/lfs/manifests/{oid}"));
+        let report = during_pass(
+            move |step| {
+                if *step == at {
+                    // The record alone, with no writer's row: what the last look must see by itself.
+                    crate::store::lfs_record(&crate::store::open(&root).unwrap(), "b", &hash, size, &crate::base::now()).unwrap();
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(report.objects.is_empty() && report.chunks.is_empty(), "{}", report.text());
+        assert!(l.cache_path(&oid).exists(), "a kept object stays cached");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::lfs_gc_last(&c).unwrap().unwrap().objects, 0, "and is not counted as removed");
+        downloads(&l, "b", &body);
+    }
+
+    #[test]
+    fn a_recorded_objects_chunk_stays_when_the_manifest_listing_misses_its_manifest() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("a listing that lags\n");
+        let oid = upload(&l, "r", &body);
+        put_ref(&f, "r", "refs/heads/live", &pointer_commit(&f, &body));
+        let manifest = s3.objects.lock().unwrap().remove(&format!("mf/lfs/manifests/{oid}")).unwrap();
+        let report = l.gc_at(later(15), false).unwrap();
+        assert!(report.chunks.is_empty(), "{}", report.text());
+        s3.objects.lock().unwrap().insert(format!("mf/lfs/manifests/{oid}"), manifest);
+        downloads(&l, "r", &body);
+    }
+
+    #[test]
+    fn what_is_put_while_a_pass_runs_stays_before_it_is_recorded() {
+        // As an import puts it: registered and in the store, its record far off. Only the row
+        // written since the pass began says so, and it is a row that was there already.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("put while a pass runs\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let tmp = f.d.path().join("imported");
+        std::fs::write(&tmp, &body).unwrap();
+        let (l2, hash, size) = (lfs(&f, &s3, 1 << 20), oid.clone(), body.len() as u64);
+        let at = Step::BeforeMark(format!("mf/{}", chunk_key(&oid)));
+        let report = during_pass(
+            move |step| {
+                if *step == at {
+                    guard::register(&l2.root, &hash, l2.mark_wait).unwrap();
+                    l2.put_object(&hash, size, &tmp, &mut UploadTimes::default()).unwrap();
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(report.chunks.is_empty(), "{}", report.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid));
+    }
+
+    #[test]
+    fn a_row_registered_again_is_newer_than_any_watermark_read_before() {
+        let d = tempfile::tempdir().unwrap();
+        let c = crate::store::open(d.path()).unwrap();
+        let seq = || text(&c, "SELECT CAST(seq AS TEXT) FROM lfs_written WHERE hash = 'h'")[0].parse::<i64>().unwrap();
+        guard::register(d.path(), "h", guard::MARK_WAIT).unwrap();
+        let first = seq();
+        guard::register(d.path(), "h", guard::MARK_WAIT).unwrap();
+        assert!(seq() > first);
+    }
+
+    #[test]
+    fn an_upload_that_waited_out_an_older_mfs_pass_puts_what_that_pass_deleted() {
+        // An older mf's pass holds gc.lock alone for its whole run. It has dropped the record; the
+        // upload puts the object and waits; the pass then deletes the manifest and ends.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("deleted while the record waits\n");
+        let oid = sha(&body);
+        std::fs::create_dir_all(l.root.join("lfs")).unwrap();
+        let older = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(l.gc_lock()).unwrap();
+        older.lock().unwrap();
+        let (l2, b) = (lfs(&f, &s3, 1 << 20), body.clone());
+        let upload = std::thread::spawn(move || upload(&l2, "r", &b));
+        let manifest = format!("mf/lfs/manifests/{oid}");
+        let began = std::time::Instant::now();
+        while !s3.objects.lock().unwrap().contains_key(&manifest) {
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the upload puts the object without the lock");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Time for it to reach the lock: this only matters to an upload that looks before it waits.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        s3.objects.lock().unwrap().remove(&manifest);
+        older.unlock().unwrap();
+        upload.join().unwrap();
+        assert!(has_manifest(&s3, &oid), "a record with no manifest");
+        downloads(&l, "r", &body);
+    }
+
+    /// A mark on `hash` of a pass `by`, taken `at`.
+    fn mark(root: &Path, hash: &str, by: &str, at: &str) {
+        let c = crate::store::open(root).unwrap();
+        c.execute("INSERT INTO lfs_deleting (hash, key, pass, at) VALUES (?1, 'k', ?2, ?3)", rusqlite::params![hash, by, at]).unwrap();
+    }
+
+    #[test]
+    fn a_mark_that_cannot_go_within_the_wait_is_answered_at_once() {
+        // git-lfs gives an answer 30 s by default: the wait stays well under it.
+        assert_eq!(guard::MARK_WAIT, std::time::Duration::from_secs(10));
+        let d = tempfile::tempdir().unwrap();
+        let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let w = waits.clone();
+        AT_MARK_WAIT.set(Some(Box::new(move || w.set(w.get() + 1))));
+        // No pass holds it, and it has a quarter of an hour left.
+        mark(d.path(), "stuck", "ended", &crate::base::now());
+        let e = guard::register(d.path(), "stuck", guard::MARK_WAIT).unwrap_err();
+        assert!(matches!(&e, Error::Unavailable(m) if m.contains("try again in 15 minute(s)")), "{e:?}");
+        assert_eq!(waits.get(), 0, "no waiting for what cannot go");
+        // One that settles within the wait is waited out.
+        mark(d.path(), "soon", "ended", &(chrono::Utc::now() - guard::MARK_SETTLE + chrono::Duration::seconds(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        assert!(guard::register(d.path(), "soon", guard::MARK_WAIT).unwrap() > std::time::Duration::ZERO);
+        assert!(waits.get() > 0);
+        AT_MARK_WAIT.set(None);
+    }
+
+    #[test]
+    fn an_upload_registers_before_it_asks_whether_the_object_is_stored() {
+        // What changes while it waits to register must be what it then reads: here another repo
+        // comes to hold the object, so nothing is left to put.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("held by the time it is registered\n");
+        let oid = upload(&l, "a", &body);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_forget_claim(&c, "a", &oid).unwrap();
+        let running = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(guard::marks_lock(&l.root)).unwrap();
+        running.lock().unwrap();
+        crate::store::meta_set(&c, "lfs-gc-pass", Some("p")).unwrap();
+        mark(&l.root, &oid, "p", &crate::base::now());
+        let (root, hash, size) = (l.root.clone(), oid.clone(), body.len() as u64);
+        AT_MARK_WAIT.set(Some(Box::new(move || {
+            let c = crate::store::open(&root).unwrap();
+            c.execute("DELETE FROM lfs_deleting", []).unwrap();
+            crate::store::lfs_record(&c, "a", &hash, size, &crate::base::now()).unwrap();
+        })));
+        let puts = s3.puts.load(Ordering::SeqCst);
+        upload(&l, "b", &body);
+        AT_MARK_WAIT.set(None);
+        assert_eq!(s3.puts.load(Ordering::SeqCst), puts);
+        downloads(&l, "b", &body);
+    }
+
+    #[test]
+    fn what_is_registered_before_a_pass_lists_the_chunks_stays() {
+        // The watermark is the one read when the pass began, not one read at its sweep.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("registered before the listing\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let (root, hash) = (l.root.clone(), oid.clone());
+        let report = during_pass(
+            move |step| {
+                if *step == Step::ReadingManifests {
+                    guard::register(&root, &hash, guard::MARK_WAIT).unwrap();
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(report.chunks.is_empty() && has_chunk(&s3, &oid), "{}", report.text());
+    }
+
+    #[test]
+    fn an_import_beside_a_pass_that_would_delete_its_object_keeps_it() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let body = large("dropped earlier, imported again\n");
+        let l = routed(&f);
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let tmp = an_import_dir(&f, "imp", &pointer_commit(&f, &body));
+        let (source, _asked) = a_source_lfs(vec![(oid.clone(), body.clone())]);
+        let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (fetched, root, dir) = (got.clone(), f.forge.root.clone(), tmp.clone());
+        let at = Step::BeforeMark(format!("mf/{}", chunk_key(&oid)));
+        during_pass(
+            move |step| {
+                if *step == at {
+                    *fetched.borrow_mut() = Some(import_objects(&root, "imp", &source, &dir).unwrap());
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        let got = got.borrow_mut().take().expect("the hook ran");
+        assert_eq!(got.objects, 1, "{got:?}");
+        std::fs::rename(&tmp, f.forge.root.repo_path("imp").unwrap()).unwrap();
+        record_imported(&f.forge.root, "imp", &got).unwrap();
+        downloads(&l, "imp", &body);
+    }
+
+    #[test]
+    fn a_batch_asks_for_an_object_whose_record_went_since_it_looked() {
+        // Another repo's record of the same object is not this repo's.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("dropped between the look and the mark\n");
+        let oid = upload(&l, "r", &body);
+        upload(&l, "other", &body);
+        let (root, hash) = (l.root.clone(), oid.clone());
+        let b = serde_json::json!({ "operation": "upload", "objects": [{ "oid": oid, "size": body.len() }] });
+        let v = during_pass(
+            move |step| {
+                if *step == Step::BatchFoundHeld {
+                    crate::store::lfs_forget_claim(&crate::store::open(&root).unwrap(), "r", &hash).unwrap();
+                }
+            },
+            || l.batch(&writer(), "r", "http://mf", &b).unwrap(),
+        );
+        assert!(!v["objects"][0]["actions"]["upload"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn a_pass_never_moves_seen_back() {
+        // A push marked it after the pass took its `now`.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("seen after the pass began\n");
+        let oid = upload(&l, "r", &body);
+        put_ref(&f, "r", "refs/heads/live", &pointer_commit(&f, &body));
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_touch(&c, &oid, "2999-01-01T00:00:00Z").unwrap();
+        l.gc(false).unwrap();
+        assert_eq!(text(&c, "SELECT seen FROM lfs_objects"), ["2999-01-01T00:00:00Z"]);
+    }
+
+    #[test]
+    fn a_pass_waiting_for_an_older_mfs_does_not_yet_hold_the_marks_lock() {
+        // Held while it waits, it would keep the last pass's marks alive all that while.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        std::fs::create_dir_all(l.root.join("lfs")).unwrap();
+        let open = |p: PathBuf| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p).unwrap();
+        let older = open(l.gc_lock());
+        older.lock().unwrap();
+        let l2 = lfs(&f, &s3, 1 << 20);
+        let pass = std::thread::spawn(move || l2.gc(false).map(|_| ()));
+        let began = std::time::Instant::now();
+        let probe = open(l.pass_lock());
+        while probe.try_lock().is_ok() {
+            probe.unlock().unwrap();
+            assert!(began.elapsed() < std::time::Duration::from_secs(30), "the pass starts");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Time for it to go on to the older pass's lock.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(open(guard::marks_lock(&l.root)).try_lock().is_ok());
+        older.unlock().unwrap();
+        pass.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_repo_made_again_while_a_pass_runs_keeps_its_claim() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("claimed by a repo that comes back\n");
+        let oid = upload(&l, "r", &body);
+        upload(&l, "back", &body);
+        put_ref(&f, "r", "refs/heads/live", &pointer_commit(&f, &body));
+        let dir = f.forge.root.dir.join("repos/back.git");
+        std::fs::remove_dir_all(&dir).ok();
+        let report = during_pass(
+            move |step| {
+                if *step == Step::DroppingClaims {
+                    std::fs::create_dir_all(&dir).unwrap();
+                }
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(report.claims.is_empty(), "{}", report.text());
+        assert_eq!(l.held("back", &oid).unwrap(), Some(body.len() as u64));
+    }
+
+    #[test]
+    fn a_running_pass_keeps_out_another_pass_and_an_older_mfs_but_no_record() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (seen, root) = (ran.clone(), f.forge.root.dir.clone());
+        during_pass(
+            move |step| {
+                if *step != Step::ReadingManifests {
+                    return;
+                }
+                let open = |name: &str| std::fs::OpenOptions::new().write(true).open(root.join(name)).unwrap();
+                assert!(open("lfs/gc-pass.lock").try_lock_shared().is_err(), "no second pass");
+                assert!(open("lfs/gc.lock").try_lock().is_err(), "no older mf's pass, which takes this alone");
+                assert!(record_lock_is_free(&root), "an upload's record goes on");
+                seen.set(true);
+            },
+            || l.gc_at(later(15), false).unwrap(),
+        );
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn a_real_pass_prunes_what_no_longer_protects_and_a_dry_run_writes_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO lfs_written (hash, at) VALUES ('old', '2000-01-01T00:00:00Z'), ('new', '{now}');
+             INSERT INTO lfs_deleting (hash, key, pass, at) VALUES ('old', 'k', 'ended', '2000-01-01T00:00:00Z'), ('new', 'k', 'ended', '{now}');",
+            now = crate::base::now()
+        ))
+        .unwrap();
+        let body = large("doomed, for a dry run\n");
+        let oid = an_old_unnamed_chunk(&f, &s3, &l, &body);
+        let rows = |c: &rusqlite::Connection| {
+            (text(c, "SELECT hash FROM lfs_written WHERE hash IN ('old', 'new') ORDER BY hash"), text(c, "SELECT hash FROM lfs_deleting ORDER BY hash"), crate::store::meta_get(c, "lfs-gc-pass").unwrap())
+        };
+        let before = rows(&c);
+        let report = l.gc_at(later(15), true).unwrap();
+        assert!(report.chunks.iter().any(|c| c.hash == oid), "{}", report.text());
+        assert_eq!(rows(&c), before);
+        l.gc(false).unwrap();
+        let after = rows(&c);
+        assert_eq!((after.0, after.1), (vec!["new".to_string()], vec!["new".to_string()]));
     }

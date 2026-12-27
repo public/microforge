@@ -120,8 +120,8 @@ pub fn counting_fake_s3() -> FakeS3 {
 
 /// The counting store, and it answers PUTs only once `hold` of them are waiting: every client of
 /// the batch has its connection checked out at once, so the pool's per-host cap shows in the count
-/// (mf-1l2.11). Other requests are answered at once: an upload reads its manifest back under the
-/// GC lock, one upload at a time, so held GETs never made a batch and each waited out HOLD_IDLE
+/// (mf-1l2.11). Other requests are answered at once: an upload read its manifest back under the
+/// GC lock then, one upload at a time, so held GETs never made a batch and each waited out HOLD_IDLE
 /// (twelve times 20 s a batch, mf-q8p8).
 pub fn holding_fake_s3(hold: usize) -> FakeS3 {
     fake_s3_with(true, hold)

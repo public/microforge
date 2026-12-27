@@ -111,6 +111,12 @@ impl Response {
         s
     }
 
+    /// The first header of that name (tests).
+    #[cfg(test)]
+    pub fn header_value(&self, name: &str) -> Option<String> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+    }
+
     pub fn from_data(data: impl Into<Vec<u8>>) -> Response {
         let data = data.into();
         let len = data.len() as u64;
