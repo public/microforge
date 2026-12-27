@@ -97,8 +97,9 @@ ma = ["pen"]
 # these hosts (GET and HEAD), holds no secret, and sees the checkout's manifests and lockfiles,
 # not its source. mf.yaml's zone must reach them too (a child's reach fits within mf's).
 [ci.spawn.fetch]
-# The crate registry, and npm's for web projects' package-lock.json (mf-xxc).
-reach = ["index.crates.io", "static.crates.io", "registry.npmjs.org"]
+# The crate registry, and npm's for web projects' package-lock.json (mf-xxc); codeload, where npm
+# gets a git dependency of a public GitHub repository, pinned to a commit, as an archive (mf-zumk).
+reach = ["index.crates.io", "static.crates.io", "registry.npmjs.org", { host = "codeload.github.com", paths = ["/public/*/tar.gz/**"] }]
 memory = "2g"
 cpus = 2
 timeout_s = 900

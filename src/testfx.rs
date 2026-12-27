@@ -16,6 +16,11 @@ pub struct Fx {
 }
 
 pub fn fx() -> Fx {
+    fx_of("sha1")
+}
+
+/// `fx` with repo "r" and its work tree in git's object format `format`: "sha1" or "sha256".
+pub fn fx_of(format: &str) -> Fx {
     let d = tempfile::tempdir().unwrap();
     watch_git(d.path());
     let root = crate::config::Root::new(d.path().join("root"));
@@ -27,7 +32,21 @@ pub fn fx() -> Fx {
     forge.repo_create(&owner, "r").unwrap();
     let bare = forge.repo("r").unwrap();
     let f = Fx { d, forge, owner, bare };
-    f.git(&["init", "-q", "-b", "main"]);
+    if format != "sha1" {
+        // mf makes sha1 repos: an empty one takes the other format by its config, without what
+        // repo_create wrote in sha1 (its audit log, which starts again).
+        std::fs::remove_dir_all(f.bare.join("refs/mf")).unwrap();
+        for e in std::fs::read_dir(f.bare.join("objects")).unwrap().flatten().filter(|e| e.file_name().len() == 2) {
+            std::fs::remove_dir_all(e.path()).unwrap();
+        }
+        for (k, v) in [("core.repositoryformatversion", "1"), ("extensions.objectformat", format)] {
+            let o = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["config", k, v]).output().unwrap();
+            assert!(o.status.success());
+        }
+        // A `git cat-file` mf holds open there read it as sha1.
+        crate::git_reads::forget(&f.bare);
+    }
+    f.git(&["init", "-q", "-b", "main", &format!("--object-format={format}")]);
     f.commit("main", None, "base");
     f
 }

@@ -2688,7 +2688,7 @@
         // slash at the first path segment too. An older mf.yaml without that rule refuses the
         // child's zone: the fetch box asks again once without the encoded slash, saying so, and
         // still fetches crates and unscoped packages (a rollback works).
-        let reach = vec!["index.crates.io".to_string(), "registry.npmjs.org".to_string()];
+        let reach: Vec<Reach> = vec!["index.crates.io".into(), "registry.npmjs.org".into()];
         let c = Child { name: "mf-ci-fetch", image: None, memory: "1g", cpus: 1, reach: &reach, job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
         let args = spawn_args("http://gw", 1, &c, "s", Duration::from_secs(60));
         assert_eq!(args["zone"]["reach"][0], json!({ "host": "index.crates.io", "methods": ["GET", "HEAD"] }));
@@ -2715,8 +2715,50 @@
     }
 
     #[test]
+    fn a_fetch_boxes_reach_to_codeload_is_its_paths_and_an_mf_yaml_without_it_still_fetches_the_rest() {
+        // mf-zumk. An mf.yaml from before codeload refuses the fetch box's whole zone: it is asked
+        // for again without that rule (and, from one older still, without the decoded slash too).
+        let codeload = Reach { host: "codeload.github.com".into(), paths: vec!["/public/*/tar.gz/**".into()] };
+        let reach: Vec<Reach> = vec!["registry.npmjs.org".into(), codeload];
+        let c = Child { name: "mf-ci-fetch", image: None, memory: "1g", cpus: 1, reach: &reach, job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
+        let args = spawn_args("http://gw", 1, &c, "s", Duration::from_secs(60));
+        assert_eq!(args["zone"]["reach"][1], json!({ "host": "codeload.github.com", "methods": ["GET", "HEAD"], "paths": ["/public/*/tar.gz/**"] }));
+
+        let head = "starting the job's box: gateway spawn: not started: this zone is not within yours:\n";
+        for (refusal, decode) in [
+            (format!("{head}- reach rule 1: codeload.github.com: this host is beyond what your zone allows"), true),
+            (format!("{head}- reach rule 0: decode_slash segment 1 for registry.npmjs.org: not decided there\n- reach rule 1: codeload.github.com: beyond yours"), false),
+        ] {
+            let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let feed = Feed::start(0).unwrap();
+            // The refusal comes once: the second of two faults in it is met by the next ask's answer.
+            let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(Box::leak(refusal.into_boxed_str())));
+            let dir = job_dir("true");
+            let log = root.path().join("job.log");
+            let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
+            feed.offer_to_children(&r.gateway).unwrap();
+            let end = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None).unwrap();
+            assert_eq!(end.ended, Ended::Exited(0));
+            let a = asks.lock().unwrap().clone();
+            let last = &a.last().unwrap().6;
+            assert_eq!(a[0].6.as_array().unwrap().len(), 2, "{a:?}");
+            let text = std::fs::read_to_string(&log).unwrap();
+            if decode {
+                assert_eq!(a.len(), 2, "{a:?}");
+                assert_eq!(*last, json!([{ "host": "registry.npmjs.org", "methods": ["GET", "HEAD"], "decode_slash": [1] }]));
+                let said: Vec<&str> = text.lines().filter(|l| l.starts_with(REACH_REFUSED)).collect();
+                assert!(said.len() == 1 && said[0].contains("codeload.github.com") && said[0].contains("until mf's zone (mf.yaml) allows it"), "{text}");
+            } else {
+                assert!(last[0].get("decode_slash").is_none(), "{a:?}");
+            }
+        }
+    }
+
+    #[test]
     fn another_refusal_of_a_fetch_box_keeps_its_decode_slash_and_writes_no_such_line() {
-        let reach = vec!["index.crates.io".to_string(), "registry.npmjs.org".to_string()];
+        // Nor is its rule with paths (codeload's, mf-zumk) dropped: the refusal names another.
+        let codeload = Reach { host: "codeload.github.com".into(), paths: vec!["/public/*/tar.gz/**".into()] };
+        let reach: Vec<Reach> = vec!["index.crates.io".into(), "registry.npmjs.org".into(), codeload];
         let c = Child { name: "mf-ci-fetch", image: None, memory: "1g", cpus: 1, reach: &reach, job_box: false, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
         for refusal in [
             "starting the job's box: gateway spawn: not started: this zone is not within yours:\n- reach rule 0: index.crates.io: this host is beyond what your zone allows\nit is not allowed",
@@ -2732,7 +2774,9 @@
             let _ = run(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), None, None);
             for a in asks.lock().unwrap().iter() {
                 assert_eq!(a.6[1]["decode_slash"], json!([1]), "{refusal}: every ask keeps decode_slash: {a:?}");
+                assert_eq!(a.6.as_array().unwrap().len(), 3, "{refusal}: every ask keeps codeload: {a:?}");
             }
+            assert!(!std::fs::read_to_string(&log).unwrap().contains(REACH_REFUSED), "{refusal}");
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             assert!(!text.contains("decode_slash"), "{refusal}: {text}");
         }

@@ -83,11 +83,27 @@ struct SpawnConfig {
     github_boxes: Option<usize>,
 }
 
+/// One entry of `[ci.spawn.fetch] reach`: a host name, or `{ host, paths }` to reach it only at
+/// those paths (mf-zumk).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ReachConfig {
+    Host(String),
+    Paths(PathsConfig),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathsConfig {
+    host: String,
+    paths: Vec<String>,
+}
+
 /// `[ci.spawn.fetch]`: the box that downloads a job's crates before it (mf-wgx.10).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FetchConfig {
-    reach: Option<Vec<String>>,
+    reach: Option<Vec<ReachConfig>>,
     memory: Option<String>,
     cpus: Option<u32>,
     timeout_s: Option<u64>,
@@ -293,9 +309,16 @@ impl Settings {
                 let fetch = match sp.fetch {
                     None => None,
                     Some(f) => {
-                        let reach = need(f.reach, "spawn.fetch.reach")?;
-                        if reach.is_empty() || reach.iter().any(|h| h.is_empty() || h.contains('/') || h.contains(':')) {
-                            bail!("mf.toml: [ci.spawn.fetch] reach is a list of host names");
+                        let reach: Vec<ci_spawn::Reach> = need(f.reach, "spawn.fetch.reach")?
+                            .into_iter()
+                            .map(|r| match r {
+                                ReachConfig::Host(host) => Ok(ci_spawn::Reach { host, paths: vec![] }),
+                                ReachConfig::Paths(p) if !p.paths.is_empty() && p.paths.iter().all(|g| g.starts_with('/')) => Ok(ci_spawn::Reach { host: p.host, paths: p.paths }),
+                                ReachConfig::Paths(p) => bail!("mf.toml: [ci.spawn.fetch] reach: {}'s paths are globs starting with /", p.host),
+                            })
+                            .collect::<Result<_>>()?;
+                        if reach.is_empty() || reach.iter().any(|r| r.host.is_empty() || r.host.contains('/') || r.host.contains(':')) {
+                            bail!("mf.toml: [ci.spawn.fetch] reach is a list of host names, each alone or as {{ host, paths }}");
                         }
                         let memory = need(f.memory, "spawn.fetch.memory")?;
                         let cpus = need(f.cpus, "spawn.fetch.cpus")?;
@@ -723,10 +746,26 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_reach_with_paths_names_at_least_one() {
+        // mf-zumk: none would be the whole host.
+        let with = |paths: &str| parse(&format!("sandbox = \"spawn\"\n[spawn]\ngateway = \"http://g/mcp\"\nfeed_port = 1\nstart_timeout_s = 60\n[spawn.fetch]\nmemory = \"1g\"\ncpus = 1\ntimeout_s = 60\nseed = \"/seed\"\nskip = []\nreach = [{{ host = \"codeload.github.com\", paths = {paths} }}]\n"));
+        with("[\"/public/*/tar.gz/**\"]").unwrap();
+        for bad in ["[]", "[\"public/**\"]"] {
+            let e = format!("{:#}", with(bad).unwrap_err());
+            assert!(e.contains("paths are globs starting with /"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn the_shipped_in_box_spawn_config_parses() {
         let doc: toml::Table = toml::from_str(include_str!("../deploy/wicket/program/mf.toml")).unwrap();
         let s = Settings::from_config(doc["ci"].clone().try_into().unwrap()).unwrap();
-        assert!(matches!(s.sandbox, Sandbox::Spawn(_)));
+        // The fetch box's codeload is at public's archives alone (mf-zumk), and mf's own zone reaches it.
+        let Sandbox::Spawn(runner) = &s.sandbox else { panic!("spawn") };
+        let codeload = runner.fetch.as_ref().unwrap().reach.iter().find(|r| r.host == "codeload.github.com").expect("codeload");
+        assert_eq!(codeload.paths, ["/public/*/tar.gz/**"]);
+        let zone: serde_yaml::Value = serde_yaml::from_str(include_str!("../deploy/wicket/mf.yaml")).unwrap();
+        assert!(zone["zone"]["reach"].as_sequence().unwrap().iter().any(|r| r["host"].as_str() == Some("codeload.github.com") && r["paths"][0].as_str() == Some("/public/*/tar.gz/**")));
         assert_eq!(s.profiles["wicket"].boxed.memory, "7g");
         assert_eq!(s.profiles["wicket-medium"].boxed.memory, "4g");
         // The reserves Alex approved (mf-v3lw, 2026-12-22), by workflow stem/job, each within the

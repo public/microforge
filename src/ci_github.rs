@@ -1059,9 +1059,29 @@ fn branch_ok(b: &str) -> bool {
     b.starts_with("mf/") && b.len() <= 200 && !b.contains("..") && !b.ends_with('/') && !b.contains("//") && b.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
 }
 
+/// A full commit id, sha1's or sha256's, in lowercase.
 fn sha_ok(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
+
+/// The object format of a full commit id (`sha_ok`): the GitHub box's repos take it, as git
+/// neither fetches nor pushes between two formats.
+fn object_format(id: &str) -> &'static str {
+    if id.len() == 64 { "sha256" } else { "sha1" }
+}
+
+/// `git init --bare` in `format`.
+fn init_bare(repo: &Path, format: &str) -> Result<()> {
+    let o = Command::new("git").args(["init", "--quiet", "--bare", &format!("--object-format={format}")]).arg(repo).output().context("running git init")?;
+    if !o.status.success() {
+        bail!("git init: {}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(())
+}
+
+/// What mf says when GitHub refuses main as no fast-forward, before git's own words (only the first
+/// 500 characters of a box's why are kept).
+const MAINS_PARTED: &str = "GitHub's main has commits that mf's main lacks, so nothing was pushed (mf never forces). Bring them into mf's main through an agent/ branch and review, or have the GitHub repository's owner reset its main to a commit of mf's main.";
 
 impl BoxRequest {
     pub fn check(&self) -> Result<()> {
@@ -1116,10 +1136,8 @@ fn write_bundle(repo: &Path, commit: &str, to: &Path) -> Result<()> {
     let objects = std::fs::canonicalize(repo.join("objects")).with_context(|| format!("{}: its objects", repo.display()))?;
     let tmp = tempfile::Builder::new().prefix("mf-github-bundle-").tempdir()?;
     let own = tmp.path().join("repo.git");
-    let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&own).stderr(Stdio::piped()).output().context("running git")?;
-    if !o.status.success() {
-        bail!("git init: {}", String::from_utf8_lossy(&o.stderr).trim());
-    }
+    let format = git_out(repo, &["rev-parse", "--show-object-format"])?;
+    init_bare(&own, String::from_utf8_lossy(&format).trim())?;
     std::fs::write(own.join("objects/info/alternates"), format!("{}\n", objects.display()))?;
     git_out(&own, &["update-ref", BUNDLE_REF, commit])?;
     git_out(&own, &["bundle", "create", "--quiet", &to.to_string_lossy(), BUNDLE_REF])?;
@@ -1200,10 +1218,7 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
     let dir = req_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("r.git");
-    let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&repo).output().context("running git init")?;
-    if !o.status.success() {
-        bail!("git init: {}", String::from_utf8_lossy(&o.stderr).trim());
-    }
+    init_bare(&repo, object_format(&req.commit))?;
     let bundle = dir.join(&req.bundle);
     git_out(&repo, &["fetch", "--quiet", "--no-tags", &bundle.to_string_lossy(), &format!("{BUNDLE_REF}:{BUNDLE_REF}")]).context("reading the bundle")?;
     let got = String::from_utf8_lossy(&git_out(&repo, &["rev-parse", BUNDLE_REF])?).trim().to_string();
@@ -1212,10 +1227,14 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
     }
     if req.main {
         // mf-eh3u.5: `<sha>:refs/heads/main`, no `+`, no --force: git refuses what isn't a
-        // fast-forward, and its words are the why.
+        // fast-forward, and its words are the why, after mf's plain ones for that.
         let (conclusion, why) = match gh.push(&repo, &req.commit, "main") {
             Ok(()) => ("pushed".to_string(), None),
-            Err(e) => ("home".to_string(), Some(format!("{e:#}"))),
+            Err(e) => {
+                let e = format!("{e:#}");
+                let parted = e.contains("(non-fast-forward)") || e.contains("(fetch first)");
+                ("home".to_string(), Some(if parted { format!("{MAINS_PARTED} git said: {e}") } else { e }))
+            }
         };
         let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: None, conclusion, why, deleted: vec![] };
         write_result(out, &res)?;
@@ -1281,7 +1300,7 @@ pub fn github_box_main(req_path: &Path, out: &Path) -> Result<()> {
         eprintln!("mf ci github-box: {}", r.conclusion);
         return Ok(());
     }
-    let gh = Http::new(&req.repo)?;
+    let gh = Http::new(&req.repo, object_format(&req.commit))?;
     let r = github_box(&gh, req_path, out, PATIENCE)?;
     eprintln!("mf ci github-box: {}{}", r.conclusion, r.why.map(|w| format!(": {w}")).unwrap_or_default());
     Ok(())
@@ -1404,10 +1423,12 @@ pub struct Http {
     repo: String,
     ca: Option<PathBuf>,
     agent: ureq::Agent,
+    /// The object format of the repo it pushes (`object_format`), for `delete`'s scratch repo.
+    format: &'static str,
 }
 
 impl Http {
-    pub fn new(repo: &str) -> Result<Http> {
+    pub fn new(repo: &str, format: &'static str) -> Result<Http> {
         let api = std::env::var("MF_GITHUB_API").unwrap_or_else(|_| "https://api.github.com".into()).trim_end_matches('/').to_string();
         let git = std::env::var("MF_GITHUB_GIT").unwrap_or_else(|_| "https://github.com".into()).trim_end_matches('/').to_string();
         let ca = std::env::var_os("MF_GITHUB_CA_FILE").map(PathBuf::from);
@@ -1423,7 +1444,7 @@ impl Http {
             let tls = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
             b = b.tls_config(Arc::new(tls));
         }
-        Ok(Http { api, git, repo: repo.into(), ca, agent: b.build() })
+        Ok(Http { api, git, repo: repo.into(), ca, agent: b.build(), format })
     }
 
     fn url(&self, path: &str) -> String {
@@ -1529,10 +1550,7 @@ impl Github for Http {
         // git pushes only from a repo, whatever it pushes: an empty one (the box has no other,
         // and mf's own cwd is none).
         let scratch = tempfile::tempdir()?;
-        let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(scratch.path()).output().context("running git init")?;
-        if !o.status.success() {
-            bail!("git init: {}", String::from_utf8_lossy(&o.stderr).trim());
-        }
+        init_bare(scratch.path(), self.format)?;
         let mut c = self.git_cmd();
         c.arg("--git-dir").arg(scratch.path()).args(["push", "--quiet", "--no-verify", &self.remote(), &format!(":refs/heads/{branch}")]);
         match run_bounded(c, Duration::from_secs(120)) {

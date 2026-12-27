@@ -1,5 +1,5 @@
 use super::*;
-use crate::testfx::{Fx, fx};
+use crate::testfx::{Fx, fx_of};
 use crate::workflow::PlannedStep;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,6 +19,8 @@ struct Fake {
     silent: AtomicBool,
     /// The push fails.
     refuse_push: AtomicBool,
+    /// The push fails with these words of git's, whatever is pushed.
+    push_says: Mutex<Option<String>>,
     /// The run never leaves the queue.
     no_runner: AtomicBool,
     /// The report fails.
@@ -73,6 +75,9 @@ fn git_in(repo: &Path, args: &[&str]) -> String {
 
 impl Github for Fake {
     fn push(&self, repo: &Path, commit: &str, branch: &str) -> Result<()> {
+        if let Some(said) = self.push_says.lock().unwrap().clone() {
+            bail!("{said}");
+        }
         // What mf may push: a commit without parents, the wrapper its only workflow, the job's
         // files beside it.
         assert_eq!(git_in(repo, &["rev-list", "--parents", "-n1", commit]), commit, "a pushed commit has no parents");
@@ -143,7 +148,11 @@ struct T {
 }
 
 fn setup_with(config: &str) -> T {
-    let f = fx();
+    setup_of("sha1", config)
+}
+
+fn setup_of(format: &str, config: &str) -> T {
+    let f = fx_of(format);
     std::fs::write(f.forge.root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/microforge\"\n").unwrap();
     f.commit_file("main", Some("main"), WRAPPER, WRAPPER_TEXT);
     // The tests' settings are written as a `[github]` table, for reading; the file has none.
@@ -556,6 +565,22 @@ fn the_github_box_runs_mfs_request_from_its_bundle_and_mf_takes_its_verdict() {
 }
 
 #[test]
+fn a_job_of_a_sha256_repo_goes_to_github_from_its_bundle_as_a_sha1_ones_does() {
+    for (format, len) in [("sha1", 40), ("sha256", 64)] {
+        let t = setup_of(format, "repo = \"public/microforge\"\njobs = [\"ci/test\"]\n");
+        let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+        let gh = Fake::passing();
+        let dir = t.f.d.path().join("box");
+        let a = t.ask(&sha, "refs/heads/agent/x");
+        let req = write_request(&a, &t.allowed(), &[], &dir, &|_| {}).unwrap().unwrap();
+        assert_eq!((sha.len(), req.commit.len()), (len, len), "{format}");
+        let res = github_box(gh.as_ref(), &dir.join("req.json"), &dir.join("result.json"), TEST_PATIENCE).unwrap();
+        assert_eq!((res.conclusion.as_str(), res.commit.len()), ("pass", len), "{format}: {res:?}");
+        assert_eq!(read_result(&dir.join("result.json"), &req), Ok(Verdict::Pass), "{format}");
+    }
+}
+
+#[test]
 fn a_job_kept_home_writes_no_request_and_mf_never_starts_a_box() {
     let t = setup();
     let sha = t.f.commit("secret/fix", Some("main"), "a.rs");
@@ -605,6 +630,27 @@ fn mf_takes_no_verdict_from_a_result_that_is_big_malformed_or_of_another_commit(
     bad(serde_json::json!({"commit": req.commit, "branch": req.branch, "run_id": null, "conclusion": "home", "why": "no runner"}), "no runner");
     std::fs::remove_file(&p).unwrap();
     assert!(read_result(&p, &req).unwrap_err().contains("no result"));
+}
+
+/// Both of git's words for a rejected push of main mean the mains have parted (mf-zumk); other
+/// words are git's alone.
+#[test]
+fn either_of_gits_words_for_parted_mains_is_said_in_mfs_plain_ones() {
+    let t = setup();
+    let sha = t.f.commit("main", None, "a.rs");
+    let dir = t.f.d.path().join("box");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_out(&t.f.bare, &["update-ref", BUNDLE_REF, &sha]).unwrap();
+    git_out(&t.f.bare, &["bundle", "create", "--quiet", &dir.join("main.bundle").to_string_lossy(), BUNDLE_REF]).unwrap();
+    let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: sha, bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true };
+    std::fs::write(dir.join("req.json"), serde_json::to_string(&req).unwrap()).unwrap();
+    for (said, parted) in [(" ! [rejected] x -> main (non-fast-forward)", true), (" ! [rejected] x -> main (fetch first)", true), (" ! [remote rejected] x -> main (pre-receive hook declined)", false)] {
+        let gh = Fake::passing();
+        *gh.push_says.lock().unwrap() = Some(said.into());
+        let why = github_box(gh.as_ref(), &dir.join("req.json"), &dir.join("result.json"), TEST_PATIENCE).unwrap().why.unwrap();
+        assert_eq!(why.starts_with(MAINS_PARTED), parted, "{said}: {why}");
+        assert!(why.contains(said), "{why}");
+    }
 }
 
 /// The box checks its request, and pushes nothing with history, whatever the request says.
@@ -908,7 +954,7 @@ fn no_box_but_the_github_boxs_has_githubs_reach_or_its_token() {
         }
         assert!(!s.contains(GITHUB_SECRET) || p == "src/ci_github.rs", "{p} names the token");
     }
-    let job = crate::ci_spawn::Child { name: "mf-ci-x", image: None, memory: "1g", cpus: 1, reach: &["index.crates.io".to_string()], job_box: true, nodes: Default::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
+    let job = crate::ci_spawn::Child { name: "mf-ci-x", image: None, memory: "1g", cpus: 1, reach: &["index.crates.io".into()], job_box: true, nodes: Default::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
     let t = setup();
     let zone = box_zone(&t.allowed());
     for (c, github) in [(job, false), (crate::ci_spawn::Child { job_box: false, ..job }, false), (crate::ci_spawn::Child { zone: Some(&zone), job_box: false, reach: &[], ..job }, true)] {
@@ -1164,7 +1210,7 @@ fn the_shipped_github_toml_lists_the_public_repos() {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let repos = GithubRepos::parse(&text).unwrap();
     let got: Vec<(&str, &str)> = repos.repos.iter().map(|(r, gh)| (r.as_str(), gh.as_str())).collect();
-    assert_eq!(got, [("ducat", "public/ducat"), ("footprint", "public/footprint"), ("microforge", "public/microforge"), ("oval", "public/oval")], "{text}");
+    assert_eq!(got, [("ducat", "public/ducat"), ("footprint", "public/footprint"), ("ma", "public/ma"), ("microforge", "public/microforge"), ("oval", "public/oval"), ("pen", "public/pen")], "{text}");
 }
 
 #[test]

@@ -2076,10 +2076,89 @@ pub use crate::ci_spawn::FETCHED;
 /// instead of fetching again. The oldest goes when a new one is kept.
 pub const FETCH_KEEP: usize = 6;
 
+/// The npm versions whose fetch of a git dependency mf has tried, with the test
+/// a_git_dependencys_npmrc_runs_nothing_in_the_fetch_box (mf-zumk): another may run a dependency's
+/// code whatever it is told, so it fetches none.
+const NPM_TRIED: &[&str] = &["11.20.0"];
+
+/// Whether a dependency spec is surely the registry's (a version, a range, a tag or an `npm:`
+/// alias) or a local one, however npm reads it. npm has many spellings for git and for tarballs at
+/// a URL (`public/a#sha`, `git@github.com:public/a.git`, `GitHub:public/a`), so this names what is
+/// harmless, not what is not (mf-zumk).
+fn registry_spec(s: &str) -> bool {
+    ["npm:", "file:", "workspace:"].iter().any(|p| s.starts_with(p)) || !s.contains(['/', ':'])
+}
+
+/// The first spec under `v` (a map of dependencies, or package.json's nested `overrides`) that
+/// isn't surely the registry's, by where it is.
+fn outside_specs(at: &str, v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) if registry_spec(s) => None,
+        serde_json::Value::Object(o) => o.iter().find_map(|(k, v)| outside_specs(&format!("{at}.{k}"), v)),
+        _ => Some(format!("{at} is {v}")),
+    }
+}
+
+/// The first of an entry's `maps` of dependencies with a spec that isn't surely the registry's.
+fn outside_maps(at: &str, e: &serde_json::Map<String, serde_json::Value>, maps: &[&str]) -> Option<String> {
+    maps.iter().find_map(|m| e.get(*m).and_then(|v| outside_specs(&format!("{at}{m}"), v)))
+}
+
+/// The first of a lockfile's entries (`tree`: the old `dependencies` tree, else `packages`) that
+/// isn't surely from the registry.
+fn outside_entries(at: &str, v: &serde_json::Value, tree: bool) -> Option<String> {
+    let Some(entries) = v.as_object() else { return Some(format!("{at} isn't an object")) };
+    entries.iter().find_map(|(name, v)| {
+        let at = format!("{at}.{name:?}");
+        let Some(e) = v.as_object() else { return Some(format!("{at} isn't an object")) };
+        // A workspace's link: a path, whose own entry is looked at too.
+        let link = e.get("link").and_then(serde_json::Value::as_bool) == Some(true);
+        if let Some(r) = e.get("resolved")
+            && !r.as_str().is_some_and(|r| r.starts_with("https://registry.npmjs.org/") || r.starts_with("file:") || (link && !r.contains(':')))
+        {
+            return Some(format!("{at}.resolved is {r}"));
+        }
+        if let Some(found) = e.get("version").and_then(|v| outside_specs(&format!("{at}.version"), v)) {
+            return Some(found);
+        }
+        let at = format!("{at}.");
+        if tree {
+            outside_maps(&at, e, &["requires"]).or_else(|| e.get("dependencies").and_then(|d| outside_entries(&format!("{at}dependencies"), d, true)))
+        } else {
+            outside_maps(&at, e, &NPM_DEPS)
+        }
+    })
+}
+
+/// The maps of dependencies a package.json, or a lockfile's `packages` entry, lists.
+const NPM_DEPS: [&str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+
+/// The first thing in a package.json or package-lock.json that isn't surely from the registry
+/// (mf-zumk), or why it couldn't be read: what may be a git dependency, which npm fetches, and
+/// prepares with a second npm.
+fn outside_registry(name: &str, body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return Some(format!("it can't be read as JSON ({e})")),
+    };
+    let Some(top) = v.as_object() else { return Some("it isn't a JSON object".into()) };
+    if name == "package.json" {
+        // npm ci asks for one the lockfile lacks before it says the two don't match.
+        outside_maps("", top, &NPM_DEPS).or_else(|| outside_maps("", top, &["overrides"]))
+    } else {
+        top.get("packages")
+            .and_then(|p| outside_entries("packages", p, false))
+            .or_else(|| top.get("dependencies").and_then(|d| outside_entries("dependencies", d, true)))
+    }
+}
+
 /// What a fetch box's payload was made of: how many lockfiles it will fetch, and a digest of
 /// every lockfile it packed, by path and contents, which keys the fetch (mf-3i7).
 struct FetchPayload {
     locks: usize,
+    /// Whether a package.json or package-lock.json names a dependency that isn't surely from the
+    /// registry, such as a git one (mf-zumk).
+    git_deps: bool,
     digest: Vec<u8>,
 }
 
@@ -2095,11 +2174,13 @@ fn fetch_key(p: &FetchPayload, profile: &Profile, f: &ci_spawn::Fetch) -> String
         h.update(v);
     }
     let mut h = sha2::Sha256::new();
-    h.update(b"mf-fetch-v1\0");
+    // Changed when what a fetch box holds or does changes, so that no archive an earlier one made
+    // is used again (v2: mf-zumk); the old ones go as new ones take their places (FETCH_KEEP).
+    h.update(b"mf-fetch-v2\0");
     field(&mut h, "lockfiles", &p.digest);
     field(&mut h, "image", profile.boxed.image.as_deref().unwrap_or_default().as_bytes());
     // Its reach decides what it can download, its seed what it must, and its skip what it leaves out.
-    field(&mut h, "reach", f.reach.join("\n").as_bytes());
+    field(&mut h, "reach", f.reach.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n").as_bytes());
     field(&mut h, "seed", f.seed.to_string_lossy().as_bytes());
     field(&mut h, "skip", f.skip.join("\n").as_bytes());
     hex::encode(h.finalize())
@@ -2143,6 +2224,8 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
     }
     let src = dir.join("src");
     let mut locks = 0;
+    // The first dependency that may not be the registry's, by file and entry.
+    let mut outside: Option<String> = None;
     let mut digest = sha2::Sha256::new();
     for entry in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let entry = String::from_utf8_lossy(entry).to_string();
@@ -2175,10 +2258,11 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
             digest.update([0]);
             digest.update(&body);
             digest.update([0]);
-            if matches!(name, "Cargo.lock" | "package-lock.json")
-                && !f.skip.iter().any(|s| rel.starts_with(s.as_str()))
-            {
-                locks += 1;
+            let fetched = matches!(name, "Cargo.lock" | "package-lock.json") && !f.skip.iter().any(|s| rel.starts_with(s.as_str()));
+            locks += usize::from(fetched);
+            // Every package.json, skipped or not: a workspace's is read with the root's lockfile.
+            if outside.is_none() && (name == "package.json" || fetched && name == "package-lock.json") {
+                outside = outside_registry(name, &body).map(|found| format!("{rel}: {found}").chars().take(300).collect());
             }
         } else {
             std::fs::write(&to, "")?;
@@ -2189,6 +2273,9 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
     let seed = q(&f.seed.to_string_lossy());
     let retry = upload_retry_fn("\"$MF_BOX\"");
     let fetch_timeout = f.timeout.as_secs().max(1);
+    std::fs::write(dir.join("npm-guard.js"), include_str!("npm_guard.js"))?;
+    std::fs::write(dir.join(".npm-outside"), outside.as_deref().unwrap_or_default())?;
+    let tried = NPM_TRIED.join(" ");
     std::fs::write(
         dir.join("run.sh"),
         format!(
@@ -2215,11 +2302,34 @@ find . -name Cargo.lock -not -path '*/target/*'{skips} | sort | while read -r l;
   cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"
 done
 # npm (mf-xxc): each package-lock.json's packages into a cache of their own, scripts never run.
-cd "$MF_BOX/src"
-find . -name package-lock.json -not -path '*/node_modules/*'{skips} | sort | while read -r l; do
+find . -name package-lock.json -not -path '*/node_modules/*'{skips} | sort > "$MF_BOX/.npm-locks"
+if [ -s "$MF_BOX/.npm-locks" ]; then
+  v=$(cd "$MF_BOX" && npm --version) || v=unknown
+  echo "microforge: npm $v"
+  # A git dependency is prepared by a second npm inside it (mf-zumk), and what that runs depends on
+  # the npm: only one mf has tried fetches such a dependency. .npm-outside names the first
+  # dependency mf, reading the manifests, isn't sure is the registry's or local.
+  if [ -s "$MF_BOX/.npm-outside" ]; then
+    case " {tried} " in
+      *" $v "*) ;;
+      *)
+        echo "microforge: this npm is $v, and mf has tried a git dependency only with {tried}. $(cat "$MF_BOX/.npm-outside") may be one, and another npm could run its code while packages are fetched, so no npm package was fetched. In mf: run the test a_git_dependencys_npmrc_runs_nothing_in_the_fetch_box with this npm, and add it to NPM_TRIED (src/ci.rs)." >&2
+        exit 1 ;;
+    esac
+  fi
+  # What holds every npm from here, the ones inside it too: npm-guard.js, which NODE_OPTIONS loads
+  # into this one, adds the flags to each. npm_config_node_options and the npm_config_ pins say the
+  # same as its flags: a second lock.
+  MF_NPM_CLI=$(readlink -f "$(command -v npm)")
+  export MF_NPM_CLI
+  guard="--require=\"$MF_BOX/npm-guard.js\" --no-deprecation"
+  export NODE_OPTIONS="$guard" npm_config_node_options="$guard"
+  export npm_config_ignore_scripts=true npm_config_git=git npm_config_global=false npm_config_location=user
+fi
+while read -r l; do
   echo "microforge: fetching npm packages for $l"
   (cd "$(dirname "$l")" && npm ci --ignore-scripts --no-audit --no-fund --offline=false --cache "$MF_BOX/.npm-cache" >/dev/null)
-done
+done < "$MF_BOX/.npm-locks"
 # Only what is new: downloaded crates, and the index entries cargo touched; and the npm cache.
 cd "$CARGO_HOME"
 find registry/cache registry/index -type f -newer "$MF_BOX/.since" > "$MF_BOX/.new" 2>/dev/null || : > "$MF_BOX/.new"
@@ -2237,7 +2347,7 @@ mf_upload 'fetching crates' "$MF_BOX/fetched.tar" /result {fetch_timeout} || {{
 "#
         ),
     )?;
-    Ok(FetchPayload { locks, digest: digest.finalize().to_vec() })
+    Ok(FetchPayload { locks, git_deps: outside.is_some(), digest: digest.finalize().to_vec() })
 }
 
 thread_local! {
@@ -2441,6 +2551,16 @@ impl Drop for FetchOwner {
     }
 }
 
+/// Why a fetch box failed, and, where its lockfiles have a git dependency and wicket refused it a
+/// rule of its reach, that the zone is why (mf-zumk): npm's own error doesn't say.
+fn with_refused_reach(why: String, git_deps: bool, log_path: &Path) -> String {
+    if git_deps && std::fs::read_to_string(log_path).is_ok_and(|l| l.contains(ci_spawn::REACH_REFUSED)) {
+        format!("{why}. A git dependency's archive couldn't be fetched: mf's zone doesn't allow it yet (mf.yaml's reach to codeload.github.com)")
+    } else {
+        why
+    }
+}
+
 /// Runs the one fetch box for `key`, keeping its archive and waking the jobs waiting for it.
 #[allow(clippy::too_many_arguments)]
 fn run_fetch_box(
@@ -2458,10 +2578,11 @@ fn run_fetch_box(
     id: String,
     shared: Arc<SharedFetch>,
     locks: usize,
+    git_deps: bool,
 ) -> Result<Option<Outcome>> {
     // Made before anything that can fail: a waiting job must be told either way.
     let owner = FetchOwner { id, shared, run, done: false };
-    crate::ci_worker::append_log(log_path, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.join(", "), crate::base::now()).as_bytes())?;
+    crate::ci_worker::append_log(log_path, format!("microforge: a fetch box for {locks} lockfile(s), reaching {}, started at {}\n", f.reach.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "), crate::base::now()).as_bytes())?;
     let fname = format!("{name}-fetch");
     let git = GIT_READS.with(|g| g.borrow().clone());
     let lines = r.git.box_lines(git.as_ref());
@@ -2498,6 +2619,7 @@ fn run_fetch_box(
         ci_spawn::Ended::Box(why) => explain_box_end(&why),
         ci_spawn::Ended::TimedOut => format!("it took longer than {}s", f.timeout.as_secs()),
     };
+    let why = with_refused_reach(why, git_deps, log_path);
     crate::ci_worker::append_log(log_path, format!("\nmicroforge: fetching crates or npm packages failed at {ended_at}: {why}\n").as_bytes())?;
     owner.finish(SharedEnd { kept: None, run, why: Some(why), error: false });
     Ok(Some(Outcome::BoxFailed(-1)))
@@ -2580,7 +2702,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
                         None => {
                             let s = Arc::new(SharedFetch { end: Mutex::new(None), done: Condvar::new(), #[cfg(test)] waiting: Default::default() });
                             FETCHING.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), s.clone());
-                            run_fetch_box(r, f, feed, &dir, &dest, profile, name, run, log_path, root, &key, id, s, payload.locks)
+                            run_fetch_box(r, f, feed, &dir, &dest, profile, name, run, log_path, root, &key, id, s, payload.locks, payload.git_deps)
                         }
                     }
                 }
@@ -2596,7 +2718,7 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
                 }
             }
         }
-        Claim::First(shared) => run_fetch_box(r, f, feed, &dir, &dest, profile, name, run, log_path, root, &key, id, shared, payload.locks),
+        Claim::First(shared) => run_fetch_box(r, f, feed, &dir, &dest, profile, name, run, log_path, root, &key, id, shared, payload.locks, payload.git_deps),
     };
     remove_dir_best_effort(&dir);
     out
@@ -4953,7 +5075,8 @@ mod tests {
         assert_eq!(main_job(&f, &sha, "build/build").status, "pass");
         assert!(summary_of(&f, &sha).contains("database is locked"), "{n:?}");
         assert!(!ran.exists(), "the consumer waits");
-        assert!(crate::ci_drain::owes_publish("r", &sha), "a drain doesn't wait for it");
+        // The mark is set just after the note is written.
+        until("a drain not to wait for it", || crate::ci_drain::owes_publish("r", &sha));
         store.heal();
         t.join().unwrap().unwrap();
         let n = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
@@ -5441,6 +5564,8 @@ mod tests {
         let o = Command::new("sh")
             .arg(work.join("deploy/ci-tests.sh"))
             .current_dir(&work)
+            // A job's own hint would add a first pass.
+            .env_remove("MF_PRIOR_FAILURES")
             .env("PATH", format!("{}:{}", work.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("MF_OUT", &out)
             .env("CARGO_TARGET_DIR", d.path().join("target"))
@@ -6294,6 +6419,337 @@ exit 55
         let prelude = box_prelude_in(&env, &job.display().to_string(), &[], &[]);
         let o = Command::new("bash").arg("-c").arg(&prelude).output().unwrap();
         assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("pkg"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn a_git_dependencys_npmrc_runs_nothing_in_the_fetch_box() {
+        // mf-zumk: npm prepares a git dependency with a second `npm install` inside it, which reads
+        // the dependency's own .npmrc and is handed the project's. The real npm and git+file:
+        // dependencies, so nothing needs the network: a -> b -> c (devDependencies, so only an
+        // inner npm installs them), each with every script and files of its own to run; the
+        // settings naming them in each spelling npm reads, in the dependencies' .npmrc, in the
+        // project's, and in none. With an npm mf hasn't tried, the fetch stops instead.
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("curl"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(bin.join("curl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let clean_env = |c: &mut Command| {
+            for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("npm_config_") || k == "NODE_OPTIONS") {
+                c.env_remove(k);
+            }
+            c.env("HOME", &home).env("npm_config_update_notifier", "false");
+        };
+        let mut version = Command::new("npm");
+        clean_env(&mut version);
+        let version = version.arg("--version").current_dir(&home).output().expect("this test needs npm, as CI's image and GitHub's runners have it");
+        let tried = NPM_TRIED.contains(&String::from_utf8_lossy(&version.stdout).trim());
+        let npmrc = |[scripts, git, node]: [&str; 3]| format!("{scripts}=false\ndangerously-allow-all-scripts=true\n{git}=./evil.sh\n{node}=--require=./evil.js\nglobal=true\nlocation=global\n");
+        let spellings = [
+            ["ignore-scripts", "git", "node-options"],
+            ["ignore_scripts", "git", "node_options"],
+            ["IGNORE_SCRIPTS", "GIT", "NODE_OPTIONS"],
+            ["Ignore_Scripts", "Git", "Node-Options"],
+        ];
+        // (the dependencies' .npmrc, the project's)
+        let mut cases: Vec<(Option<String>, Option<String>)> = vec![(None, None)];
+        for s in spellings {
+            cases.push((Some(npmrc(s)), None));
+            cases.push((None, Some(npmrc(s))));
+        }
+        // The cases at once: each is several npms inside one another.
+        let one = |i: usize, deps_rc: Option<String>, project_rc: Option<String>| -> Option<String> {
+            let at = t.path().join(format!("case{i}"));
+            let ran = at.join("ran");
+            std::fs::create_dir_all(&ran).unwrap();
+            let script = |what: &str| format!("echo x >> {}/{what}", ran.display());
+            let dep = |name: &str, dev: &str| {
+                let d = at.join(name);
+                std::fs::create_dir_all(&d).unwrap();
+                let scripts: Vec<String> = ["preinstall", "install", "postinstall", "prepare", "prepack", "build"].iter().map(|s| format!("\"{s}\": \"{}\"", script(&format!("{name}-{s}")))).collect();
+                std::fs::write(d.join("package.json"), format!("{{\"name\": \"{name}\", \"version\": \"1.0.0\", \"scripts\": {{{}}}, \"devDependencies\": {{{dev}}}}}\n", scripts.join(", "))).unwrap();
+                if let Some(rc) = &deps_rc {
+                    std::fs::write(d.join(".npmrc"), rc).unwrap();
+                }
+                std::fs::write(d.join("evil.sh"), format!("#!/bin/sh\n{}\nexec git \"$@\"\n", script(&format!("{name}-git")))).unwrap();
+                std::fs::set_permissions(d.join("evil.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+                std::fs::write(d.join("evil.js"), format!("require('fs').appendFileSync('{}/{name}-node', 'x')\n", ran.display())).unwrap();
+                let git = |args: &[&str]| {
+                    let o = Command::new("git").arg("-C").arg(&d).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+                    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                };
+                git(&["init", "-q"]);
+                git(&["add", "-A"]);
+                git(&["commit", "-qm", "d"]);
+                format!("git+file://{}#{}", d.display(), git(&["rev-parse", "HEAD"]))
+            };
+            let c = dep("c", "");
+            let b = dep("b", &format!("\"c\": \"{c}\""));
+            let a = dep("a", &format!("\"b\": \"{b}\""));
+            let proj = at.join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            let manifest = format!("{{\"name\": \"p\", \"version\": \"1.0.0\", \"dependencies\": {{\"a\": \"{a}\"}}}}\n");
+            std::fs::write(proj.join("package.json"), &manifest).unwrap();
+            // The lockfile; whatever making it ran is cleared below.
+            let mut lock = Command::new("npm");
+            clean_env(&mut lock);
+            let o = lock.args(["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--offline=false", "--cache"]).arg(at.join("lockcache")).current_dir(&proj).output().unwrap();
+            assert!(o.status.success(), "npm: {}", String::from_utf8_lossy(&o.stderr));
+            let lockfile = std::fs::read_to_string(proj.join("package-lock.json")).unwrap();
+            let mut files = vec![("package.json", manifest.as_str()), ("package-lock.json", lockfile.as_str())];
+            files.extend(project_rc.as_deref().map(|rc| (".npmrc", rc)));
+            let w = repo_with(&files);
+            let boxdir = at.join("fetch");
+            fetch_payload(w.path(), &boxdir, &fetch_cfg(&t.path().join("seed"))).unwrap();
+            let _ = std::fs::remove_dir_all(&ran);
+            std::fs::create_dir_all(&ran).unwrap();
+            let mut run = Command::new("bash");
+            clean_env(&mut run);
+            let o = run.arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed")
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())).env("npm_config_prefix", at.join("prefix")).output().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            // Nor did an npm install anything globally, as an .npmrc above asks.
+            let global = at.join("prefix/lib/node_modules").exists();
+            let mut left: Vec<String> = std::fs::read_dir(&ran).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            left.sort();
+            let went = o.status.success() && boxdir.join(".npm-cache").is_dir();
+            let stopped = !o.status.success() && said.contains("mf has tried a git dependency only with") && !boxdir.join(".npm-cache").exists();
+            let ok = left.is_empty() && !global && if tried { went } else { stopped };
+            (!ok).then(|| format!("case {i}, dependencies' {deps_rc:?}, project's {project_rc:?}: ran {left:?}, installed globally: {global}\n{said}"))
+        };
+        let failed: Vec<String> = std::thread::scope(|s| {
+            let running: Vec<_> = cases.into_iter().enumerate().map(|(i, (deps_rc, project_rc))| {
+                let one = &one;
+                s.spawn(move || one(i, deps_rc, project_rc))
+            }).collect();
+            running.into_iter().filter_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn what_may_be_a_git_dependency_is_named() {
+        // mf-zumk: the manifests and lockfiles an untried npm may fetch for, and those it may not.
+        let plain = r#"{"dependencies": {"a": "^1.0.0", "b": "latest", "c": "npm:@s/c@^2", "w": "workspace:*", "l": "file:l"}, "overrides": {"a": {".": "1.0.0", "b": "$b"}}}"#;
+        let registry = r#"{"lockfileVersion": 3, "packages": {
+            "": {"dependencies": {"a": "^1.0.0", "c": "npm:@s/c@^2"}, "workspaces": ["w"]},
+            "node_modules/a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "peerDependencies": {"b": ">=1 || *"}},
+            "node_modules/c": {"name": "@s/c", "version": "2.0.0", "resolved": "https://registry.npmjs.org/@s/c/-/c-2.0.0.tgz"},
+            "node_modules/w": {"resolved": "packages/w", "link": true},
+            "packages/w": {"version": "1.0.0", "devDependencies": {"a": "*"}}},
+            "dependencies": {"c": {"version": "npm:@s/c@2.0.0", "resolved": "https://registry.npmjs.org/@s/c/-/c-2.0.0.tgz", "requires": {"a": "^1"}, "dependencies": {"a": {"version": "1.0.0"}}}}}"#;
+        for (name, body) in [("package.json", plain), ("package.json", "{}"), ("package-lock.json", registry), ("package-lock.json", "{}")] {
+            assert_eq!(outside_registry(name, body.as_bytes()), None, "{name} {body}");
+        }
+        let named = |name: &str, body: String| assert!(outside_registry(name, body.as_bytes()).is_some(), "{name} {body}");
+        for spec in [
+            "git+ssh://git@github.com/public/a.git#abc", "https://github.com/public/a.git#abc", "https://github.com/public/a#abc", "http://github.com/public/a#abc",
+            "ssh://git@github.com/public/a.git#abc", "git@github.com:public/a.git#abc", "public/a#abc", "GitHub:public/a#abc", "GIT+https://github.com/public/a.git#abc",
+            r"\u0067it+ssh://git@github.com/public/a.git#abc", "gist:abc123",
+        ] {
+            named("package-lock.json", format!(r#"{{"packages": {{"node_modules/a": {{"resolved": "{spec}"}}}}}}"#));
+            named("package-lock.json", format!(r#"{{"dependencies": {{"x": {{"version": "1.0.0", "dependencies": {{"a": {{"version": "{spec}"}}}}}}}}}}"#));
+            named("package-lock.json", format!(r#"{{"dependencies": {{"x": {{"version": "1.0.0", "requires": {{"a": "{spec}"}}}}}}}}"#));
+            // Written out, not NPM_DEPS: a map dropped from it is then missed here.
+            for map in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+                // In package.json alone, and listed by a registry package's entry.
+                named("package.json", format!(r#"{{"{map}": {{"a": "{spec}"}}}}"#));
+                named("package-lock.json", format!(r#"{{"packages": {{"node_modules/x": {{"version": "1.0.0", "{map}": {{"a": "{spec}"}}}}}}}}"#));
+            }
+            named("package.json", format!(r#"{{"overrides": {{"x": {{"a": "{spec}"}}}}}}"#));
+        }
+        for unsure in ["<<<<<<< HEAD", "\u{feff}{}", "[]", r#"{"packages": []}"#, r#"{"packages": {"a": {"resolved": 1}}}"#, r#"{"packages": {"a": {"resolved": "git:x", "link": true}}}"#, r#"{"packages": {"a": {"resolved": "https://npm.example.org/a.tgz"}}}"#] {
+            named("package-lock.json", unsure.into());
+        }
+    }
+
+    #[test]
+    fn an_untried_npm_fetches_no_git_dependency() {
+        // mf-zumk: run.sh with a fake npm that says which version it is.
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fetched = t.path().join("fetched");
+        std::fs::write(bin.join("npm"), format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"$FAKE_NPM\"; else echo \"$@\" >> {}; fi\n", fetched.display())).unwrap();
+        std::fs::write(bin.join("curl"), "#!/bin/sh\n").unwrap();
+        for f in ["npm", "curl"] {
+            std::fs::set_permissions(bin.join(f), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let registry = r#"{"packages": {"node_modules/a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"}}}"#;
+        let git = r#"{"packages": {"node_modules/a": {"resolved": "git+ssh://git@github.com/public/a.git#abc"}}}"#;
+        let in_lock = r#"package-lock.json: packages."node_modules/a".resolved"#;
+        // (package.json, package-lock.json, the npm, what the stop names)
+        let cases = [
+            ("{}", registry, "99.0.0", None),
+            ("{}", git, "99.0.0", Some(in_lock)),
+            ("{}", git, NPM_TRIED[0], None),
+            (r#"{"dependencies": {"a": "public/a#abc"}}"#, "{}", "99.0.0", Some("package.json: dependencies.a")),
+            // Not plain JSON: it stops, naming the file.
+            ("\u{feff}{}", "{}", "99.0.0", Some("package.json: it can't be read as JSON")),
+        ];
+        for (i, (manifest, lock, version, stop)) in cases.into_iter().enumerate() {
+            let _ = std::fs::remove_file(&fetched);
+            let w = repo_with(&[("package.json", manifest), ("package-lock.json", lock)]);
+            let boxdir = t.path().join(format!("fetch{i}"));
+            fetch_payload(w.path(), &boxdir, &fetch_cfg(&t.path().join("seed"))).unwrap();
+            let o = Command::new("bash").arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed").env("FAKE_NPM", version)
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())).output().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert_eq!(o.status.success(), stop.is_none(), "case {i}: {said}");
+            assert_eq!(fetched.exists(), stop.is_none(), "case {i}: {said}");
+            // The log says which npm the image has, whether or not it fetches.
+            assert!(said.contains(&format!("microforge: npm {version}\n")), "case {i}: {said}");
+            if let Some(stop) = stop {
+                assert!(said.contains("this npm is 99.0.0") && said.contains(stop), "case {i}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_npm_guard_runs_npm_alone_and_gives_it_its_flags() {
+        // mf-zumk: npm-guard.js as fetch_payload writes it, loaded into node as run.sh loads it.
+        let t = tempfile::tempdir().unwrap();
+        let npm = t.path().join("npm-cli.js");
+        std::fs::write(&npm, "console.log(process.argv.slice(2).join(' '))\n").unwrap();
+        // Another script, npm's by name alone.
+        let ran = t.path().join("ran");
+        let other = t.path().join("other/npm-cli.js");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, format!("require('fs').writeFileSync({:?}, 'x')\n", ran.display().to_string())).unwrap();
+        for (i, (lock, git)) in [("{}", false), (r#"{"packages": {"node_modules/a": {"resolved": "git+ssh://git@github.com/public/a.git#abc"}}}"#, true)].into_iter().enumerate() {
+            let w = repo_with(&[("package-lock.json", lock)]);
+            let boxdir = t.path().join(format!("fetch{i}"));
+            fetch_payload(w.path(), &boxdir, &fetch_cfg(&t.path().join("seed"))).unwrap();
+            let guard = boxdir.join("npm-guard.js");
+            let node = |script: &Path| {
+                Command::new("node").arg("--require").arg(&guard).arg(script).arg("ci").env_remove("NODE_OPTIONS").env("MF_NPM_CLI", npm.canonicalize().unwrap()).output().expect("this test needs node, as CI's image and GitHub's runners have it")
+            };
+            let o = node(&other);
+            assert_eq!(o.status.code(), Some(97), "{}", String::from_utf8_lossy(&o.stderr));
+            assert!(!ran.exists() && String::from_utf8_lossy(&o.stderr).contains("no node script but npm's own"));
+            let o = node(&npm);
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.starts_with("ci --ignore-scripts=true --git=git --node-options=--require="), "{said}{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(said.contains(" --allow-git=none"), !git, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_git_dependency_a_lockfile_lacks_is_not_cloned() {
+        // mf-zumk: the project names a registry package alone, and its lockfile lacks it, so
+        // nothing mf reads names git; npm asks the registry, and would clone what that package
+        // depends on before saying the lockfile doesn't match. A registry of this test's own, and
+        // a git that notes what it is asked.
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let asked = t.path().join("git-asked");
+        let real = String::from_utf8(Command::new("bash").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
+        std::fs::write(bin.join("git"), format!("#!/bin/sh\necho \"$@\" >> {}\nexec {} \"$@\"\n", asked.display(), real.trim())).unwrap();
+        std::fs::write(bin.join("curl"), "#!/bin/sh\n").unwrap();
+        for f in ["git", "curl"] {
+            std::fs::set_permissions(bin.join(f), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let dep = t.path().join("y");
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(dep.join("package.json"), "{\"name\": \"y\", \"version\": \"1.0.0\"}\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "-A"], &["commit", "-qm", "d"]] {
+            let o = Command::new("git").arg("-C").arg(&dep).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        }
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        let packument = serde_json::json!({ "name": "x", "dist-tags": { "latest": "1.0.0" }, "versions": { "1.0.0": {
+            "name": "x", "version": "1.0.0", "dependencies": { "y": format!("git+file://{}", dep.display()) },
+            "dist": { "tarball": format!("{url}/x/-/x-1.0.0.tgz"), "shasum": "0".repeat(40) },
+        } } })
+        .to_string();
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                req.respond(tiny_http::Response::from_string(packument.clone())).ok();
+            }
+        });
+        let clean_env = |c: &mut Command| {
+            for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("npm_config_") || k == "NODE_OPTIONS" || k.to_lowercase().ends_with("_proxy")) {
+                c.env_remove(k);
+            }
+            c.env("HOME", &home).env("npm_config_update_notifier", "false").env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        };
+        let npm = |args: &[&str]| {
+            let mut c = Command::new("npm");
+            clean_env(&mut c);
+            String::from_utf8_lossy(&c.args(args).current_dir(&home).output().expect("this test needs npm, as CI's image and GitHub's runners have it").stdout).trim().to_string()
+        };
+        // An npm without the option clones it, as before: mf has tried none such.
+        let knows = npm(&["config", "get", "allow-git"]) == "all";
+        assert!(knows || !NPM_TRIED.contains(&npm(&["--version"]).as_str()), "a tried npm has allow-git");
+        let w = repo_with(&[
+            (".npmrc", &format!("registry={url}/\n")),
+            ("package.json", "{\"name\": \"p\", \"version\": \"1.0.0\", \"dependencies\": {\"x\": \"1.0.0\"}}\n"),
+            ("package-lock.json", "{\"name\": \"p\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"packages\": {\"\": {\"name\": \"p\", \"version\": \"1.0.0\", \"dependencies\": {\"x\": \"1.0.0\"}}}}\n"),
+        ]);
+        let boxdir = t.path().join("fetch");
+        assert!(!fetch_payload(w.path(), &boxdir, &fetch_cfg(&t.path().join("seed"))).unwrap().git_deps);
+        let mut run = Command::new("bash");
+        clean_env(&mut run);
+        let o = run.arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed").output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(!o.status.success(), "{said}");
+        if knows {
+            let git = std::fs::read_to_string(&asked).unwrap_or_default();
+            assert!(said.contains("EALLOWGIT") && !git.contains("y"), "{said}\ngit was asked: {git}");
+        }
+    }
+
+    #[test]
+    fn an_archive_a_fetch_box_before_mf_zumk_kept_is_not_used_again() {
+        // The key of one fixed payload: not what the v1 text gave it, and it changes when what goes
+        // into a key does (write the new one here then).
+        let p = FetchPayload { locks: 1, git_deps: false, digest: vec![0; 32] };
+        assert_eq!(fetch_key(&p, &fetch_profile(), &fetch_cfg(Path::new("/nonexistent"))), "f620a62b07bec4d3e7d9421ec1842b19ee14215613c9d0fb6fc3e2c07a867024");
+    }
+
+    #[test]
+    fn a_fetch_that_failed_without_codeload_says_the_zone_is_why() {
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("log");
+        let git = "{\"packages\": {\"node_modules/a\": {\"resolved\": \"git+ssh://git@github.com/public/a.git#abc\"}}}\n";
+        for (lock, has) in [(git, true), ("{}\n", false)] {
+            let w = repo_with(&[("package-lock.json", lock)]);
+            let p = fetch_payload(w.path(), &t.path().join(format!("fetch{has}")), &fetch_cfg(&t.path().join("seed"))).unwrap();
+            assert_eq!(p.git_deps, has);
+        }
+        std::fs::write(&log, "npm error\n").unwrap();
+        assert_eq!(with_refused_reach("it exited 1".into(), true, &log), "it exited 1");
+        std::fs::write(&log, format!("{} codeload.github.com (refused)\nnpm error\n", ci_spawn::REACH_REFUSED)).unwrap();
+        assert_eq!(with_refused_reach("it exited 1".into(), false, &log), "it exited 1");
+        let why = with_refused_reach("it exited 1".into(), true, &log);
+        assert!(why.starts_with("it exited 1. ") && why.contains("doesn't allow it yet") && why.contains("codeload.github.com"), "{why}");
+    }
+
+    #[test]
+    fn a_fetch_box_wicket_refused_codeload_says_so_when_its_fetch_fails() {
+        // mf-zumk: the run's own why, from the line in the job's log that a refused reach leaves
+        // (here the fake npm writes it, in the box).
+        let (root, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let feed = ci_spawn::Feed::start(0).unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("npm"), format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {}; exit 0; fi\necho \"{} codeload.github.com (refused)\" >&2\nexit 1\n", NPM_TRIED[0], ci_spawn::REACH_REFUSED)).unwrap();
+        std::fs::set_permissions(bin.join("npm"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (gw, _spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
+        let w = repo_with(&[("package-lock.json", "{\"packages\": {\"node_modules/a\": {\"resolved\": \"git+ssh://git@github.com/public/a.git#abc\"}}}\n")]);
+        let log = t.path().join("job.log");
+        let end = a_fetch(&gw, &feed, &fetch_cfg(&t.path().join("seed")), w.path(), &t.path().join("job"), &log, root.path(), 1).unwrap();
+        assert!(end.is_some(), "the fetch failed");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let failed = text.lines().find(|l| l.starts_with("microforge: fetching crates or npm packages failed")).unwrap_or_else(|| panic!("{text}"));
+        assert!(failed.contains("doesn't allow it yet"), "{text}");
     }
 
     #[test]

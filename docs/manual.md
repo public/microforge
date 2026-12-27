@@ -617,6 +617,18 @@ git config --global credential.https://home1.local:20000.helper \
   read, and refused by CI's config check. The approval page also shows the commit author, who pushed
   the branch and its co-authors. The queue also leaves out a branch whose
   every change is already on `main`, such as one whose squashed copy was merged.
+- **A git dependency of a web project (mf-zumk):** one of a public GitHub repository under
+  `public/`, pinned to a commit, is fetched by the fetch box from codeload.github.com as an archive.
+  Nothing of it runs there: npm's scripts are off, and each npm the fetch box starts, the one npm
+  starts inside itself to prepare such a dependency too, is given on its command line the settings
+  by which an `.npmrc` could run scripts or name a program. Only an npm mf has tried (`NPM_TRIED` in
+  `src/ci.rs`, today 11.20.0) fetches such a dependency: with another, where a dependency in a
+  `package.json` or `package-lock.json` isn't surely harmless (resolved under
+  `https://registry.npmjs.org/`, a version, range, tag or `npm:` alias, or `file:` or `workspace:`),
+  no npm package is fetched and the log names the version and the entry. A git dependency's built
+  files are made by its `prepare` script in the **job's** `npm ci --offline`: a job that uses
+  `--ignore-scripts` gets none (no `dist/`, say), and `prepare` must need no network. A package that
+  can't meet that commits its built files, or is used as a packed `.tgz`.
 - **Test jobs on GitHub-hosted runners (mf-200p).** Main's `.mf/github.toml` (never a branch's
   copy): `repo = "owner/name"`, `jobs = ["ci/test"]` (`<workflow stem>/<job id>`), `home =
   ["sec/*"]` (branches never sent), `leave_out = ["big/file"]` (paths never pushed; the job's log
@@ -630,7 +642,8 @@ git config --global credential.https://home1.local:20000.helper \
   job's log, and `push_main` pushes nothing and says why in `mf mirror status` and the behind
   notice. The list is read at every use, so a change needs no restart. The shipped
   `deploy/wicket/program/github.toml` names `microforge = "public/microforge"`,
-  `ducat = "public/ducat"`, `oval = "public/oval"` and `footprint = "public/footprint"`. It sends
+  `ducat = "public/ducat"`, `oval = "public/oval"`, `footprint = "public/footprint"`,
+  `ma = "public/ma"` and `pen = "public/pen"`. It sends
   those jobs of a branch or queue candidate to that GitHub repo: mf
   pushes one commit without parents, dated 1970, the tested tree with `.github/` replaced by main's
   `.mf/workflows/github/mf.yml` (the wrapper, human-only) and the job's script in `.mf-github/`, to
@@ -650,6 +663,11 @@ git config --global credential.https://home1.local:20000.helper \
   branch, or if a commit of it (since main) has the line `mf: home`. That line keeps the branch home
   only from the commit that has it: commits pushed before it may have run on GitHub already. So a
   security fix starts on a branch whose name matches `home`, or has the line in its first commit.
+  A repo in git's sha256 object format goes the same way, to a GitHub repository of that format.
+  A push of main is a plain fast-forward, never forced: if GitHub's main has commits mf's lacks,
+  `mf mirror status` and the "behind" notice say so and what to do (bring them into mf's main
+  through an `agent/` branch and review, or have the GitHub repository's owner reset its main to a
+  commit of mf's main), and mf tries again every 5 minutes.
   The setting is its own file because an older mf reads a `.mf/config.toml` with a key it doesn't
   know as broken: such an mf (a rollback) never reads `.mf/github.toml`, and only runs every job
   here. **mf itself never reaches GitHub**: it decides, builds the commit and its bundle, and spawns

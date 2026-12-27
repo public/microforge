@@ -1,5 +1,5 @@
 use super::*;
-use crate::testfx::{Fx, fx};
+use crate::testfx::{Fx, fx, fx_of};
 use std::cell::RefCell;
 
 const ON: &str = "repo = \"public/microforge\"\njobs = [\"ci/test\"]\npush_main = true\n";
@@ -12,14 +12,18 @@ struct T {
 }
 
 fn setup(setting: &str) -> T {
-    let f = fx();
+    setup_of("sha1", setting)
+}
+
+/// `setup` with mf's repo and GitHub's in git's object format `format`.
+fn setup_of(format: &'static str, setting: &str) -> T {
+    let f = fx_of(format);
     std::fs::write(f.forge.root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/microforge\"\n").unwrap();
     f.commit_file("main", Some("main"), SETTING, setting);
     let dir = f.d.path().join("gh");
     let github = dir.join("public/microforge.git");
-    let o = Command::new("git").args(["init", "--quiet", "--bare"]).arg(&github).output().unwrap();
-    assert!(o.status.success());
-    let http = Http { api: "http://127.0.0.1:1".into(), git: format!("file://{}", dir.display()), repo: "public/microforge".into(), ca: None, agent: ureq::agent() };
+    init_bare(&github, format).unwrap();
+    let http = Http { api: "http://127.0.0.1:1".into(), git: format!("file://{}", dir.display()), repo: "public/microforge".into(), ca: None, agent: ureq::agent(), format };
     T { f, github, http }
 }
 
@@ -103,7 +107,7 @@ fn a_main_github_has_moved_past_is_refused_never_forced_tried_again_and_the_watc
     tick_at(&t, 100 + BEHIND + 1, &push, &told);
     tick_at(&t, 100 + BEHIND + 61, &push, &told);
     assert_eq!(told.borrow().len(), 1, "{:?}", told.borrow());
-    assert!(told.borrow()[0].starts_with("github_main_behind: GitHub's main (public/microforge) is behind mf's since 1970-01-01 00:01 UTC: git:"), "{:?}", told.borrow());
+    assert!(told.borrow()[0].starts_with("github_main_behind: GitHub's main (public/microforge) is behind mf's since 1970-01-01 00:01 UTC: GitHub's main has commits that mf's main lacks"), "{:?}", told.borrow());
     let lines = status(&t.f.forge.root, Some("r")).unwrap().concat();
     assert!(lines.contains("behind since") && lines.contains("failure(s) in a row"), "{lines}");
     // GitHub's commit gone again (by a human): the next try goes, and they hear it caught up, once.
@@ -114,6 +118,43 @@ fn a_main_github_has_moved_past_is_refused_never_forced_tried_again_and_the_watc
     assert_eq!(told.borrow().len(), 2, "{:?}", told.borrow());
     assert!(told.borrow()[1].starts_with("github_main_caught_up: "), "{:?}", told.borrow());
     assert_eq!(t.state().failures, 0);
+}
+
+#[test]
+fn main_goes_to_github_in_either_object_format_and_parted_mains_are_said_in_plain_words() {
+    for (format, len) in [("sha1", 40), ("sha256", 64)] {
+        let t = setup_of(format, ON);
+        let (n, told) = (RefCell::new(0), RefCell::new(vec![]));
+        let push = t.push(&n);
+        // The first push, into an empty repository.
+        tick_at(&t, 0, &push, &told);
+        assert_eq!((t.main().len(), t.githubs_main()), (len, Some(t.main())), "{format}: {:?}", t.state().error);
+        // The second, after main moved.
+        t.f.commit("main", None, "a.rs");
+        tick_at(&t, 100, &push, &told);
+        assert_eq!(t.githubs_main(), Some(t.main()), "{format}: {:?}", t.state().error);
+        // A branch of mf's goes with a delete, from a scratch repository of the same format.
+        t.http.push(&t.f.bare, &t.main(), "mf/x").unwrap();
+        t.http.delete("mf/x").unwrap();
+        assert!(git_out(&t.github, &["rev-parse", "--verify", "refs/heads/mf/x"]).is_err(), "{format}");
+        // The mains part: GitHub's has a commit mf's lacks. Ahead of mf's, and beside it.
+        let theirs = String::from_utf8(Command::new("git").arg("--git-dir").arg(&t.github).args(["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", &format!("{}^{{tree}}", t.main()), "-p", &t.main(), "-m", "theirs"]).output().unwrap().stdout).unwrap().trim().to_string();
+        assert_eq!(theirs.len(), len, "{format}");
+        git_out(&t.github, &["update-ref", "refs/heads/main", &theirs]).unwrap();
+        t.f.commit("main", None, "b.rs");
+        tick_at(&t, 200, &push, &told);
+        assert_eq!(t.githubs_main().as_deref(), Some(theirs.as_str()), "{format}: never forced");
+        let why = t.state().error.unwrap();
+        assert!(why.starts_with(MAINS_PARTED) && why.contains("git said: git:") && why.contains("rejected"), "{format}: {why}");
+        tick_at(&t, 200 + BEHIND + 1, &push, &told);
+        assert!(told.borrow()[0].starts_with("github_main_behind: ") && told.borrow()[0].contains(MAINS_PARTED), "{format}: {:?}", told.borrow());
+        let lines = status(&t.f.forge.root, Some("r")).unwrap().concat();
+        assert!(lines.contains(MAINS_PARTED), "{format}: {lines}");
+    }
+    // Only a full id of one of the two, in lowercase.
+    for (id, ok) in [("a".repeat(40), true), ("a".repeat(64), true), ("a".repeat(39), false), ("a".repeat(41), false), ("a".repeat(63), false), ("a".repeat(65), false), ("A".repeat(64), false), ("g".repeat(64), false)] {
+        assert_eq!(sha_ok(&id), ok, "{id}");
+    }
 }
 
 #[test]

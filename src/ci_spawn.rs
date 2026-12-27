@@ -425,11 +425,35 @@ pub struct SpawnRunner {
     pub github_boxes: usize,
 }
 
+/// A host a fetch box may reach: at every path, or (mf-zumk) only at `paths`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reach {
+    pub host: String,
+    pub paths: Vec<String>,
+}
+
+impl From<&str> for Reach {
+    fn from(host: &str) -> Reach {
+        Reach { host: host.into(), paths: vec![] }
+    }
+}
+
+impl std::fmt::Display for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.host)?;
+        if !self.paths.is_empty() {
+            write!(f, " ({})", self.paths.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
 /// `[ci.spawn.fetch]`. Every field is required.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fetch {
-    /// The hosts it may reach (GET and HEAD only), e.g. index.crates.io and static.crates.io.
-    pub reach: Vec<String>,
+    /// The hosts it may reach (GET and HEAD only), e.g. index.crates.io and static.crates.io,
+    /// each at every path or only the ones it names.
+    pub reach: Vec<Reach>,
     pub memory: String,
     pub cpus: u32,
     pub timeout: Duration,
@@ -1889,7 +1913,7 @@ pub struct Child<'a> {
     pub memory: &'a str,
     pub cpus: u32,
     /// Hosts its zone reaches, GET and HEAD only (a fetch box's); none for a job's box.
-    pub reach: &'a [String],
+    pub reach: &'a [Reach],
     /// Whether this is the job's own box rather than a fetch box before it (mf-og6): only the
     /// job box's fetching its payload starts the job's running time.
     pub job_box: bool,
@@ -2068,22 +2092,36 @@ fn warm_json(warm: &[Warm]) -> Value {
 /// segment: npm names a scoped package `/@scope%2fname` (wicket #664).
 const NPM_REGISTRY: &str = "registry.npmjs.org";
 
-/// A fetch box's reach rules: its hosts, GET and HEAD only; npm's registry also asks to decide an
-/// encoded slash in the first path segment as a slash. `decode_slash`: false for the one retry
-/// after wicket refuses a zone whose parent mf.yaml doesn't allow it (a rollback to an older
-/// mf.yaml still fetches crates and unscoped npm packages).
-fn reach_json(reach: &[String], decode_slash: bool) -> Value {
+/// A fetch box's reach rules: its hosts, GET and HEAD only, at its paths where it names some;
+/// npm's registry also asks to decide an encoded slash in the first path segment as a slash.
+/// `decode_slash`: false for the one retry after wicket refuses a zone whose parent mf.yaml
+/// doesn't allow it (a rollback to an older mf.yaml still fetches crates and unscoped npm
+/// packages).
+fn reach_json(reach: &[Reach], decode_slash: bool) -> Value {
     reach
         .iter()
-        .map(|h| {
-            if decode_slash && h == NPM_REGISTRY {
-                json!({ "host": h, "methods": ["GET", "HEAD"], "decode_slash": [1] })
-            } else {
-                json!({ "host": h, "methods": ["GET", "HEAD"] })
+        .map(|r| {
+            let mut rule = json!({ "host": r.host, "methods": ["GET", "HEAD"] });
+            if decode_slash && r.host == NPM_REGISTRY {
+                rule["decode_slash"] = json!([1]);
             }
+            if !r.paths.is_empty() {
+                rule["paths"] = json!(r.paths);
+            }
+            rule
         })
         .collect()
 }
+
+/// wicket's refusal of a fetch box's rule with paths (codeload's, mf-zumk) when the parent mf.yaml
+/// doesn't reach that host (an mf.yaml from before it): the rules of `reach` it names. Asking again
+/// without them keeps every fetch that needs none of them working.
+fn refused_reach(reach: &[Reach], s: &str) -> Vec<String> {
+    reach.iter().filter(|r| !r.paths.is_empty() && s.contains(&r.host)).map(|r| r.host.clone()).collect()
+}
+
+/// In the job's log when a fetch box was asked for again without a rule wicket refused.
+pub(crate) const REACH_REFUSED: &str = "microforge: wicket refused its fetch box's reach to";
 
 /// What `spawn` is asked for a box (factored out so a test reads every kind of box's zone, mf-200p).
 pub(crate) fn spawn_args(gateway: &str, feed_port: u16, child: &Child, secret: &str, box_timeout: Duration) -> Value {
@@ -5272,7 +5310,8 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     let mut args = spawn_args(&r.gateway, feed.port, child, &box_secret, box_timeout);
     args["name"] = json!(name);
     let asked: Vec<Warm> = child.warm.to_vec();
-    let mut decode_slash = child.reach.iter().any(|h| h == NPM_REGISTRY);
+    let mut reach = child.reach.to_vec();
+    let mut decode_slash = reach.iter().any(|r| r.host == NPM_REGISTRY);
     let said = loop {
         match call(&r.gateway, "spawn", args.clone(), SPAWN_CALL_TIMEOUT) {
             // wicket's control host is away and the spawn is queued (q-...), with no run id: a
@@ -5316,8 +5355,16 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
                 let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
                 let mut f = log.lock().unwrap();
                 append_log_best_effort(&mut f, &format!("microforge: wicket refused its fetch box's decode_slash reach ({detail}); asking again once without it: scoped npm packages may fail\n"));
-                args["zone"]["reach"] = reach_json(child.reach, false);
+                args["zone"]["reach"] = reach_json(&reach, false);
                 decode_slash = false;
+            }
+            Err(e) if !child.job_box && child.zone.is_none() && !refused_reach(&reach, &format!("{e:#}")).is_empty() => {
+                let detail: String = format!("{e:#}").replace('\n', " ").chars().take(300).collect();
+                let hosts = refused_reach(&reach, &format!("{e:#}"));
+                let mut f = log.lock().unwrap();
+                append_log_best_effort(&mut f, &format!("{REACH_REFUSED} {} ({detail}); asking again without it: a git dependency's archive can't be fetched until mf's zone (mf.yaml) allows it\n", hosts.join(", ")));
+                reach.retain(|r| !hosts.contains(&r.host));
+                args["zone"]["reach"] = reach_json(&reach, decode_slash);
             }
             // A GitHub box no node will ever take (each refuses it for its CA, say: mf-200p) is not
             // waited for: its job runs here, and GitHub goes off (ci_github::send).
