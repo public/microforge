@@ -862,6 +862,14 @@ impl Forge {
         f()
     }
 
+    /// Finish a pending archive cleanup for `full` before a new branch's review or queue event.
+    /// Names with no pending row take no archive lock and do nothing.
+    fn finish_archive_cleanup(&self, repo_name: &str, full: &str) -> Result<()> {
+        crate::archive::finish_pending_cleanup_for(self, repo_name, full).map_err(|e| {
+            Error::BadRequest(format!("{} has an unfinished archive cleanup: {e:#}", full.trim_start_matches("refs/heads/")))
+        })
+    }
+
     pub fn write_ci_note(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
         let _g = self.write.lock().unwrap();
         self.write_ci_note_locked(repo, note)
@@ -898,7 +906,15 @@ impl Forge {
     /// Everything the gate looks at for a branch, and whether it would pass.
     pub fn status(&self, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
-        let (full, sha) = self.review_head(&repo, branch)?;
+        let full = git::branch_ref(branch).map_err(|e| Error::BadRequest(e.to_string()))?;
+        let live = git::resolve(&repo, &full)?;
+        let (sha, archived) = match live {
+            Some(sha) => (sha, None),
+            None => match crate::archive::archived_info(&repo, &full)? {
+                Some(a) => (a.current.sha.clone(), Some(a)),
+                None => return Err(Error::NotFound(format!("no branch {branch:?}"))),
+            },
+        };
         let ci = self.ci_seen(repo_name, self.ci_note(&repo, &sha)?, &sha, &self.spooled()?);
         let main = git::resolve(&repo, MAIN)?;
         let reviews = self.reviews_for(&repo, &full, &sha, main.as_deref())?;
@@ -907,7 +923,31 @@ impl Forge {
             Some(m) => git::is_ancestor(&repo, &sha, m)?,
             None => false,
         };
-        let reasons = if merged { vec!["already merged into main".to_string()] } else { reasons };
+        let manual_archived = archived.as_ref().is_some_and(|a| a.current.manual);
+        let shown_archived = archived.as_ref().filter(|a| a.current.manual);
+        let reasons = if let Some(a) = &archived {
+            let c = &a.current;
+            if merged && !c.manual {
+                vec!["already merged into main".to_string()]
+            } else {
+                let who = match (&c.by, &c.on_behalf_of) {
+                    (Some(b), Some(o)) if b != o => format!("{b} for {o}"),
+                    (Some(b), _) => b.clone(),
+                    _ => "unknown".to_string(),
+                };
+                let why = c.why.as_deref().map(|w| format!(": {w}")).unwrap_or_default();
+                let back = if c.manual {
+                    format!("; restore with `mf -R {repo_name} archive --restore {branch}@{}`", &sha[..12.min(sha.len())])
+                } else {
+                    String::new()
+                };
+                vec![format!("archived by {who}{why}{back}")]
+            }
+        } else if merged {
+            vec!["already merged into main".to_string()]
+        } else {
+            reasons
+        };
         // Has an owner answered since the latest request (or with none made)?
         // Decided by order in the note, not by timestamps.
         let on_head: Vec<&Review> = reviews.iter().filter(|r| r.sha == sha).collect();
@@ -918,7 +958,14 @@ impl Forge {
             (Some(_), None) => true,
             _ => false,
         };
-        let merge = if merged { json!({ "merge": "merged" }) } else { merge_json(&repo, main.as_deref(), &sha) };
+        let merge = if manual_archived {
+            json!({ "merge": "archived" })
+        } else if merged {
+            json!({ "merge": "merged" })
+        } else {
+            merge_json(&repo, main.as_deref(), &sha)
+        };
+        let archived_json = shown_archived.map(|a| crate::archive::info_json(a, repo_name, branch));
         Ok(json!({
             "merged": merged,
             "repo": repo_name,
@@ -933,9 +980,10 @@ impl Forge {
             "reviews": reviews,
             "approved": approved(&reviews, &sha),
             "verdict": owner_verdict(&reviews, &sha),
-            "requested": reviews.iter().any(|r| r.verdict == "request" && r.sha == sha),
+            "requested": !manual_archived && reviews.iter().any(|r| r.verdict == "request" && r.sha == sha),
             "verdict_since_request": unanswered_verdict,
             "mergeable": reasons.is_empty(),
+            "archived": archived_json,
             "reasons": reasons,
         }))
     }
@@ -977,6 +1025,7 @@ impl Forge {
         }
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
+        self.finish_archive_cleanup(repo_name, &full)?;
         let _g = self.write.lock().unwrap();
         let review = Review {
             verdict: verdict.into(),
@@ -1308,6 +1357,13 @@ impl Forge {
     pub fn review_show(&self, repo_name: &str, branch: &str) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, head) = self.review_head(&repo, branch)?;
+        let archived_info = if git::resolve(&repo, &full)?.is_none() {
+            crate::archive::archived_info(&repo, &full)?
+        } else {
+            None
+        };
+        let manual_archived = archived_info.as_ref().is_some_and(|a| a.current.manual);
+        let archived = archived_info.as_ref().filter(|a| a.current.manual).map(|a| crate::archive::info_json(a, repo_name, branch));
         let main = git::resolve(&repo, MAIN)?;
         let mut commits = git::rev_list(&repo, &head, main.as_deref(), 500)?;
         // A merged branch has no commits beyond main; its head still has its reviews.
@@ -1315,9 +1371,17 @@ impl Forge {
             commits.insert(0, head.clone());
         }
         // The threads still to act on, beside the verdict (mf-t50.3): what an agent reads.
-        let open = match crate::review::of_branch(&repo, &full)? {
-            Some((_, at, _)) => with_now(&repo, &head, crate::review::threads(&repo, &at)?.into_iter().filter(|t| matches!(t.state.as_str(), "open" | "addressed")).collect())?,
-            None => vec![],
+        // An archived branch's review is closed: its request and open threads no longer count.
+        let open = if manual_archived {
+            vec![]
+        } else {
+            match crate::review::of_branch(&repo, &full)? {
+                // A review closed because its branch was archived no longer shows its threads; a
+                // landed branch's closed review keeps showing what it always showed.
+                Some((_, _, doc)) if doc.closed.as_deref() == Some("archived") => vec![],
+                Some((_, at, _)) => with_now(&repo, &head, crate::review::threads(&repo, &at)?.into_iter().filter(|t| matches!(t.state.as_str(), "open" | "addressed")).collect())?,
+                _ => vec![],
+            }
         };
         // Read once: a walk back over many commits reads one map, not every review per commit.
         let all = self.reviews_by_commit(&repo)?;
@@ -1327,11 +1391,12 @@ impl Forge {
         };
         // Review asked for on the head and not answered since (by order, as `status`): the review
         // page's "review requested" (mf-t50.6).
-        let requested = match (on_head.iter().rposition(|r| r.verdict == "request"), on_head.iter().rposition(is_owner_verdict)) {
-            (Some(q), Some(v)) => q > v,
-            (Some(_), None) => true,
-            _ => false,
-        };
+        let requested = !manual_archived
+            && match (on_head.iter().rposition(|r| r.verdict == "request"), on_head.iter().rposition(is_owner_verdict)) {
+                (Some(q), Some(v)) => q > v,
+                (Some(_), None) => true,
+                _ => false,
+            };
         // Only an owner's verdict is a review; requests are not. A carried approval is a review
         // of this head (mf-wbi.6), so it is answered here before walking back.
         if let Some(latest) = on_head.iter().rev().find(|r| is_owner_verdict(r)) {
@@ -1339,6 +1404,7 @@ impl Forge {
                 "repo": repo_name, "ref": full, "head": head,
                 "reviewed": head, "for_head": true, "commits_since": 0,
                 "review": latest, "threads": open, "requested": requested,
+                "archived": archived,
             }));
         }
         for (i, sha) in commits.iter().enumerate() {
@@ -1349,10 +1415,11 @@ impl Forge {
                     "repo": repo_name, "ref": full, "head": head,
                     "reviewed": sha, "for_head": i == 0, "commits_since": i,
                     "review": latest, "threads": open, "requested": requested,
+                    "archived": archived,
                 }));
             }
         }
-        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": open, "requested": requested }))
+        Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": open, "requested": requested, "archived": archived }))
     }
 
     /// The branch's changes against main, as `git diff main...<branch>` (from where they part), for
@@ -1384,6 +1451,7 @@ impl Forge {
     pub fn review_thread(&self, p: &Principal, repo_name: &str, branch: &str, act: crate::review::Act) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
+        self.finish_archive_cleanup(repo_name, &full)?;
         let _g = self.write.lock().unwrap();
         let actor = p.actor();
         let behalf = p.on_behalf_of();
@@ -1404,7 +1472,11 @@ impl Forge {
         let Some((n, at, doc)) = crate::review::of_branch(&repo, &full)? else {
             return Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": null, "threads": [] }));
         };
-        let threads: Vec<crate::review::Thread> = crate::review::threads(&repo, &at)?.into_iter().filter(|t| !open_only || matches!(t.state.as_str(), "open" | "addressed")).collect();
+        let threads: Vec<crate::review::Thread> = if doc.closed.as_deref() == Some("archived") || (open_only && doc.closed.is_some()) {
+            vec![]
+        } else {
+            crate::review::threads(&repo, &at)?.into_iter().filter(|t| !open_only || matches!(t.state.as_str(), "open" | "addressed")).collect()
+        };
         Ok(json!({ "repo": repo_name, "ref": full, "head": head, "review": n, "closed": doc.closed, "threads": with_now(&repo, &head, threads)? }))
     }
 
@@ -1635,6 +1707,7 @@ impl Forge {
         let newest: std::collections::HashMap<String, crate::review::Doc> = all_reviews
             .iter()
             .flatten()
+            .filter(|(_, _, d)| d.closed.as_deref() != Some("archived"))
             .filter_map(|(_, _, d)| Some((d.branch.clone()?, d.clone())))
             .collect();
         let shas: Vec<String> = all_branches.iter().map(|(_, s)| s.clone()).collect();
@@ -2630,6 +2703,7 @@ impl Forge {
     pub fn review_draft(&self, p: &Principal, repo_name: &str, branch: &str, draft: bool) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
+        self.finish_archive_cleanup(repo_name, &full)?;
         let _g = self.write.lock().unwrap();
         let want = if draft { "draft" } else { "undraft" };
         let reviews = self.reviews(&repo, &sha)?;
@@ -2663,6 +2737,10 @@ impl Forge {
             return Ok(false);
         }
         if git::resolve(&repo, full_ref)? != Some(sha.to_string()) {
+            return Ok(false);
+        }
+        if let Err(e) = self.finish_archive_cleanup(repo_name, full_ref) {
+            eprintln!("mf: {repo_name}: auto review of {full_ref}: {e:?}");
             return Ok(false);
         }
         let _g = self.write.lock().unwrap();
@@ -2724,6 +2802,7 @@ impl Forge {
             }
             None => None,
         };
+        self.finish_archive_cleanup(repo_name, &full)?;
         let _g = self.write.lock().unwrap();
         // Whatever the head's CI (mf-a2w): the reviewer decides whether it is worth a look, and
         // the request stands for the branch until a verdict answers it.

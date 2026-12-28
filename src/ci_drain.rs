@@ -108,6 +108,42 @@ pub(crate) fn branch_or_queue_unwanted(forge: &Forge, repo_name: &str, sha: &str
     Some(format!("superseded: {} no longer points at {}", git_ref.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())]))
 }
 
+/// Stops only the live CI runs of one branch name (not main, and not another branch at the same
+/// commit): used when the branch is archived. Waiting spool rows of the branch are removed with
+/// its queue records; this ends its running boxes. How many live runs it stopped.
+pub fn cancel_branch(forge: &Forge, repo_name: &str, git_ref: &str, why: &str) -> usize {
+    cancel_branch_except(forge, repo_name, git_ref, why, None)
+}
+
+/// As `cancel_branch`, but skips a live run for `keep_sha` (a new branch of the same name that
+/// appeared after an archive moved the old branch).
+pub fn cancel_branch_except(forge: &Forge, repo_name: &str, git_ref: &str, why: &str, keep_sha: Option<&str>) -> usize {
+    if git_ref == MAIN {
+        return 0;
+    }
+    type ToStop = (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<dyn Fn() + Send + Sync>,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+    let refs: Vec<ToStop> = LIVE
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.root == forge.root.dir && l.repo == repo_name && l.git_ref == git_ref && keep_sha.is_none_or(|k| l.sha != k))
+        .map(|l| (Arc::clone(&l.stop), Arc::clone(&l.wake), Arc::clone(&l.cancelled), Arc::clone(&l.hard_stop)))
+        .collect();
+    let n = refs.len();
+    for (stop, wake, cancelled, hard) in refs {
+        *cancelled.lock().unwrap() = Some(why.to_string());
+        hard.store(true, SeqCst);
+        stop.store(true, SeqCst);
+        wake();
+    }
+    n
+}
+
 /// Stops the runs nobody needs (mf-b5a): a branch's run of a commit its branch no longer points at
 /// (pushed again, or deleted), and a merge queue run of a commit that is no open entry's current
 /// candidate (replaced, or dropped). Never a queue's current candidate. A stopped run's boxes

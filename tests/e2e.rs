@@ -2282,6 +2282,9 @@ fn backup_and_restore_keep_the_gate_state() {
     ok(&mf(&s, &agent, &["-R", "keep", "ci", "wait", "agent/mf-2-keep", "--timeout", "60"]));
     ok(&mf(&s, &owner, &["-R", "keep", "approve", "agent/mf-2-keep"]));
     let before = json(&mf(&s, &owner, &["-R", "keep", "status", "agent/mf-2-keep", "--json"]));
+    let kept_sha = before["sha"].as_str().unwrap().to_string();
+    let kept_archive = format!("refs/mf/archived/agent/mf-2-keep/{}", &kept_sha[..12]);
+    ok(&Command::new("git").args(["--git-dir"]).arg(root.join("repos/keep.git")).args(["update-ref", &kept_archive, &kept_sha]).output().unwrap());
     let build = tmp.path().join("build.tar.gz");
     std::fs::write(&build, "a build").unwrap();
     ok(&mf(&s, &owner, &["-R", "keep", "package", "upload", "builds", "v1", build.to_str().unwrap()]));
@@ -2332,6 +2335,10 @@ fn backup_and_restore_keep_the_gate_state() {
     assert_eq!(after["mergeable"], true);
     let head = Command::new("git").arg("--git-dir").arg(restored.join("repos/keep.git")).args(["symbolic-ref", "HEAD"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "refs/heads/main");
+    let restored_archive = Command::new("git").arg("--git-dir").arg(restored.join("repos/keep.git")).args(["rev-parse", "--verify", &kept_archive]).output().unwrap();
+    assert!(restored_archive.status.success(), "an archived ref is backed up and restored: {}", String::from_utf8_lossy(&restored_archive.stderr));
+    assert_eq!(String::from_utf8_lossy(&restored_archive.stdout).trim(), kept_sha);
+    assert!(Command::new("git").arg("--git-dir").arg(restored.join("repos/keep.git")).args(["cat-file", "-e", &format!("{kept_sha}^{{commit}}")]).status().unwrap().success());
     let remote2 = format!("{}/git/keep.git", s2.url.replace("http://", &format!("http://agent:{agent}@")));
     refused(&git(&work, &["push", "-q", &remote2, "HEAD:main"]), "agent push to main after restore");
     ok(&mf(&s2, &owner, &["-R", "keep", "merge", "agent/mf-2-keep"]));
@@ -8248,6 +8255,8 @@ fn mirror_pushes_refs_and_status_reports_failures_without_leaking_the_token() {
     git_work(&["notes", "--ref", "refs/notes/ci", "add", "-m", "pass", &sha]);
     git_work(&["push", "-q", "origin", "refs/notes/ci"]);
     ok(&Command::new("git").args(["--git-dir"]).arg(&repo).args(["update-ref", "refs/mf/audit", &sha]).output().unwrap());
+    ok(&Command::new("git").args(["--git-dir"]).arg(&repo).args(["update-ref", &format!("refs/mf/merged/agent/old/{}", &sha[..12]), &sha]).output().unwrap());
+    ok(&Command::new("git").args(["--git-dir"]).arg(&repo).args(["update-ref", &format!("refs/mf/archived/agent/old/{}", &sha[..12]), &sha]).output().unwrap());
 
     let token = tmp.path().join("token");
     std::fs::write(&token, "very-secret-token\n").unwrap();
@@ -8271,7 +8280,7 @@ fn mirror_pushes_refs_and_status_reports_failures_without_leaking_the_token() {
     std::fs::write(
         root.join("mf.toml"),
         format!(
-            "[serve]\nlisten = \"127.0.0.1:0\"\n[[mirror]]\nrepo = \"r\"\nurl = {:?}\nrefs = [\"main\", \"tags\", \"ci\", \"audit\"]\nevery_minutes = 15\ncredential_file = {:?}\n",
+            "[serve]\nlisten = \"127.0.0.1:0\"\n[[mirror]]\nrepo = \"r\"\nurl = {:?}\nrefs = [\"main\", \"tags\", \"ci\", \"audit\", \"refs/mf/*\"]\nevery_minutes = 15\ncredential_file = {:?}\n",
             mirror_url,
             token.to_str().unwrap()
         ),
@@ -8279,11 +8288,12 @@ fn mirror_pushes_refs_and_status_reports_failures_without_leaking_the_token() {
     .unwrap();
     let o = Command::new(MF).args(["mirror", "push", "--root"]).arg(&root).output().unwrap();
     let said = ok(&o);
-    assert!(said.contains("pushed 4 ref(s)"), "{said}");
+    assert!(said.contains("pushed 5 ref(s)"), "{said}");
     let names: Vec<String> = ok(&Command::new("git").args(["--git-dir"]).arg(&remote).args(["for-each-ref", "--format=%(refname)"]).output().unwrap()).lines().map(str::to_string).collect();
-    for want in ["refs/heads/main", "refs/tags/v1", "refs/notes/ci", "refs/mf/audit"] {
+    for want in ["refs/heads/main", "refs/tags/v1", "refs/notes/ci", "refs/mf/audit", &format!("refs/mf/merged/agent/old/{}", &sha[..12])] {
         assert!(names.iter().any(|n| n == want), "{want} on remote: {names:?}");
     }
+    assert!(!names.iter().any(|n| n.starts_with("refs/mf/archived/")), "archived refs never go to the mirror: {names:?}");
     leaked(&said);
     let o = Command::new(MF).args(["mirror", "status", "--root"]).arg(&root).arg("--json").output().unwrap();
     let st = ok(&o);
@@ -8839,4 +8849,132 @@ fn release_verify_checks_given_claims_and_lists_omitted_ones_on_stderr() {
     assert!(out.contains("refs/heads/main"), "{out}");
     let err = String::from_utf8_lossy(&env_repo.stderr).to_string();
     assert!(err.lines().any(|l| l == "repo: microforge (not checked)"), "{err}");
+}
+
+#[test]
+fn archive_cli_archives_restores_lists_in_main_and_keeps_the_host_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    ok(&mf(&s, &owner, &["repo", "create", "r"]));
+    let remote = format!("{}/git/r.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    let work = tmp.path().join("work");
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/setup"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/setup"]));
+    ok(&mf(&s, &owner, &["-R", "r", "ci", "wait", "agent/setup", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "r", "merge", "agent/setup"]));
+    ok(&git(&work, &["fetch", "-q", "origin"]));
+    ok(&git(&work, &["checkout", "-q", "-B", "main", "origin/main"]));
+    for b in ["agent/a", "agent/b"] {
+        ok(&git(&work, &["checkout", "-q", "-b", b, "main"]));
+        std::fs::write(work.join(format!("{}.txt", b.rsplit('/').next().unwrap())), format!("{b}\n")).unwrap();
+        ok(&git(&work, &["add", "-A"]));
+        ok(&git(&work, &["commit", "-q", "-m", b]));
+        ok(&git(&work, &["push", "-q", "origin", b]));
+    }
+    // One branch, a reason: archived under refs/mf/archived, found by status, review show and outcome.
+    let out = ok(&mf(&s, &owner, &["-R", "r", "archive", "agent/a", "-m", "old work"]));
+    assert!(out.contains("archived agent/a") && out.contains("old work") && out.contains("refs/mf/archived/agent/a/"), "{out}");
+    let st = json(&mf(&s, &owner, &["-R", "r", "status", "agent/a", "--json"]));
+    assert_eq!((st["archived"]["why"].as_str(), st["archived"]["by"].as_str(), st["merge"].as_str()), (Some("old work"), Some("alex"), Some("archived")), "{st}");
+    let human = ok(&mf(&s, &owner, &["-R", "r", "review", "show", "agent/a"]));
+    assert!(human.contains("no review yet") && human.contains("archived by alex at ") && human.contains(": old work") && human.contains("restore with `mf -R r archive --restore agent/a@"), "{human}");
+    let outcome = json(&mf(&s, &owner, &["-R", "r", "outcome", "agent/a", "--json"]));
+    assert_eq!(outcome["branches"][0]["archived"]["why"], "old work", "{outcome}");
+    let refs = ok(&Command::new("git").args(["--git-dir"]).arg(root.join("repos/r.git")).args(["for-each-ref", "--format=%(refname)"]).output().unwrap());
+    assert!(!refs.contains("refs/heads/agent/a"), "{refs}");
+    assert!(refs.lines().any(|l| l.starts_with("refs/mf/archived/agent/a/")), "{refs}");
+
+    // Restore is exact, removes the archive ref, and says it neither queues nor starts CI.
+    let out = ok(&mf(&s, &owner, &["-R", "r", "archive", "--restore", "agent/a"]));
+    assert!(out.contains("restored agent/a") && out.contains("not in the merge queue and starts no CI run"), "{out}");
+    let refs = ok(&Command::new("git").args(["--git-dir"]).arg(root.join("repos/r.git")).args(["for-each-ref", "--format=%(refname)"]).output().unwrap());
+    assert!(refs.lines().any(|l| l == "refs/heads/agent/a"), "{refs}");
+    assert!(!refs.contains("refs/mf/archived/agent/a/"), "{refs}");
+
+    // One -m and several branches: each gets its line; one failure does not stop the rest, exit nonzero.
+    let o = mf(&s, &owner, &["-R", "r", "archive", "agent/b", "agent/missing", "-m", "batch"]);
+    let err = refused(&o, "one missing branch fails the command");
+    assert!(err.contains("agent/missing"), "{err}");
+    assert!(ok(&Command::new("git").args(["--git-dir"]).arg(root.join("repos/r.git")).args(["for-each-ref", "--format=%(refname)"]).output().unwrap()).lines().all(|l| l != "refs/heads/agent/b"), "b was archived before missing failed");
+    assert_eq!(json(&mf(&s, &owner, &["-R", "r", "status", "agent/b", "--json"]))["archived"]["why"], "batch");
+    refused_says(&mf(&s, &owner, &["-R", "r", "archive", "-m", "no branch"]), "give a branch to archive");
+    refused_says(&mf(&s, &owner, &["-R", "r", "archive", "agent/a"]), "needs a reason");
+    refused_says(&mf(&s, &owner, &["-R", "r", "archive", "--restore", "agent/b", "-m", "x"]), "--restore takes only");
+
+    // The update hook refuses a push of a name whose archive cleanup is still pending, quoting the
+    // stored failure, and lets it through once the row is gone (real push, real hook wiring).
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/pending", "main"]));
+    std::fs::write(work.join("pending.txt"), "one\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "pending base"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/pending"]));
+    {
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS archive_cleanup_pending (
+                repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL DEFAULT '',
+                why TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL,
+                queue_max_id INTEGER NOT NULL DEFAULT 0, spool_max_id INTEGER NOT NULL DEFAULT 0,
+                old_callers TEXT NOT NULL DEFAULT '[]', failure TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (repo, git_ref))",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO archive_cleanup_pending (repo, git_ref, sha, why, actor, at, failure) VALUES ('r', 'refs/heads/agent/pending', '0000000000000000000000000000000000000000', 'old work', 'alex', '2026-01-01T00:00:00Z', 'injected failure in review')",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::write(work.join("pending.txt"), "two\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "pending next"]));
+    let refused_push = git(&work, &["push", "-q", "origin", "agent/pending"]);
+    assert!(!refused_push.status.success(), "pending archive cleanup refuses the push");
+    let err = String::from_utf8_lossy(&refused_push.stderr).to_string();
+    assert!(err.contains("unfinished archive cleanup") && err.contains("injected failure in review"), "push refusal quotes the failure: {err}");
+    {
+        let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        db.execute("DELETE FROM archive_cleanup_pending WHERE repo = 'r' AND git_ref = 'refs/heads/agent/pending'", []).unwrap();
+    }
+    ok(&git(&work, &["push", "-q", "origin", "agent/pending"]));
+
+    // --in-main finds the branch whose content main has, shows every field, and --yes rechecks and archives it.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/inmain", "main"]));
+    std::fs::write(work.join("inmain.txt"), "same\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "branch copy"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/inmain"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/seed2", "main"]));
+    std::fs::write(work.join("inmain.txt"), "same\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "main copy"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/seed2"]));
+    ok(&mf(&s, &owner, &["-R", "r", "ci", "wait", "agent/seed2", "--timeout", "60"]));
+    ok(&mf(&s, &owner, &["-R", "r", "merge", "agent/seed2"]));
+    let listed = json(&mf(&s, &owner, &["-R", "r", "archive", "--in-main", "--json"]));
+    let row = listed.as_array().unwrap().iter().find(|r| r["branch"] == "agent/inmain").unwrap_or_else(|| panic!("agent/inmain missing: {listed}"));
+    assert_eq!(row["found_by"], "merge-tree", "{row}");
+    assert!(row["last_pushed"].as_str().is_some_and(|s| !s.is_empty()), "{row}");
+    assert!(row["main_commit"].as_str().is_some_and(|s| !s.is_empty()), "{row}");
+    assert!(row["main_subject"].as_str().is_some_and(|s| !s.is_empty()), "{row}");
+    let human = ok(&mf(&s, &owner, &["-R", "r", "archive", "--in-main"]));
+    assert!(human.contains("agent/inmain") && human.contains("by merge-tree"), "{human}");
+    let out = ok(&mf(&s, &owner, &["-R", "r", "archive", "--in-main", "--yes"]));
+    assert!(out.contains("archived agent/inmain") && out.contains("already in main"), "{out}");
+    assert_eq!(json(&mf(&s, &owner, &["-R", "r", "status", "agent/inmain", "--json"]))["archived"]["why"], "already in main");
+
+    // --replaced is a list; --yes with it is refused; the old host-only pass still works.
+    let out = ok(&mf(&s, &owner, &["-R", "r", "archive", "--replaced"]));
+    assert!(out.contains("no branches whose issue landed under another branch name"), "{out}");
+    refused_says(&mf(&s, &owner, &["-R", "r", "archive", "--replaced", "--yes"]), "list only");
+    let host = Command::new(MF).args(["archive", "--root"]).arg(&root).output().unwrap();
+    assert!(ok(&host).contains("no merged branches to archive"));
 }

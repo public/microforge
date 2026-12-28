@@ -404,15 +404,40 @@ enum Cmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Archive branches that were already merged
+    /// Archive, restore or list branches
     ///
-    /// One-time pass: moves branches the audit shows as merged under refs/mf/merged/, leaving
-    /// unmerged branches and branches pushed to since alone.
+    /// `mf archive <branch> -m "<why>"` archives a branch by hand, and `mf archive --restore
+    /// <branch>[@<sha12>]` restores one exactly. `mf archive --in-main` lists branches whose
+    /// content is already in main, with `--yes` to archive the checked list; `--replaced` lists
+    /// branches whose issue landed under another name. With no branch and no options on the
+    /// server's machine, the one-time pass archives branches the audit says landed under
+    /// refs/mf/merged/, leaving unmerged ones and branches pushed to since alone.
+    ///
+    /// Example: mf archive agent/demo-1 -m "old work"
     Archive {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
+        /// Branches to archive by hand.
+        #[arg(value_name = "BRANCH")]
+        branches: Vec<String>,
+        /// Why the branch is archived (plain text, at most 500 characters).
+        #[arg(short = 'm', long = "message")]
+        message: Option<String>,
+        /// Restore <branch>[@<sha12>] exactly from refs/mf/archived/.
+        #[arg(long, value_name = "BRANCH[@SHA12]")]
+        restore: Option<String>,
+        /// List branches whose content is already in main.
+        #[arg(long = "in-main")]
+        in_main: bool,
+        /// With --in-main: archive the listed branches after checking each again at its head;
+        /// skips any branch whose head moved or is no longer listed.
+        #[arg(long)]
+        yes: bool,
+        /// List branches whose issue landed under another branch name (list only).
+        #[arg(long)]
+        replaced: bool,
     },
     /// Manage Git LFS objects and storage
     ///
@@ -1503,11 +1528,11 @@ enum HookCmd {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Start here", &["serve", "token", "repo", "setup", "whoami", "passkey", "git-credential", "help"]),
     ("Daily work", &["status", "commit", "outcome", "prime", "ci", "queue", "wait", "watch"]),
-    ("Review and merge", &["review", "approve", "merge", "own"]),
+    ("Review and merge", &["review", "approve", "merge", "own", "archive"]),
     ("Server", &["identity", "grant", "runner", "tag", "package"]),
     ("On the server's machine", &["config", "backup", "mirror", "lfs", "db", "person"]),
     ("Upkeep", &["update", "audit"]),
-    ("Rare and one-time", &["release", "orphans", "archive", "license"]),
+    ("Rare and one-time", &["release", "orphans", "license"]),
 ];
 
 /// Hide the values of environment defaults in help, so a machine's address does not leak into it.
@@ -1772,22 +1797,64 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
             println!("{}", orphans::run_once(&root)?);
         }
-        Cmd::Archive { root, config } => {
-            let mut root = default_root(root.clone())?;
-            if let Some(c) = config {
-                root.config = c.clone();
-            }
-            let done = archive::archive_recorded(&root)?;
-            if cli.json {
-                let rows: Vec<_> = done.iter().map(|(repo, git_ref, archived)| serde_json::json!({ "repo": repo, "ref": git_ref, "archived": archived })).collect();
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-            } else if done.is_empty() {
-                println!("no merged branches to archive");
-            } else {
-                for (repo, git_ref, archived) in &done {
-                    println!("{repo}: {git_ref} -> {archived}");
+        Cmd::Archive { root, config, branches, message, restore, in_main, yes, replaced } => {
+            let host_pass = branches.is_empty() && message.is_none() && restore.is_none() && !in_main && !replaced;
+            if host_pass {
+                if *yes {
+                    bail!("--yes needs --in-main");
                 }
-                println!("archived {} branch(es)", done.len());
+                let mut root = default_root(root.clone())?;
+                if let Some(c) = config {
+                    root.config = c.clone();
+                }
+                let done = archive::archive_recorded(&root)?;
+                if cli.json {
+                    let rows: Vec<_> = done.iter().map(|(repo, git_ref, archived)| serde_json::json!({ "repo": repo, "ref": git_ref, "archived": archived })).collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else if done.is_empty() {
+                    println!("no merged branches to archive");
+                } else {
+                    for (repo, git_ref, archived) in &done {
+                        println!("{repo}: {git_ref} -> {archived}");
+                    }
+                    println!("archived {} branch(es)", done.len());
+                }
+            } else if let Some(spec) = restore {
+                if !branches.is_empty() || message.is_some() || *in_main || *yes || *replaced {
+                    bail!("--restore takes only a branch[@sha12] and no other archive option");
+                }
+                let r = repo()?;
+                client()?.archive_restore(&r, spec)?;
+            } else if *in_main {
+                if !branches.is_empty() || message.is_some() || *replaced {
+                    bail!("--in-main takes no branch name and no -m");
+                }
+                client()?.archive_in_main(cli.repo.as_deref(), *yes)?;
+            } else if *replaced {
+                if !branches.is_empty() || message.is_some() || *yes || *in_main {
+                    bail!("--replaced is a list only: no branches, no --yes, no -m");
+                }
+                client()?.archive_replaced(cli.repo.as_deref())?;
+            } else {
+                if *yes {
+                    bail!("--yes needs --in-main");
+                }
+                if branches.is_empty() {
+                    bail!("give a branch to archive, or use --restore, --in-main or --replaced");
+                }
+                let why = message.as_deref().context("archiving a branch needs a reason (-m)")?;
+                let r = repo()?;
+                let c = client()?;
+                let mut failed = 0;
+                for b in branches {
+                    if let Err(e) = c.archive(&r, b, why) {
+                        eprintln!("mf: {}: {e:#}", b);
+                        failed += 1;
+                    }
+                }
+                if failed > 0 {
+                    bail!("{failed} branch(es) were not archived");
+                }
             }
         }
         Cmd::Release { cmd: ReleaseCmd::Keygen { out } } => {

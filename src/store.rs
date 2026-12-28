@@ -2633,6 +2633,12 @@ pub fn merger_head(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Resu
     Ok(c.query_row("SELECT 1 FROM merger_head WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", params![repo, git_ref, sha], |_| Ok(())).optional()?.is_some())
 }
 
+/// When the verified caller last pushed `git_ref`, as mf recorded it (RFC 3339), if it did.
+pub fn branch_pushed_at(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
+    c.execute("CREATE TABLE IF NOT EXISTS branch_callers (repo TEXT NOT NULL, git_ref TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, session TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref, role))", [])?;
+    Ok(c.query_row("SELECT at FROM branch_callers WHERE repo = ?1 AND git_ref = ?2 AND role = 'pusher' ORDER BY at DESC LIMIT 1", params![repo, git_ref], |r| r.get(0)).optional()?)
+}
+
 /// Who pushed `git_ref` last.
 pub fn branch_owner(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
     match c.query_row("SELECT actor FROM branch_owner WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {

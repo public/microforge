@@ -292,6 +292,58 @@ fn withdraw_idle(c: &Connection, a: &Ask, m: &Merge) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Ends every open passkey request for `git_ref` when its branch is archived: a withdrawn request,
+/// never signable again. Other branches' requests stay.
+pub(crate) fn end_archived(root: &Root, repo: &str, git_ref: &str, why: &str) -> Result<()> {
+    end_archived_scoped(root, repo, git_ref, None, why)
+}
+
+/// As `end_archived`, but when `sha` is Some only asks for that commit end; a new branch of the
+/// same name at another commit keeps its own asks. A signed, unused approval of that branch and
+/// commit ends too (mf-nrbh round 4): the passkey is not honoured after an archive and restore,
+/// while one already used by a merge stays as history.
+pub(crate) fn end_archived_scoped(root: &Root, repo: &str, git_ref: &str, sha: Option<&str>, why: &str) -> Result<()> {
+    let c = db(root)?;
+    for a in live(&c, None)? {
+        if let Some(m) = a.merge()
+            && m.repo == repo
+            && m.git_ref == git_ref
+            && sha.is_none_or(|s| m.sha == s)
+        {
+            settle(&c, &a, &ended("withdrawn", why))?;
+        }
+    }
+    let signed: Vec<Ask> = {
+        let mut st = c.prepare(&format!("SELECT {COLS} FROM approvals WHERE state = 'approved' AND ended IS NULL"))?;
+        st.query_map([], ask_row)?.collect::<rusqlite::Result<_>>()?
+    };
+    if signed.is_empty() {
+        return Ok(());
+    }
+    let repo_dir = crate::base::repo(root, repo).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let log = crate::audit_map::read(&repo_dir)?;
+    let used: std::collections::HashSet<String> = log
+        .text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["event"] == "merge")
+        .filter_map(|v| v["approval"].as_str().map(str::to_string))
+        .collect();
+    for a in signed {
+        let Some(m) = a.merge() else { continue };
+        if m.repo != repo || m.git_ref != git_ref || !sha.is_none_or(|s| m.sha == s) || used.contains(&a.id) {
+            continue;
+        }
+        // Keep the signature columns and action; as an ended row, old mf reads it as expired and
+        // this mf asks for a new approval rather than honouring the old one.
+        c.execute(
+            "UPDATE approvals SET state = 'waiting', ended = 'withdrawn', ended_why = ?2, expires = ?3 WHERE id = ?1 AND state = 'approved' AND ended IS NULL",
+            params![a.id, why, now()],
+        )?;
+    }
+    Ok(())
+}
+
 /// One pass over the open merge requests: ends those that ask for nothing any more. The git and
 /// review reads are made with no lock; `lock` takes the queue's, only to end one that nothing
 /// holds (None while another has it: the next pass does that). Writes only on a change.

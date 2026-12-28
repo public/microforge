@@ -42,6 +42,10 @@ pub fn who(p: &Principal) -> Map<String, Value> {
 /// The next line after `last` (the log's last line, if any): `seq`, `at`,
 /// `event`, who acted, the event's own fields, then `prev`.
 fn next_line(last: Option<&str>, event: &str, who: Map<String, Value>, details: Value) -> Result<String> {
+    next_line_at(last, event, who, details, None)
+}
+
+fn next_line_at(last: Option<&str>, event: &str, who: Map<String, Value>, details: Value, at: Option<&str>) -> Result<String> {
     let (seq, prev) = match last {
         None => (1, ZERO_HASH.to_string()),
         Some(l) => {
@@ -51,7 +55,7 @@ fn next_line(last: Option<&str>, event: &str, who: Map<String, Value>, details: 
     };
     let mut m = Map::new();
     m.insert("seq".into(), json!(seq));
-    m.insert("at".into(), json!(crate::base::now()));
+    m.insert("at".into(), json!(at.map(str::to_string).unwrap_or_else(crate::base::now)));
     m.insert("event".into(), json!(event));
     m.extend(who);
     if let Value::Object(d) = details {
@@ -83,10 +87,22 @@ pub fn read(repo: &Path) -> Result<(String, Option<String>)> {
 /// Append one event to the repo's log. Safe without the forge's write lock: a writer that
 /// appended first is chained onto (compare-and-swap on the audit ref).
 pub fn append(repo: &Path, p: &Principal, event: &str, details: Value) -> Result<Value> {
+    append_with(repo, event, who(p), details, None)
+}
+
+/// Append one event with an explicit actor and time, used when finishing an interrupted archive
+/// writes the line its pending row remembered (the original principal's role is not kept).
+pub fn append_as(repo: &Path, actor: &str, at: &str, event: &str, details: Value) -> Result<Value> {
+    let mut who = Map::new();
+    who.insert("actor".into(), json!(actor));
+    append_with(repo, event, who, details, Some(at))
+}
+
+fn append_with(repo: &Path, event: &str, who: Map<String, Value>, details: Value, at: Option<&str>) -> Result<Value> {
     // Compare-and-swap (mf-chb.2): if another writer appended first, chain onto theirs.
     for _ in 0..git::CAS_TRIES {
         let (text, head) = read(repo)?;
-        let line = next_line(text.lines().last(), event, who(p), details.clone())?;
+        let line = next_line_at(text.lines().last(), event, who.clone(), details.clone(), at)?;
         let body = format!("{text}{line}\n");
         let blob = git::write_blob(repo, body.as_bytes())?;
         let tree = git::mktree_one(repo, FILE, &blob)?;

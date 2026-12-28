@@ -114,6 +114,84 @@ fn refusal(r: Result<Value, Error>) -> String {
 }
 
 #[test]
+fn signing_archiving_restoring_and_queueing_asks_for_a_new_approval() {
+    let _serial = crate::archive::test_serial();
+    let (t, _) = setup();
+    t.ask();
+    let id = t.need().unwrap();
+    t.sign(&id).unwrap();
+    assert_eq!(t.row(&id).state, "approved");
+    crate::archive::archive_manual(&t.f.forge, &t.f.owner, "r", BRANCH, "old work").unwrap();
+    let row = t.row(&id);
+    assert_eq!((row.state.as_str(), row.ended.as_deref()), ("waiting", Some("withdrawn")), "{} {:?}", row.state, row.ended);
+    crate::archive::restore_manual(&t.f.forge, &t.f.owner, "r", BRANCH).unwrap();
+    t.ask();
+    let fresh = t.need().expect("a new approval is asked after the restore");
+    assert_ne!(fresh, id);
+    let f = t.row(&fresh);
+    assert_eq!((f.state.as_str(), f.ended.as_deref()), ("waiting", None), "{} {:?}", f.state, f.ended);
+    // The old signature is history, not an approval: the merge path asks for the new one.
+    let asked = t.challenge(&fresh).unwrap();
+    assert!(asked["challenge"].is_string());
+}
+
+#[test]
+fn a_cleanup_that_keeps_failing_keeps_the_row_and_restoring_needs_a_new_approval_and_signature() {
+    let _serial = crate::archive::test_serial();
+    let (t, head) = setup();
+    t.ask();
+    let old = t.need().expect("the signed approval is asked for");
+    t.sign(&old).unwrap();
+    assert_eq!(t.row(&old).state, "approved");
+    crate::archive::set_failing_cleanup_step(Some("asks"));
+    let r = crate::archive::archive_manual(&t.f.forge, &t.f.owner, "r", BRANCH, "old work").unwrap();
+    assert!(r["cleanup_failures"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().unwrap_or("").contains("persistent failure in asks"))), "{r}");
+    assert!(crate::archive::pending_cleanup_blocking_push(&t.f.forge.root.dir, "r", FULL).is_some());
+    // A second archive retries and still keeps the row; mf keeps trying.
+    let r2 = crate::archive::archive_manual(&t.f.forge, &t.f.owner, "r", BRANCH, "old work").unwrap();
+    assert!(r2["cleanup_failures"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().unwrap_or("").contains("persistent failure in asks"))), "{r2}");
+    assert!(crate::archive::pending_cleanup_blocking_push(&t.f.forge.root.dir, "r", FULL).is_some(), "the row and push refusal stand");
+    let e = crate::archive::restore_manual(&t.f.forge, &t.f.owner, "r", BRANCH).unwrap_err();
+    assert!(format!("{e:?}").contains("unfinished archive cleanup") && format!("{e:?}").contains("persistent failure in asks"), "{e:?}");
+    assert_eq!(git_resolve(&t.f.bare, BRANCH).as_deref(), None, "still archived while the cleanup keeps failing");
+    // The fault goes away: restore finishes the cleanup, ending the old signed approval and
+    // closing the review, then restores the branch.
+    crate::archive::set_failing_cleanup_step(None);
+    let restored = crate::archive::restore_manual(&t.f.forge, &t.f.owner, "r", BRANCH).unwrap();
+    assert_eq!(restored["sha"].as_str(), Some(head.as_str()), "{restored}");
+    assert_eq!(t.row(&old).state, "waiting");
+    assert_eq!(t.row(&old).ended.as_deref(), Some("withdrawn"));
+    assert_eq!(git_resolve(&t.f.bare, BRANCH).as_deref(), Some(head.as_str()));
+    // The restored branch asks for a new approval, and only a new signature works.
+    t.ask();
+    let fresh = t.need().expect("a new approval is asked after the restore");
+    assert_ne!(fresh, old);
+    assert_eq!(t.row(&fresh).state, "waiting");
+    assert!(t.challenge(&old).is_err(), "the old signed row is no longer signable");
+    assert!(t.challenge(&fresh).is_ok(), "the new approval can be signed");
+    // This test authenticator always sends a counter of 1; reset the stored counter for the new signature.
+    t.sql().execute("UPDATE passkeys SET sign_count = 0", []).unwrap();
+    t.sign(&fresh).unwrap();
+    assert_eq!(t.row(&fresh).state, "approved");
+}
+
+fn git_resolve(repo: &std::path::Path, branch: &str) -> Option<String> {
+    crate::git::resolve(repo, &format!("refs/heads/{branch}")).unwrap()
+}
+
+#[test]
+fn a_signature_already_used_by_a_merge_stays_as_history() {
+    let (t, head) = setup();
+    t.ask();
+    let id = t.need().unwrap();
+    t.sign(&id).unwrap();
+    t.f.forge.merge(&t.f.owner, "r", BRANCH).unwrap();
+    assert_eq!(t.row(&id).state, "approved", "used signature is kept");
+    end_archived_scoped(&t.f.forge.root, "r", FULL, Some(&head), "archived").unwrap();
+    assert_eq!(t.row(&id).state, "approved", "cleanup leaves a used signature as it is");
+}
+
+#[test]
 fn a_request_much_older_than_an_hour_is_signed_merges_and_its_signature_still_verifies() {
     let (t, _) = setup();
     t.ask();
@@ -401,6 +479,9 @@ fn a_stop_between_ending_the_old_and_making_the_new_leaves_the_old() {
 
 #[test]
 fn the_sweep_withdraws_nothing_while_a_request_is_on_its_way_into_the_queue() {
+    // Holds the process-wide queue lock while it runs a sweep; serialized with archive tests
+    // that need the same lock (their wait is 2500 ms under test).
+    let _serial = crate::archive::test_serial();
     let (t, _) = setup();
     t.ask();
     let id = t.need().unwrap();

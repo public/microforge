@@ -32,6 +32,7 @@ struct Hist {
     reviews: Vec<Value>,
     queue: Vec<Value>,
     merges: Vec<Value>,
+    archives: Vec<Value>,
     broke_main: Vec<Value>,
     reverts: Vec<Value>,
 }
@@ -172,6 +173,26 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
                 if let Some(m) = h.merges.iter_mut().rev().find(|m| m["sha"] == l["sha"]) {
                     m["archived"] = l["archived"].clone();
                 }
+            }
+            "branch_archived" => {
+                if let Some(sha) = l["sha"].as_str() {
+                    let head = h.head(sha);
+                    if head.at.is_none() {
+                        head.at = l["at"].as_str().map(str::to_string);
+                    }
+                }
+                h.archives.push(json!({
+                    "sha": l["sha"], "archived": l["archived"], "why": l["why"],
+                    "by": l["actor"], "on_behalf_of": l["on_behalf_of"], "role": l["role"],
+                    "at": l["at"], "seq": l["seq"], "caller": l["caller"],
+                }));
+            }
+            "branch_restored" => {
+                h.archives.push(json!({
+                    "restored": true, "sha": l["sha"], "archived": l["archived"],
+                    "by": l["actor"], "on_behalf_of": l["on_behalf_of"], "role": l["role"],
+                    "at": l["at"], "seq": l["seq"], "caller": l["caller"],
+                }));
             }
             "merge_queue_drop" => {
                 let why = l["why"].as_str().unwrap_or("");
@@ -326,12 +347,20 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => a["sha"].as_str().cmp(&b["sha"].as_str()),
             });
+            let live_sha = current.iter().find(|(r, _)| r == b).map(|(_, sha)| sha.as_str());
+            let archived = crate::archive::archived_info(repo, b)
+                .ok()
+                .flatten()
+                .filter(|a| live_sha != Some(a.current.sha.as_str()))
+                .map(|a| crate::archive::info_json(&a, repo_name, b.trim_start_matches("refs/heads/")));
             json!({
                 "ref": b, "issue": crate::base::issue_of(b),
                 "heads": heads,
                 "reviews": h.reviews,
                 "queue": h.queue,
                 "merges": h.merges,
+                "archives": h.archives,
+                "archived": archived,
                 "main_broken_by": h.broke_main,
                 "reverts": h.reverts,
             })

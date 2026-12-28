@@ -125,6 +125,12 @@ routes! {
     Changes: Get "/api/repos/{r}/changes" => RepoRead,
     Status: Get "/api/repos/{r}/status" => RepoRead,
     Outcome: Get "/api/repos/{r}/outcome" => RepoRead,
+    // Archiving branches (mf-nrbh): manual archive/restore, and the --in-main / --replaced lists.
+    Archive: Post "/api/repos/{r}/archive" => RepoDev,
+    ArchiveRestore: Post "/api/repos/{r}/archive/restore" => RepoDev,
+    ArchiveInMain: Get "/api/repos/{r}/archive/in-main" => RepoRead,
+    ArchiveInMainApply: Post "/api/repos/{r}/archive/in-main" => RepoWrite,
+    ArchiveReplaced: Get "/api/repos/{r}/archive/replaced" => RepoRead,
     Ci: Get "/api/repos/{r}/ci" => RepoRead,
     DrainView: Get "/api/ci/drain" => Token,
     DrainSet: Post "/api/ci/drain" => PersonOwner,

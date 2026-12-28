@@ -241,24 +241,38 @@ fn poll_all(forge: &Forge, state: &mut HashMap<String, HashMap<String, Seen>>, b
                 }
             }
         }
-        // A watched branch gone from the queue's rows: its head now on main means it merged.
+        // A watched branch gone from the queue's rows: archived by hand says archived, its head
+        // now on main says merged.
         let gone: Vec<String> = prev.keys().filter(|r| !present.contains(*r)).cloned().collect();
         for git_ref in gone {
-            let branch = git_ref.trim_start_matches("refs/heads/");
-            if let Ok(st) = forge.status(&name, branch)
-                && st["merged"] == true
-            {
-                let at = now();
-                let data = json!({
-                    "event": "merged", "repo": name, "branch": branch, "ref": git_ref,
-                    "issue": st["issue"], "sha": st["sha"], "at": at,
-                });
-                record_event(&db, &mut written, &name, &git_ref, "merged", &data);
-            }
+            record_gone(forge, &db, &mut written, &name, &git_ref);
             prev.remove(&git_ref);
         }
     }
     Ok(written)
+}
+
+/// Record what became of a watched branch that left the queue's rows: `archived` when it was
+/// archived by hand (or `merged` when its head is on main). A merged branch keeps its old event.
+fn record_gone(forge: &Forge, db: &Connection, written: &mut usize, repo: &str, git_ref: &str) {
+    let branch = git_ref.trim_start_matches("refs/heads/");
+    let Ok(st) = forge.status(repo, branch) else { return };
+    if st["merge"] == "archived" || st["archived"]["manual"] == true {
+        let at = now();
+        let data = json!({
+            "event": "archived", "repo": repo, "branch": branch, "ref": git_ref,
+            "issue": st["issue"], "sha": st["sha"], "at": at,
+            "archived": st["archived"],
+        });
+        record_event(db, written, repo, git_ref, "archived", &data);
+    } else if st["merged"] == true {
+        let at = now();
+        let data = json!({
+            "event": "merged", "repo": repo, "branch": branch, "ref": git_ref,
+            "issue": st["issue"], "sha": st["sha"], "at": at,
+        });
+        record_event(db, written, repo, git_ref, "merged", &data);
+    }
 }
 
 fn record_event(db: &Connection, written: &mut usize, repo: &str, git_ref: &str, kind: &str, data: &Value) {
@@ -337,12 +351,27 @@ pub fn open(forge: &Forge, repo: &str, branch: Option<&str>, all: bool, actor: &
             }
         },
     };
+    let mut pending = std::collections::VecDeque::new();
+    // Watching one branch that is already archived gets the archived event at once, not silence.
+    if let Scope::Branch(full) = &scope {
+        let branch = full.strip_prefix("refs/heads/").unwrap_or(full);
+        if let Ok(st) = forge.status(repo, branch)
+            && (st["merge"] == "archived" || st["archived"]["manual"] == true)
+        {
+            let data = json!({
+                "event": "archived", "repo": repo, "branch": branch, "ref": full,
+                "issue": st["issue"], "sha": st["sha"], "at": now(),
+                "archived": st["archived"],
+            });
+            pending.push_back(format!("event: archived\ndata: {data}\n\n").into_bytes());
+        }
+    }
     Ok(WatchStream {
         db,
         repo: repo.to_string(),
         scope,
         cursor,
-        pending: Default::default(),
+        pending,
         out: Vec::new(),
         sent: 0,
         last_write: Instant::now(),
@@ -582,4 +611,27 @@ mod tests {
         assert!(scope_matches(&Scope::Branch(a.into()), &db, "r", a));
         assert!(!scope_matches(&Scope::Branch(a.into()), &db, "r", b));
     }
+    #[test]
+    fn a_branch_archived_by_hand_says_archived_in_watch_events_and_at_once_in_its_stream() {
+        let _serial = crate::archive::test_serial();
+        let f = crate::testfx::fx();
+        let _ = f.commit("agent/x", Some("main"), "x");
+        crate::archive::archive_manual(&f.forge, &f.owner, "r", "agent/x", "old work").unwrap();
+        let db = crate::store::open(&f.forge.root.dir).unwrap();
+        let mut written = 0;
+        record_gone(&f.forge, &db, &mut written, "r", "refs/heads/agent/x");
+        assert_eq!(written, 1, "the hub records the archived event");
+        let rows = crate::store::watch_events_after(&db, "r", 0, 10).unwrap();
+        let (_, _, kind, data, _) = rows.last().unwrap();
+        assert_eq!(kind, "archived", "{rows:?}");
+        let v: Value = serde_json::from_str(data).unwrap();
+        assert_eq!((v["event"].as_str(), v["branch"].as_str(), v["archived"]["why"].as_str()), (Some("archived"), Some("agent/x"), Some("old work")), "{v}");
+        // A watch opened on an already archived branch gets the event at once.
+        let mut stream = open(&f.forge, "r", Some("agent/x"), false, "alex", None).unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.contains("event: archived") && text.contains("old work") && text.contains("agent/x"), "{text}");
+    }
+
 }

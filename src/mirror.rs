@@ -247,6 +247,7 @@ pub fn select_refs(refs: &[String], all: &[String]) -> Result<Vec<String>> {
     let patterns = expand_patterns(refs)?;
     let mut selected: Vec<String> = all
         .iter()
+        .filter(|r| !r.starts_with(crate::archive::ARCHIVED_PREFIX))
         .filter(|r| {
             patterns.iter().any(|p| match p {
                 RefPattern::Exact(e) => r.as_str() == e,

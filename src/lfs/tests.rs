@@ -2382,3 +2382,23 @@
         let after = rows(&c);
         assert_eq!((after.0, after.1), (vec!["new".to_string()], vec!["new".to_string()]));
     }
+
+    #[test]
+    fn an_archived_ref_keeps_its_lfs_object_alive_through_gc() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let body = large("kept alive by an archived ref\n");
+        let oid = upload(&l, "r", &body);
+        set_added(&f, &oid, &(chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339());
+        let sha = pointer_commit(&f, &body);
+        let archive = format!("refs/mf/archived/agent/old/{}", &sha[..12]);
+        put_ref(&f, "r", &archive, &sha);
+        let at = chrono::Utc::now();
+        assert!(l.gc_at(at + chrono::Duration::days(15), false).unwrap().objects.is_empty(), "the archived ref reaches the pointer");
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid));
+        del_ref(&f, "r", &archive);
+        let r = l.gc_at(at + chrono::Duration::days(30), false).unwrap();
+        assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
+        assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
+    }

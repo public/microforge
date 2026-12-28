@@ -238,21 +238,138 @@ hibernated box has no running watcher and a fresh `mf watch` starts at the newes
 reviewer's `mf queue --needs-review` on every wake (and a developer's `mf queue`) remains the
 rule so nothing missed while asleep is stranded.
 
-## Archived merged branches
+## Archived branches
 
 When a branch lands on `main`, mf moves it from `refs/heads/<name>` to
 `refs/mf/merged/<name>/<sha12>` if it still points at the commit that landed; a branch pushed
 to since, or never merged, is untouched. The merge's outcome and `mf outcome` record the
-archived ref. Restore one with plain git:
+archived ref. Restore one of those with plain git:
 
 ```sh
 git push origin refs/mf/merged/<name>/<sha12>:refs/heads/<name>
 ```
 
-`mf archive` is the one-time pass for branches mf's audit already records as merged (it takes
-`--root`/`--config` like `mf orphans`; the maintenance pass runs it too). Nothing reads
-`refs/mf/merged/` for CI, the queue or the page, and the nightly orphans report lists unmerged
-branches idle over 14 days with their owners.
+### Archiving a branch by hand
+
+`mf archive <branch> -m "<why>"` archives any branch except `main` under
+`refs/mf/archived/<name>/<sha12>`. It moves the branch off `refs/heads/` by compare-and-swap, so
+a push that lands first wins and the archive is refused ("try again"); `main` is never
+archived. Several branches may be given with one `-m`; each is reported on its own line, a
+failure does not stop the rest, and the command exits nonzero if any failed. The reason is
+required plain text of at most 500 characters (no control characters). A maintainer, admin or
+owner who may push the branch may archive it; a developer's token (`--no-merge`) may archive
+its own branch, still within its push scope. The audit log records
+`branch_archived` with the ref, commit, archive ref and reason, along with the actor, role,
+person acted for, time, and the verified wicket caller and session when there is one.
+
+Archiving takes the queue's lock briefly. If a queue pass is busy, for example a batch being
+tested, it waits a few seconds and then refuses with "the queue is busy, try again", leaving
+the branch alone. If the queue moves or lands the branch first, the archive's compare-and-swap
+loses and nothing is half done. Once archived, the branch leaves the queue and its waiting or
+running CI for that branch is cancelled; only that branch is affected, not `main` or another
+branch at the same commit. Its when-green marks, waiting CI jobs, passkey asks (closed as
+withdrawn), live passkey requests and candidate refs end. Signed approvals of that branch and
+commit that were not used by a merge end as well; a signature already used by a merge stays as
+history, and a restored branch asks for a fresh approval. An open review is closed as
+"archived": verdict notes are never deleted, but its request and open threads no longer count,
+and an old approval does not count for a restored branch; requesting a review again opens a
+new review. Its recorded owner stays until a new branch of that name is pushed. A new branch
+with the same name starts clean. The cleanup is remembered before the branch moves and is tied
+to the archived commit, so a same-name branch restored or pushed afterwards is left alone; a
+push while a cleanup is pending is refused until the next queue pass finishes it, quoting the
+last cleanup failure. The audit line is written right after the branch moves; if mf stops before
+writing it, or cannot read the branch after a failed delete, whoever finishes the pending row
+writes the missing line first with the row's actor, time and reason, and never a second line for
+the same archive. Then every cleanup step is attempted even if one fails; failures are reported
+and kept on the pending row. A pending row is cleared only when every step succeeded, or when
+its branch never moved. If a cleanup keeps failing it blocks that one name's pushes, restores
+and reviews, and nothing else; the refusal names the failed step. Running `mf archive` again on
+the same archive retries every step and says plainly what still fails, and mf goes on trying on
+later archives and queue passes. Moving a branch keeps its archive ref whenever the branch
+cannot be read after a failed delete, and restore puts the archive ref back when the branch is
+not left at the restored commit, so neither operation leaves both refs gone.
+
+Archived branches are not in default fetches, branch or queue lists, CI runs or notices, and
+their refs are never returned to `refs/heads/` by an ordinary fetch. Manually archived branches
+are still found by `mf status` and `mf review show`, which say that they are archived, who
+archived them (and for whom), when, why, and the command that restores them; `mf outcome`
+records every archive. A branch archived because it landed in a merge looks as it did on main
+in `mf status` and `mf review show`, with no archive line or archive field; its outcome and
+merge audit still carry the archived ref.
+
+### Restoring a manually archived branch
+
+`mf archive --restore <branch>[@<sha12>]` restores a branch archived by hand exactly: it
+creates `refs/heads/<name>` at the archived commit and then removes the archive ref. It needs
+the same right as pushing that branch. If a branch of that name exists at another commit,
+restore refuses and changes nothing; if it already exists at the same commit (for example
+after an interruption), restore finishes by removing the archive ref. When a branch has more
+than one archived version, restore without `@<sha12>` refuses and lists them. A restored
+branch is not put back in the queue, and it starts no CI run by itself. After a rollback to an
+mf older than this one, an approval from before the archiving counts again on a restored
+branch. The audit log records
+`branch_restored` with the ref, commit and archive ref, and the actor, role, person acted for,
+time and verified caller/session when present. `refs/mf/merged/` archives from landed merges
+are not restored by this command; use plain git as above.
+
+### Branches already in main: `mf archive --in-main`
+
+`mf archive --in-main` lists, per repository (or every repository the caller may read when
+`-R` is not given), live branches whose content is already in `main` with no mf landing. A
+branch is listed when either named check succeeds: merging it into `main` with git merge-tree
+changes nothing (the result is exactly `main`'s tree), or the patch-id of the branch's whole
+diff against its merge base matches the patch-id of a commit `m` after that merge base on
+`main`, and merging the branch into `m` changes nothing (the result is exactly `m`'s tree).
+Main's patch-ids are computed once for the whole scan, cached by main commit for later scans,
+and only one scan runs at a time on a server (a second asks to try again). Each row says the
+branch, its commit, when it was last pushed (from mf's recorded push, else the commit's own
+committer date, marked as such), how it was found (`merge-tree` or `patch-id`), and the matching
+main commit and subject; a branch found by patch-id says "landed as <m>; main has changed
+since". A branch that cannot be compared, for example one with no merge base whose histories
+are unrelated, is named in one line as "could not be checked: ..." and the scan continues. If
+`m`'s change has been undone on `main` since (any path `m` changed has the blob on main it had
+before `m`; a commit naming a revert of `m` is reported as a revert), the branch is not listed
+as landed: it is named as "could not be told: ..." with the undo reason, because main's current
+content cannot say whether the branch is old work or a new attempt. A patch-id row is a list to
+look through, not a verdict: when main undid only part of `m` (one of several hunks, or a change
+followed by another edit in the same file, or a mode-only revert) the branch may still be shown
+as "landed as <m>; main has changed since", while mode-only paths and non-UTF-8 path names stay
+"could not be told".
+
+These branches are left out: a branch with no diff of its own that was last pushed within the
+last 14 days; a queued branch; a branch with an open review or open threads; a branch the
+repository ignores (`ignore_branches`) and `__dolt_*` branches; and a patch-id match whose
+commit is not after the merge base, does not merge cleanly to its own tree, or was undone
+since. `mf archive --in-main --yes` checks each listed branch again at its head before archiving
+it, not the whole repository again, skipping any branch whose head moved between the check and
+its archive and any branch no longer listed; under the queue lock just before moving each branch
+it checks again whether the branch is now queued or has an open review or open threads, and
+skips it with that reason. It archives with the reason "already in main".
+`--yes` needs maintainer, admin or owner rights on each repository it touches; repositories
+where the caller lacks them are skipped with a line and the other repositories continue.
+Branches the repository ignores and `__dolt_*` branches also do not appear in `--replaced`, and
+`mf archive <branch>` refuses a `__dolt_*` branch by name.
+
+### Branches whose issue landed elsewhere: `mf archive --replaced`
+
+`mf archive --replaced` lists live branches whose issue id (the `mf-<id>` in the branch name)
+has a landed merge in the audit log under a different branch name. It is a list only: it
+never archives anything, takes no `--yes`, and some listed branches are second halves of an
+issue rather than replacements. It covers the same repositories as `--in-main` (one with `-R`,
+otherwise every repository the caller may read).
+
+The one-time host pass, `mf archive` with no branch and no options (taking `--root`/`--config`
+like `mf orphans`), stays as it was: it archives only branches mf's audit already records as
+merged under `refs/mf/merged/`. The maintenance pass runs that pass too. Neither does manual
+archives, `--in-main` or `--replaced`. The nightly orphans report lists unmerged branches idle
+over 14 days with their owners.
+
+Backups bundle every ref, including `refs/mf/archived/`, and restore them; LFS cleanup and
+`git gc` keep objects reached by archived refs. The external mirror never selects
+`refs/mf/archived/` in any form, even through `refs/mf/*`, so archived commits and their LFS
+objects never go to an external remote (for example GitHub); `refs/mf/merged/` is unchanged.
+Archived refs and the new audit events are ignored by older mf readers after a rollback rather
+than making them fail.
 
 ## The merge queue
 
@@ -1307,7 +1424,9 @@ on_merge = true                  # optional: also push right after a merge (try-
 ```
 
 `refs = ["notes"]` includes `refs/notes/*` (CI annotations and old review notes) and
-`refs/mf/reviews/*`; `audit` is `refs/mf/audit`; `dolt` is Beads' `refs/dolt/*`. The default
+`refs/mf/reviews/*`; `audit` is `refs/mf/audit`; `dolt` is Beads' `refs/dolt/*`. Archived
+branches under `refs/mf/archived/` are never selected, even by `refs/mf/*` or an explicit
+archived ref pattern; `refs/mf/merged/` is selected as before. The default
 `refs = ["main", "tags"]` is the safe public mirror; selected refs leave this host, so
 `notes`/`reviews`/`audit` send review text, CI notes and the audit log to the external remote,
 and `branches` sends every branch including `agent/*` work branches. No `[mirror]` entry is

@@ -1277,6 +1277,18 @@
     }
 
     #[test]
+    fn a_stack_keeps_its_order_across_a_branch_archived_from_its_middle() {
+        // The same stack through an archived row: c was queued --first and ranked ahead of a; b
+        // was archived by an archive cleanup, leaving c still above a through b's candidate.
+        let e = |id: i64, state: &str, sha: &str, base: &str, first: bool| Entry { repo: "r".into(), git_ref: format!("refs/heads/agent/{id}"), by: "x".into(), on_behalf_of: None, added: String::new(), state: state.into(), why: "archived: old work".into(), sha: Some(sha.into()), base: Some(base.into()), head: None, approved: None, retests: 0, died: 0, id, first };
+        let rows = vec![e(3, "rebased", "c", "b", true), e(1, "rebased", "a", "main", false), e(4, "queued", "d", "", false), e(2, "archived", "b", "a", false)];
+        let out = in_stack_order(rows);
+        let ids: Vec<i64> = out.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [1, 3, 4, 2], "a, then c on it through archived b, then the rest as queried");
+        assert_eq!(out[3].why, "archived: old work", "archived entry's message is kept");
+    }
+
+    #[test]
     fn a_batch_whose_main_moved_is_squashed_again_on_the_new_main_and_runs_again() {
         // mf-wsup: a regression guard (it passed before the fix). A batch whose top run is queued
         // with no jobs, and main moves under it: each step, and each step after a restart (a new

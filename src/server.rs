@@ -342,7 +342,7 @@ fn handle(forge: &Forge, mut req: Request) {
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
         let read = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack");
         let git = path.starts_with("/git/");
-        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"] | ["api", "repos", _, "review", "draft"] | ["api", "repos", _, "review", "threads"] | ["api", "repos", _, "merge-queue", "own"]);
+        let allowed = *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "ci", "run"] | ["api", "repos", _, "request"] | ["api", "repos", _, "review", "draft"] | ["api", "repos", _, "review", "threads"] | ["api", "repos", _, "merge-queue", "own"] | ["api", "repos", _, "archive"] | ["api", "repos", _, "archive", "restore"]);
         if !(read || git || allowed) {
             let why = format!("a developer's token (--no-merge) pushes, runs CI, asks for review, opens, replies to and marks addressed review threads and owns its own branch's queue failure, nothing more: not {} {path}", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
@@ -1066,6 +1066,26 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             json_resp(200, &json!({ "generation": generation }))
         }
         (Route::Status, [r]) => json_resp(200, &forge.status(r, &need(body, query, "ref")?)?),
+        (Route::Archive, [r]) => {
+            let v = crate::archive::archive_manual(forge, p, r, &need(body, query, "ref")?, body.get("why").and_then(Value::as_str).unwrap_or(""))?;
+            json_resp(200, &v)
+        }
+        (Route::ArchiveRestore, [r]) => {
+            let v = crate::archive::restore_manual(forge, p, r, &need(body, query, "ref")?)?;
+            json_resp(200, &v)
+        }
+        (Route::ArchiveInMain, [r]) => json_resp(200, &crate::archive::list_in_main(forge, r)?),
+        (Route::ArchiveInMainApply, [r]) => {
+            let listed: Vec<(String, String)> = body
+                .get("branches")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter().filter_map(|x| Some((x.get("ref").and_then(Value::as_str)?.to_string(), x.get("sha").and_then(Value::as_str)?.to_string()))).collect()
+                })
+                .unwrap_or_default();
+            json_resp(200, &crate::archive::apply_in_main(forge, p, r, &listed)?)
+        }
+        (Route::ArchiveReplaced, [r]) => json_resp(200, &crate::archive::list_replaced(forge, r)?),
         (Route::Outcome, [r]) => {
             let target = query_param(query, "ref").or_else(|| query_param(query, "target")).filter(|s| !s.is_empty());
             let since = query_param(query, "since").filter(|s| !s.is_empty());

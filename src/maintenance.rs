@@ -351,4 +351,28 @@ mod tests {
         assert!(clear_own_prune_expire(&root).unwrap().is_empty());
         assert!(clear_own_prune_expire(&Root::new(d.path().join("none"))).unwrap().is_empty());
     }
+
+    #[test]
+    fn gc_keeps_an_old_object_reachable_only_from_an_archived_ref() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        let repo = root.repos_dir().join("r.git");
+        sh(d.path(), &["init", "-q", "--bare", repo.to_str().unwrap()]);
+        let archived = blob(&repo, "archived work that must survive gc");
+        age(&repo, &archived, 5);
+        let tree = {
+            let mut c = std::process::Command::new("git").arg("--git-dir").arg(&repo).args(["mktree"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(format!("100644 blob {archived}\tf\n").as_bytes()).unwrap();
+            String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+        };
+        let commit = sh(d.path(), &["--git-dir", repo.to_str().unwrap(), "commit-tree", &tree, "-m", "archived"]);
+        sh(d.path(), &["--git-dir", repo.to_str().unwrap(), "update-ref", &format!("refs/mf/archived/agent/old/{}", &commit[..12]), &commit]);
+        let c = MaintenanceConfig { every_hours: 3, prune_hours: Some(2), prune_days: None };
+        run_once(&root, &c).unwrap();
+        assert!(exists(&repo, &archived), "an archived ref keeps its commit, tree and blobs");
+        assert!(exists(&repo, &commit));
+    }
+
 }

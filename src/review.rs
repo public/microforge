@@ -419,7 +419,9 @@ pub fn if_migrated(repo: &Path) -> Result<Option<Vec<(u64, String, Doc)>>> {
 /// `by_commit` from reviews already read.
 pub fn verdicts_of(all: &[(u64, String, Doc)]) -> std::collections::HashMap<String, Vec<Review>> {
     let mut m: std::collections::HashMap<String, Vec<Review>> = Default::default();
-    for (_, _, d) in all {
+    // A review closed because its branch was archived no longer counts for the gate, the queue
+    // or a new branch of the same name. Its verdict notes stay in git and in `mf outcome`.
+    for (_, _, d) in all.iter().filter(|(_, _, d)| d.closed.as_deref() != Some("archived")) {
         for r in &d.verdicts {
             m.entry(r.sha.clone()).or_default().push(r.clone());
         }
@@ -473,7 +475,13 @@ pub fn carried_verdicts(repo: &Path, head: &str, main: Option<&str>, mut current
 /// have been copied into review refs.
 pub fn reviews_for_head(repo: &Path, branch: &str, head: &str, main: Option<&str>) -> Result<Option<Vec<Review>>> {
     let Some(all) = if_migrated(repo)? else { return Ok(None) };
-    let current: Vec<Review> = all.iter().flat_map(|(_, _, d)| d.verdicts.iter()).filter(|r| r.sha == head).cloned().collect();
+    let current: Vec<Review> = all
+        .iter()
+        .filter(|(_, _, d)| d.closed.as_deref() != Some("archived"))
+        .flat_map(|(_, _, d)| d.verdicts.iter())
+        .filter(|r| r.sha == head)
+        .cloned()
+        .collect();
     let doc = all.iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch));
     Ok(Some(match doc {
         Some((_, _, d)) => carried_verdicts(repo, head, main, current, &d.verdicts)?,
@@ -591,6 +599,31 @@ pub fn close(repo: &Path, branch: &str, landed: &str, actor: &str) -> Result<()>
     let at = crate::base::now();
     let new = commit(repo, Some(&prev), Some(landed), &doc, &format!("merged {}\n\n{{\"merged\":\"{landed}\"}}", &landed[..12.min(landed.len())]), actor, &at)?;
     crate::git::update_ref(repo, &format!("{REVIEWS}{n}"), &new, &prev, "mf review: merged")?;
+    Ok(())
+}
+
+/// Closes `branch`'s open review because the branch was archived: request and open threads no
+/// longer count, and a new branch of that name starts a new review. Verdicts stay as notes.
+pub fn close_archived(repo: &Path, branch: &str, actor: &str) -> Result<()> {
+    close_archived_keeping(repo, branch, actor, None)
+}
+
+/// As `close_archived`, but when `live_head` is Some an open review that already has a verdict
+/// on that new head belongs to the new branch and stays open.
+pub fn close_archived_keeping(repo: &Path, branch: &str, actor: &str, live_head: Option<&str>) -> Result<()> {
+    if crate::git::resolve(repo, MIGRATED)?.is_none() {
+        return Ok(());
+    }
+    let Some((n, prev, mut doc)) = list(repo)?.into_iter().rev().find(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(branch)) else { return Ok(()) };
+    if let Some(live) = live_head
+        && doc.verdicts.iter().any(|v| v.sha == live)
+    {
+        return Ok(());
+    }
+    doc.closed = Some("archived".into());
+    let at = crate::base::now();
+    let new = commit(repo, Some(&prev), None, &doc, "archived\n\n{\"archived\":true}", actor, &at)?;
+    crate::git::update_ref(repo, &format!("{REVIEWS}{n}"), &new, &prev, "mf review: archived")?;
     Ok(())
 }
 

@@ -202,8 +202,18 @@ impl Client {
             // Threads still to act on (mf-t50.3), after the verdict or alone.
             let n = v["threads"].as_array().map_or(0, Vec::len);
             let threads = if n == 0 { String::new() } else { format!("\n\n{n} thread(s) to act on: mf review threads {branch} --open") };
+            let archived = v["archived"].as_object().map(|a| {
+                let who = a["by"].as_str().unwrap_or("unknown");
+                let by = a["on_behalf_of"].as_str().map(|o| format!("{who} for {o}")).unwrap_or_else(|| who.to_string());
+                format!(
+                    "\n\narchived by {by} at {}{}{}",
+                    a["at"].as_str().unwrap_or("?"),
+                    a["why"].as_str().map(|w| format!(": {w}")).unwrap_or_default(),
+                    a["restore"].as_str().map(|r| format!("\nrestore with `{r}`")).unwrap_or_default()
+                )
+            }).unwrap_or_default();
             if r.is_null() {
-                return format!("{}: no review yet{threads}", v["ref"].as_str().unwrap_or(""));
+                return format!("{}: no review yet{threads}{archived}", v["ref"].as_str().unwrap_or(""));
             }
             let sha = v["reviewed"].as_str().unwrap_or("");
             let verdict = if r["verdict"] == "approve" { "approved" } else { "changes requested" };
@@ -224,6 +234,7 @@ impl Client {
                 s.push_str(c.trim_end());
             }
             s.push_str(&threads);
+            s.push_str(&archived);
             s
         });
         Ok(())

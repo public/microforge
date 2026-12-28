@@ -72,6 +72,9 @@ impl Client {
                             println!("{}", watch_line(&v));
                         }
                         let _ = std::io::stdout().flush();
+                        if branch.is_some() && v["event"] == "archived" {
+                            return Ok(());
+                        }
                     }
                     id = None;
                     name.clear();
@@ -110,6 +113,10 @@ fn watch_line(v: &Value) -> String {
         "queued" => format!("in the merge queue, place {} ({})", v["place"], v["state"].as_str().unwrap_or("queued")),
         "queue_place" => format!("place {} -> {}", v["was"], v["place"]),
         "dropped" => format!("dropped: {}", v["why"].as_str().unwrap_or("?")),
+        "archived" => match v["archived"]["why"].as_str() {
+            Some(w) if !w.is_empty() => w.to_string(),
+            _ => "archived".to_string(),
+        },
         "merged" => format!("merged at {}", short),
         "needs_rebase" => {
             let conflicts: Vec<&str> = v["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();

@@ -149,6 +149,150 @@ pub(crate) fn hold_file() -> std::sync::MutexGuard<'static, ()> {
     FILE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Wait briefly for the queue's lock, as a request does before archiving a branch (mf-nrbh): a
+/// pass that holds it for long (a batch under test) makes archive refuse, not wait indefinitely.
+/// Tests wait as long as production: under a test binary's parallel tests an ordinary queue add
+/// can hold the shared lock past a few milliseconds, which is not the busy refusal this is for.
+pub(crate) fn archive_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
+    let wait = std::time::Duration::from_millis(2500);
+    let start = std::time::Instant::now();
+    loop {
+        match FILE.try_lock() {
+            Ok(g) => return Ok(g),
+            Err(std::sync::TryLockError::Poisoned(_)) => return Ok(FILE.lock().unwrap_or_else(|e| e.into_inner())),
+            Err(std::sync::TryLockError::WouldBlock) if start.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(std::sync::TryLockError::WouldBlock) => bail!("the queue is busy, try again"),
+        }
+    }
+}
+
+/// What a cleanup may remove when a new branch of the same name is already live: only rows that
+/// belonged to the archived commit (queue ids and spool rows up to the snapshot, waits and marks
+/// for that commit, and the callers recorded at archiving time).
+pub(crate) struct ForgetScope<'a> {
+    pub sha: &'a str,
+    pub queue_max_id: i64,
+    pub spool_max_id: i64,
+    pub old_callers: &'a str,
+}
+
+/// Removes a now-archived branch from the queue and every wait that belonged to its name: open
+/// entries become `archived`, its candidate ref, waiting CI spool rows, when-green marks, passkey
+/// asks, notices and per-branch caller records go. `branch_owner` stays, so restore still knows
+/// its owner until a new branch of that name is pushed. Caller holds FILE and `Forge.write`.
+pub(crate) fn forget_archived(forge: &Forge, repo: &str, git_ref: &str, why: &str) -> Result<()> {
+    forget_archived_with(forge, repo, git_ref, why, None)
+}
+
+/// As `forget_archived`, but only removes what belonged to the archived commit.
+pub(crate) fn forget_archived_scoped(forge: &Forge, repo: &str, git_ref: &str, why: &str, scope: &ForgetScope<'_>) -> Result<()> {
+    forget_archived_with(forge, repo, git_ref, why, Some(scope))
+}
+
+fn forget_archived_with(forge: &Forge, repo: &str, git_ref: &str, why: &str, scope: Option<&ForgetScope<'_>>) -> Result<()> {
+    let c = db(forge)?;
+    let repo_dir = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let open_ids: Vec<i64> = match scope {
+        Some(s) => {
+            let mut st = c.prepare("SELECT id FROM merge_queue WHERE repo = ?1 AND git_ref = ?2 AND state IN ('queued', 'rebased') AND id <= ?3")?;
+            st.query_map(rusqlite::params![repo, git_ref, s.queue_max_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        }
+        None => {
+            let mut st = c.prepare("SELECT id FROM merge_queue WHERE repo = ?1 AND git_ref = ?2 AND state IN ('queued', 'rebased')")?;
+            st.query_map(rusqlite::params![repo, git_ref], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        }
+    };
+    let refs = crate::refs::BareRefs::new(&repo_dir);
+    for id in &open_ids {
+        let cand = format!("refs/mf/queue/{id}");
+        if refs.resolve(&cand)?.is_some() {
+            refs.swap(&cand, None, None, "mf archive: remove archived branch's candidate")?;
+        }
+    }
+    // Tables created lazily by their features: make them exist before deleting from them.
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS passkey_asked (repo TEXT NOT NULL, git_ref TEXT NOT NULL, user TEXT NOT NULL, digest TEXT NOT NULL, approval TEXT NOT NULL, action TEXT NOT NULL, PRIMARY KEY (repo, git_ref, user, digest));
+         CREATE TABLE IF NOT EXISTS merger_head (repo TEXT NOT NULL, git_ref TEXT NOT NULL, sha TEXT NOT NULL, PRIMARY KEY (repo, git_ref, sha));
+         CREATE TABLE IF NOT EXISTS branch_callers (repo TEXT NOT NULL, git_ref TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, session TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref, role));",
+    )?;
+    let tx = c.unchecked_transaction()?;
+    match scope {
+        None => {
+            tx.execute(
+                "UPDATE merge_queue SET state = 'archived', why = ?3 WHERE repo = ?1 AND git_ref = ?2 AND state IN ('queued', 'rebased')",
+                rusqlite::params![repo, git_ref, format!("archived: {why}")],
+            )?;
+        }
+        Some(s) => {
+            tx.execute(
+                "UPDATE merge_queue SET state = 'archived', why = ?3 WHERE repo = ?1 AND git_ref = ?2 AND state IN ('queued', 'rebased') AND id <= ?4",
+                rusqlite::params![repo, git_ref, format!("archived: {why}"), s.queue_max_id],
+            )?;
+        }
+    }
+    for id in &open_ids {
+        tx.execute("DELETE FROM queue_review_seen WHERE entry = ?1", [id])?;
+    }
+    let exists_in = |name: &str| -> rusqlite::Result<bool> {
+        tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [name], |r| r.get(0))
+    };
+    match scope {
+        None => {
+            for table in [
+                "when_green", "when_green_unreadable", "linger_stretched", "merge_ready_seen",
+                "ci_finished_seen", "behind_main_seen", "conflict_told", "branch_callers",
+                "merger_head", "passkey_asked", "spool",
+            ] {
+                if exists_in(table)? {
+                    tx.execute(&format!("DELETE FROM {table} WHERE repo = ?1 AND git_ref = ?2"), rusqlite::params![repo, git_ref])?;
+                }
+            }
+        }
+        Some(s) => {
+            // Per-commit waits and marks: only the archived commit's.
+            for table in ["when_green", "when_green_unreadable", "linger_stretched", "merge_ready_seen", "ci_finished_seen", "merger_head"] {
+                if exists_in(table)? {
+                    tx.execute(&format!("DELETE FROM {table} WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3"), rusqlite::params![repo, git_ref, s.sha])?;
+                }
+            }
+            for table in ["behind_main_seen", "conflict_told"] {
+                if exists_in(table)? {
+                    tx.execute(&format!("DELETE FROM {table} WHERE repo = ?1 AND git_ref = ?2 AND head = ?3"), rusqlite::params![repo, git_ref, s.sha])?;
+                }
+            }
+            if exists_in("passkey_asked")? {
+                let asks: Vec<(String, String, String)> = {
+                    let mut st = tx.prepare("SELECT user, digest, action FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2")?;
+                    st.query_map(rusqlite::params![repo, git_ref], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+                };
+                for (user, digest, action) in asks {
+                    let belongs = crate::policy::parse_merge_action(&action).is_none_or(|(_, sha, _, _)| sha == s.sha);
+                    if belongs {
+                        tx.execute("DELETE FROM passkey_asked WHERE repo = ?1 AND git_ref = ?2 AND user = ?3 AND digest = ?4", rusqlite::params![repo, git_ref, user, digest])?;
+                    }
+                }
+            }
+            if exists_in("branch_callers")? {
+                let old: Vec<serde_json::Value> = serde_json::from_str(s.old_callers).unwrap_or_default();
+                for v in old {
+                    let (Some(role), Some(principal), Some(at)) = (v["role"].as_str(), v["principal"].as_str(), v["at"].as_str()) else { continue };
+                    let session = v["session"].as_str();
+                    tx.execute(
+                        "DELETE FROM branch_callers WHERE repo = ?1 AND git_ref = ?2 AND role = ?3 AND principal = ?4 AND session IS ?5 AND at = ?6",
+                        rusqlite::params![repo, git_ref, role, principal, session, at],
+                    )?;
+                }
+            }
+            if exists_in("spool")? {
+                tx.execute("DELETE FROM spool WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3 AND id <= ?4", rusqlite::params![repo, git_ref, s.sha, s.spool_max_id])?;
+            }
+        }
+    }
+    tx.commit()?;
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
+    Ok(())
+}
+
 /// When a merge-ready notice was last attempted, per (root, repo, ref, sha) (mf-wbi.4): a failed
 /// attempt (no gateway, an unlinked reviewer/owner) is remembered too, for a few minutes, so queue
 /// reads do not repeat its git work on every request.
@@ -252,13 +396,17 @@ fn insert(c: &rusqlite::Connection, e: &Entry) -> Result<i64> {
 /// The branch refs of `repo` with an open queue entry (mf-wbi.2): the queue owns rebasing them,
 /// and tells their owners itself when it drops or retests one (mf-wbi.1).
 pub fn queued_refs(root: &Root, repo: &str) -> std::collections::HashSet<String> {
-    let Ok(c) = db_root(root) else { return Default::default() };
-    let Ok(mut st) = c.prepare("SELECT git_ref FROM merge_queue WHERE repo = ?1 AND state IN ('queued', 'rebased')") else { return Default::default() };
-    let rows = match st.query_map([repo], |r| r.get::<_, String>(0)) {
-        Ok(rows) => rows,
-        Err(_) => return Default::default(),
-    };
-    rows.filter_map(|r| r.ok()).collect()
+    queued_refs_checked(root, repo).unwrap_or_default()
+}
+
+/// As `queued_refs`, but an unreadable database or table is an error instead of an empty queue
+/// (used by `--in-main`, where treating a failed read as "nothing queued" would archive a queued
+/// branch).
+pub fn queued_refs_checked(root: &Root, repo: &str) -> Result<std::collections::HashSet<String>> {
+    let c = db_root(root)?;
+    let mut st = c.prepare("SELECT git_ref FROM merge_queue WHERE repo = ?1 AND state IN ('queued', 'rebased')")?;
+    let rows = st.query_map([repo], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?)
 }
 
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
@@ -278,8 +426,9 @@ pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
 /// batch ran, joined on top of it, then sorted ahead of it on the next step, and the queue
 /// rebuilt all four candidates and dropped the running batch's run). --first ranks only queued
 /// entries: a rebased one keeps its place in its stack. The entry below one is the rebased entry
-/// whose candidate it is on, looked for through the candidates of entries dropped since (a search
-/// drops one from the middle of a stack). One on no rebased entry starts a stack, in the query's
+/// whose candidate it is on, looked for through the candidates of entries dropped or archived
+/// since (a search drops one from the middle of a stack; archiving one must keep the stack above
+/// it in order too). One on no rebased entry starts a stack, in the query's
 /// order; anything left (a cycle, two on one base) follows in that order too.
 fn in_stack_order(v: Vec<Entry>) -> Vec<Entry> {
     let n = v.iter().take_while(|e| e.state == "rebased").count();
@@ -291,7 +440,7 @@ fn in_stack_order(v: Vec<Entry>) -> Vec<Entry> {
             if let Some(k) = rebased.iter().position(|o| on(o, e, &base)) {
                 return Some(k);
             }
-            base = rest.iter().find(|o| o.state == "dropped" && on(o, e, &base))?.base.clone();
+            base = rest.iter().find(|o| matches!(o.state.as_str(), "dropped" | "archived") && on(o, e, &base))?.base.clone();
         }
         None
     };
@@ -426,9 +575,6 @@ fn add_inner(forge: &Forge, repo: &str, branches: &[String], force: bool, by: &s
 fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool, marks_override: Option<&std::collections::HashMap<String, Option<ReviewMark>>>, expected: Option<(&str, &str)>) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let refs = crate::refs::BareRefs::new(&r);
-    let main = refs.resolve(MAIN)?;
-    let ci = crate::ci_results::CiNotes::new(forge, &r);
-    let q = load(forge)?;
     // A branch whose merge changes human-only paths enters the queue only with its passkey
     // approval (mf-sxdi.1). Asked before the transaction opens: the approval lives in mf.db too.
     // Each branch's head is read once, here: the hold is decided on it and the entry is made of
@@ -439,6 +585,9 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         if full == MAIN {
             bail!("main can't be queued");
         }
+        // A new branch of a name with an interrupted archive cleanup finishes that cleanup
+        // first, so only what belonged to the archived commit is removed, before the queue is read.
+        crate::archive::finish_pending_cleanup_for_locked(forge, repo, &full)?;
         let sha = refs.resolve(&full)?.with_context(|| format!("no branch {b}"))?;
         shas.entry(full).or_insert(sha);
     }
@@ -452,6 +601,9 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             return Err(BranchMoved { branch: full.trim_start_matches("refs/heads/").to_string(), head: sha[..12.min(sha.len())].to_string() }.into());
         }
     }
+    let main = refs.resolve(MAIN)?;
+    let ci = crate::ci_results::CiNotes::new(forge, &r);
+    let q = load(forge)?;
     let holds = passkey_holds(forge, &r, &ci, &q, repo, branches, &shas, force, by, on_behalf_of)?;
     // A when-green request passes the review count from the same read that let it through
     // (mf-bi3l): a verdict landing after that read lies above the mark and stops the entry.
@@ -2198,6 +2350,10 @@ fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
 /// One step of each repo's queue.
 pub fn step(forge: &Forge) -> Result<()> {
     let _g = FILE.lock().unwrap();
+    // A branch archived earlier whose cleanup failed (or was interrupted) is finished here.
+    if let Err(e) = crate::archive::finish_pending_cleanups(forge) {
+        eprintln!("mf queue: finishing archived branch cleanup: {e:#}");
+    }
     let mut q = load(forge)?;
     let before = q.clone();
     let repos: Vec<String> = {

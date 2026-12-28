@@ -32,6 +32,20 @@ impl Client {
             for r in v["reasons"].as_array().into_iter().flatten() {
                 s.push_str(&format!("\n  - {}", r.as_str().unwrap_or("")));
             }
+            if let Some(a) = v["archived"].as_object() {
+                let who = a["by"].as_str().unwrap_or("unknown");
+                let by = a["on_behalf_of"].as_str().map(|o| format!("{who} for {o}")).unwrap_or_else(|| who.to_string());
+                s.push_str(&format!(
+                    "\narchived: {} at {} by {}{}",
+                    a["sha"].as_str().unwrap_or("?"),
+                    a["at"].as_str().unwrap_or("?"),
+                    by,
+                    a["why"].as_str().map(|w| format!(": {w}")).unwrap_or_default()
+                ));
+                if let Some(r) = a["restore"].as_str() {
+                    s.push_str(&format!("\nrestore: {r}"));
+                }
+            }
             s
         });
         Ok(())
@@ -546,7 +560,10 @@ impl Client {
         let unanswered_verdict = |st: &Value, rv: &Value| {
             rv["for_head"] == true && st["verdict_since_request"] == true && rv["review"]["verdict"] == "changes"
         };
-        let already = if st0["merged"] == true {
+        let archived = |st: &Value| st["merge"] == "archived" || st["archived"]["manual"] == true;
+        let already = if archived(&st0) {
+            Some("archived")
+        } else if st0["merged"] == true {
             Some("merged")
         } else if unanswered_verdict(&st0, &rv0) {
             Some("review")
@@ -591,6 +608,8 @@ impl Client {
             };
             let event = if first && already.is_some() {
                 already
+            } else if archived(&st) && !archived(&st0) {
+                Some("archived")
             } else if st["merged"] == true && st0["merged"] != true {
                 Some("merged")
             } else if st["sha"] != st0["sha"] {
@@ -613,6 +632,10 @@ impl Client {
                             v["review"]["verdict"].as_str().unwrap_or("?"),
                             v["review"]["actor"].as_str().unwrap_or("?")
                         ),
+                        "archived" => match v["status"]["archived"]["why"].as_str() {
+                            Some(w) if !w.is_empty() => w.to_string(),
+                            _ => "archived".to_string(),
+                        },
                         "merged" => match v["status"]["issue"].as_str() {
                             Some(i) => format!("merged (mf says so on {i}; closing it is its coordinator's)"),
                             None => "merged".to_string(),
@@ -1236,6 +1259,18 @@ fn outcome_text(v: &Value) -> String {
                 let said = r["comments"].as_str().and_then(|c| c.lines().next()).map(|l| format!(" — {l}")).unwrap_or_default();
                 out.push(format!("    review {} by {who} at {}{said}", r["verdict"].as_str().unwrap_or("?"), r["at"].as_str().unwrap_or("?")));
             }
+        }
+        if let Some(a) = b["archived"].as_object() {
+            let who = a["by"].as_str().unwrap_or("unknown");
+            let by = a["on_behalf_of"].as_str().map(|o| format!("{who} for {o}")).unwrap_or_else(|| who.to_string());
+            out.push(format!(
+                "  archived {} by {}{} at {}{}",
+                a["sha"].as_str().unwrap_or("?"),
+                by,
+                a["why"].as_str().map(|w| format!(": {w}")).unwrap_or_default(),
+                a["at"].as_str().unwrap_or("?"),
+                a["restore"].as_str().map(|r| format!("; restore with `{r}`")).unwrap_or_default()
+            ));
         }
         for q in b["queue"].as_array().into_iter().flatten() {
             let when = q["dropped_at"].as_str().or(q["at"].as_str()).or(q["added"].as_str()).unwrap_or("?");

@@ -57,7 +57,20 @@ pub fn run_update(refname: &str, old: &str, new: &str) -> i32 {
         if refname.starts_with("refs/tags/") {
             check_tag(role, refname, old, new)
         } else if refname.starts_with("refs/heads/") {
-            check_lfs_push(refname, old, new)
+            check_lfs_push(refname, old, new).and_then(|()| {
+                let pending = std::env::var("MF_ROOT").ok().and_then(|root| {
+                    let repo = repo_name().ok()?;
+                    crate::archive::pending_cleanup_blocking_push(Path::new(&root), &repo, refname)
+                });
+                if let Some(why) = pending {
+                    Err(format!(
+                        "{} has an unfinished archive cleanup ({why}); try the push again shortly",
+                        refname.trim_start_matches("refs/heads/")
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
         } else {
             Ok(())
         }

@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+mod archive;
 mod packages;
 pub(crate) mod queue;
 mod reviews;
@@ -57,9 +58,13 @@ fn enc(s: &str) -> String {
 
 impl Client {
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<ureq::Response> {
+        self.call_with_timeout(method, path, body, Duration::from_secs(60))
+    }
+
+    fn call_with_timeout(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<ureq::Response> {
         let req = agent(&self.url).request(method, &format!("{}{path}", self.url.trim_end_matches('/')))
             .set_auth(self.token.as_deref())
-            .timeout(Duration::from_secs(60));
+            .timeout(timeout);
         let res = match body {
             Some(b) => req.send_json(b),
             None => req.call(),
@@ -76,6 +81,11 @@ impl Client {
 
     fn get(&self, path: &str) -> Result<Value> {
         Ok(self.call("GET", path, None)?.into_json()?)
+    }
+
+    /// A GET that may take longer than the ordinary minute (an archive list over a big repository).
+    fn get_long(&self, path: &str) -> Result<Value> {
+        Ok(self.call_with_timeout("GET", path, None, Duration::from_secs(600))?.into_json()?)
     }
 
     /// A GET for a waiter (`mf wait`, `mf ci wait`; mf-27p1): a failure that is mf away or
@@ -118,6 +128,11 @@ impl Client {
 
     pub(crate) fn post(&self, path: &str, body: Value) -> Result<Value> {
         Ok(self.call("POST", path, Some(body))?.into_json()?)
+    }
+
+    /// A POST that may take longer than the ordinary minute (archiving a long `--in-main` list).
+    fn post_long(&self, path: &str, body: Value) -> Result<Value> {
+        Ok(self.call_with_timeout("POST", path, Some(body), Duration::from_secs(600))?.into_json()?)
     }
 
     /// A raw body (a log chunk, a tarball) to `path`, with this client's token: its JSON answer.
@@ -887,4 +902,37 @@ mod tests {
             assert_eq!(e.downcast_ref::<ApiError>().map(|a| a.status), Some(502));
         }
     }
+    #[test]
+    fn a_waiter_and_branch_watch_end_at_once_on_an_archived_branch() {
+        use std::io::{BufRead, Write};
+        let archived = json!({
+            "sha": "a1", "merged": false, "merge": "archived", "review": null,
+            "archived": { "manual": true, "why": "old work", "by": "alex" }
+        });
+        let (url, n) = scripted(vec![], archived);
+        let t = Instant::now();
+        assert!(client(&url).wait("r", "feature", Duration::from_secs(30)).unwrap(), "an archived branch is already an event");
+        assert!(t.elapsed() < Duration::from_secs(1), "wait ended at once: {:?}", t.elapsed());
+        assert!(n.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in l.incoming().take(1) {
+                let Ok(mut c) = c else { continue };
+                let mut r = std::io::BufReader::new(c.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|k| k > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let body = "id: 7\nevent: archived\ndata: {\"event\":\"archived\",\"branch\":\"feature\",\"archived\":{\"why\":\"old work\"}}\n\n";
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}");
+                let _ = c.flush();
+            }
+        });
+        let t = Instant::now();
+        client(&url).watch("r", Some("feature"), false).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1), "a branch watch ends at once on archived: {:?}", t.elapsed());
+    }
+
 }
