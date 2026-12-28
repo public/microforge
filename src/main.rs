@@ -441,7 +441,11 @@ enum Cmd {
     /// With --root, acts directly on the server's data. Without --root, uses the server API for
     /// your own person. A token may mint only tokens no wider than itself.
     ///
-    /// Example: mf token add --agent builder --repos demo --expires 7d
+    /// Example: mf token add --root ~/.microforge --user me --new-person --role owner
+    ///
+    /// Example: mf token add --agent builder --repos demo --push 'agent/*' --no-merge --expires 7d
+    ///
+    /// Example: mf token list
     Token {
         #[command(subcommand)]
         cmd: TokenCmd,
@@ -471,6 +475,8 @@ enum Cmd {
         cmd: GrantCmd,
     },
     /// List, create or import repositories
+    ///
+    /// Example: mf repo create demo
     ///
     /// Example: mf repo list
     Repo {
@@ -556,7 +562,11 @@ enum Cmd {
     /// Shows CI results and logs, waits for runs, triggers or drains CI, and manages artifacts,
     /// annotations, summaries and flaky tests.
     ///
-    /// Example: mf ci status agent/demo-1
+    /// Example: mf ci status agent/demo-1-first
+    ///
+    /// Example: mf ci wait agent/demo-1-first --timeout 300
+    ///
+    /// Example: mf ci log 1
     Ci {
         #[command(subcommand)]
         cmd: CiCmd,
@@ -849,8 +859,8 @@ enum TokenCmd {
         user: Option<String>,
         /// What the token gives: owner (admin on its repos, and owner-only acts), agent
         /// (maintain on its repos; the default) or reader (read-only). Owner and reader are only
-        /// with --root (on the server's machine); over the API use --read-only for a read-only
-        /// token.
+        /// with --root or MF_ROOT (on the server's machine); over the API use --read-only for a
+        /// read-only token.
         #[arg(long, default_value = "agent")]
         role: String,
         /// For an agent token: the agent's name, which its records name as the
@@ -881,8 +891,9 @@ enum TokenCmd {
         /// thread, merges, approves, queues, tags, publishes, mints or administers.
         #[arg(long)]
         no_merge: bool,
-        /// Only with --root: --user is a new person, made now. Without --root, --user must
-        /// already be one of mf's people (mf person list), so a typo makes no one.
+        /// Only with --root or MF_ROOT: --user is a new person, made now. Without this flag,
+        /// --user must already be one of mf's people (mf person list), over the API too, so a
+        /// typo makes no one.
         #[arg(long)]
         new_person: bool,
         #[arg(long, env = "MF_ROOT")]
@@ -2462,6 +2473,13 @@ mod cli_tests {
         for path in daily {
             let (_, help) = helps.iter().find(|(p, _)| p == &path).unwrap_or_else(|| panic!("missing help for {path}"));
             assert!(help.contains("Example: mf "), "{path} --help has no example:\n{help}");
+        }
+        // The command groups that end in subcommands give one to three examples each.
+        for path in ["token", "repo", "ci"] {
+            let (_, help) = helps.iter().find(|(p, _)| p.as_str() == path).unwrap_or_else(|| panic!("missing help for {path}"));
+            let examples = help.lines().filter(|l| l.starts_with("Example: mf ")).count();
+            assert!((1..=3).contains(&examples), "{path} --help has {examples} examples:\n{help}");
+            assert!(!help.lines().any(|l| l.matches("Example: mf ").count() > 1), "{path} --help runs examples together:\n{help}");
         }
     }
 }

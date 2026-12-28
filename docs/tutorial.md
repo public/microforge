@@ -329,7 +329,6 @@ mf wait agent/bye --timeout 60
 ```text
 #1 agent/bye — waiting its turn
 demo:
-  merge queue: ...
   no issue: 1 branch
     agent/bye 82a0e6c3 — in the merge queue, place 1; waiting its turn; merge queue #1: waiting its turn; ran 0s after waiting 0s
       In the merge queue; its test run hasn't started yet. (for 0s, since 14:35Z)
@@ -338,7 +337,6 @@ merged: merged
 ```
 
 If the merge is already over, `mf queue` says `nothing open` and `mf wait` prints only `merged: merged`.
-`...` in the queue line above stands for figures left out.
 
 ## Both changes are in main
 
@@ -371,8 +369,10 @@ name=${1:-world}
 echo "bye, $name"
 ```
 
-Stop the server:
+Stop the server and remove what this tutorial made:
 
 ```sh
 kill "$MF_PID"
+cd ../..
+rm -rf mf-tutorial
 ```

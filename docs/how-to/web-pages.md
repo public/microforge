@@ -163,6 +163,12 @@ To http://localhost:8473/git/demo.git
 16cb157642ba: pass (run 2, 1 job(s) passed) — ran 0s after waiting 0s
 ```
 
+Once signed in, the queue is at `http://localhost:8473/ui/queue` (this repository's queue:
+`http://localhost:8473/ui/queue/demo`), the branches at `http://localhost:8473/ui/branches` (this
+repository's branches: `http://localhost:8473/ui/branches/demo`), and this branch at
+`http://localhost:8473/ui/ci/demo/agent/policy` (its review at
+`http://localhost:8473/ui/review/demo/agent/policy`). Merged branches leave the branches page.
+
 Merge it. The policy file is always human-only itself, so this merge waits for your passkey:
 
 ```sh
@@ -262,6 +268,13 @@ Stop the localhost server and go back to the server's directory:
 ```sh
 kill "$MF_PID"
 cd ..
+```
+
+If you stop here, remove what this page made; if you go on to the HTTPS part, keep `mf-web`:
+
+```sh
+cd ..
+rm -rf mf-web
 ```
 
 ## At an HTTPS name
@@ -382,3 +395,14 @@ If a TLS reverse proxy already serves the name and forwards to mf, keep `listen`
 must keep the `Host` header and send `X-Forwarded-Proto: https`; mf uses them for the addresses
 git-lfs uses. mf's per-address connection limit then counts all clients as the proxy's address;
 `anon_per_ip` in `[serve]` can be raised.
+
+## Removing what this page made
+
+`rm -rf mf-web` deletes the server's data (its repository, tokens and passkeys). If you are keeping
+a server from "With your own name", leave `mf-web` alone. If you only tried this page out, stop any
+server you started under "With your own name" with `kill "$MF_PID"`, then:
+
+```sh
+cd ..
+rm -rf mf-web
+```

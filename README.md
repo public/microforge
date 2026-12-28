@@ -98,7 +98,10 @@ asleep. Without wicket, an agent waits with `mf ci wait <branch>` or `mf watch`.
 You need Linux on x86-64, git 2.39 or newer, a C compiler, [Rust](https://rustup.rs) (tested with 1.99.1)
 and bubblewrap, the sandbox the tests run in. On Debian 12, Ubuntu 24.04 or newer, all but Rust come with
 `sudo apt install git build-essential bubblewrap`. If `bwrap --ro-bind / / --unshare-all true` prints an
-error, your system doesn't allow such sandboxes, and the test below will fail.
+error, run this after `mf token add` below and before `mf serve`; it writes `~/.microforge/mf.toml`
+only if none is there, and jobs then run as your own user with no separation, so use it only with
+code you trust:
+`test -e ~/.microforge/mf.toml || mf config example --for host | sed 's/sandbox = "bwrap"/sandbox = "none"/' > ~/.microforge/mf.toml`
 
 Build mf (a few minutes), make yourself a token, and start the server. `--new-person` adds you to the
 people mf knows, and `--role owner` lets you administer the server.
@@ -162,8 +165,7 @@ both. If mf itself runs in wicket, it can use GitHub's machines too:
 | **GitHub's machines** | public projects, more tests at once | strong: a fresh machine for each job, but whoever can read the GitHub repository can read the files | a GitHub repository set up for it; for now, mf itself must also run in wicket |
 | **A machine of your own** | jobs that need a whole machine, or that deploy | none from mf: the job can do what its user can | `mf runner` on the machine, or one that reaches it over ssh |
 
-With `sandbox = "none"` in `[ci]`, mf runs each job as your own user with nothing in between. Use
-it only for trying mf out with code you trust.
+With `sandbox = "none"` in `[ci]`, mf runs each job as your own user with nothing in between.
 
 For GitHub, mf pushes the files to a throwaway branch, reads the result and deletes the branch. The queue
 and the merge stay in mf.

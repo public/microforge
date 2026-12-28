@@ -1715,7 +1715,7 @@ struct BatchSize {
     bad: f64,
 }
 
-/// What `mf queue --json` and `mf queue`'s one line show about a repo's batch sizing (mf-olrp).
+/// What `mf queue --json` carries about a repo's batch sizing (mf-olrp).
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueueStats {
     /// The batch size in force (the running/current batch's size, else the next batch's).
@@ -2011,7 +2011,7 @@ fn apply_verdict(
     Ok(())
 }
 
-/// The batch sizing in force for a repo, as `mf queue` shows it. Pure read: no writes.
+/// The batch sizing in force for a repo, as `mf queue --json` carries it. Pure read: no writes.
 pub fn queue_stats(forge: &Forge, repo_name: &str) -> QueueStats {
     let (settings, batch) = match forge.repo(repo_name) {
         Ok(r) => {
