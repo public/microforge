@@ -18,6 +18,8 @@ struct Server {
     /// The server's stderr, read in the background: printed only if the test fails (mf-7n5), so a
     /// passing run's log isn't interleaved with "mf serve: listening on ...".
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
+    /// The lines it printed before it listened (warnings at start).
+    startup: String,
 }
 
 /// Can bwrap make a sandbox here? Not when we are already inside one.
@@ -216,6 +218,7 @@ fn start_serving_how(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: b
     // Keep the rest of the log, and never let the pipe fill and stop the server; hold it until the
     // test ends, which prints it only if the test failed (mf-7n5), so a passing run's log isn't
     // interleaved with "mf serve: listening on ...".
+    let startup = seen.clone();
     let stderr = std::thread::spawn(move || {
         let mut b = seen.into_bytes();
         let _ = err.read_to_end(&mut b);
@@ -226,7 +229,7 @@ fn start_serving_how(root: &Path, ci_toml: &str, serve_extra: &str, sandboxed: b
     let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     doc["serve"].as_table_mut().unwrap().insert("listen".into(), url.trim_start_matches("http://").into());
     std::fs::write(&p, toml::to_string(&doc).unwrap()).unwrap();
-    Server { child, url, sandboxed, stderr: Some(stderr) }
+    Server { child, url, sandboxed, stderr: Some(stderr), startup }
 }
 
 fn token(root: &Path, user: &str, role: &str) -> String {
@@ -667,7 +670,7 @@ fn a_runner_job_outlives_a_restart_and_the_restarted_server_finishes_its_run() {
     let url = s.url.clone();
     drop(s);
     let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--root"]).arg(&root));
-    let s = Server { child, url, sandboxed: false, stderr };
+    let s = Server { child, url, sandboxed: false, stderr, startup: String::new() };
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "the server did not come back");
@@ -808,6 +811,13 @@ fn a_developer_token_pushes_its_branches_and_never_merges_and_a_reviewer_merges(
     let rev = ok(&mf(&s, &owner, &["token", "add", "--agent", "rev1", "--repos", "sc", "--push", "agent/*", "--expires", "1d"])).trim().to_string();
     let listed = ok(&mf(&s, &owner, &["token", "list"]));
     assert!(listed.contains("dev1 for alex") && listed.contains("pushes agent/*, no merge"), "{listed}");
+    // whoami's text says this token's own limits, not every token's (mf-qxyn.2).
+    let devwho = ok(&mf(&s, &dev, &["whoami"]));
+    assert!(devwho.contains("may push only branches matching agent/*") && devwho.contains("may not approve, merge"), "{devwho}");
+    assert!(!devwho.contains("may push any branch") && !devwho.contains("merge on green CI") && !devwho.contains("own its branch"), "{devwho}");
+    let revwho = ok(&mf(&s, &rev, &["whoami"]));
+    assert!(revwho.contains("may push only branches matching agent/*") && revwho.contains("merge on green CI"), "{revwho}");
+    assert!(!revwho.contains("may push any branch") && !revwho.contains("administer"), "{revwho}");
     let work = tmp.path().join("work");
     let remote = |t: &str, r: &str| format!("{}/git/{r}.git", s.url.replace("http://", &format!("http://x:{t}@")));
     ok(&Command::new("git").args(["clone", "-q", &remote(&dev, "sc")]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
@@ -1044,7 +1054,7 @@ fn a_runner_job_skipped_after_a_restart_says_so_in_its_log() {
     let url = s.url.clone();
     drop(s);
     let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--root"]).arg(&root));
-    let s = Server { child, url, sandboxed: false, stderr };
+    let s = Server { child, url, sandboxed: false, stderr, startup: String::new() };
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "the server did not come back");
@@ -1135,6 +1145,138 @@ fn only_the_newest_main_commits_runner_job_runs() {
     }
     let none = Command::new(MF).args(["runner", "--profile", "host", "--local", "--once", "--workdir"]).arg(tmp.path().join("runner")).env("MF_URL", &s.url).env("MF_TOKEN", &rtok).output().unwrap();
     assert!(!String::from_utf8_lossy(&none.stderr).contains("job "), "nothing left for the runner: {}", String::from_utf8_lossy(&none.stderr));
+}
+
+#[test]
+fn bubblewrap_refusing_is_named_with_package_and_setting_and_serve_only_warns() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let bwrap = bin.join("bwrap");
+    // Present, but like a system that refuses user namespaces: exits with a message.
+    std::fs::write(&bwrap, "#!/bin/sh\necho 'bwrap: Creating new namespace failed: Operation not permitted' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{old_path}", bin.display());
+    let s = start_serving_how(&root, "sandbox = \"bwrap\"\n", "", false, "127.0.0.1:0", &|c| {
+        c.env("PATH", &path);
+    });
+    assert!(
+        s.startup.contains("mf serve: warning:")
+            && s.startup.contains("bubblewrap")
+            && s.startup.contains("sandbox = \"none\"")
+            && s.startup.contains("as your user")
+            && s.startup.contains("bwrap: Creating new namespace failed: Operation not permitted"),
+        "serve warns but starts:\n{}",
+        s.startup
+    );
+    ok(&mf(&s, &owner, &["repo", "create", "br"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/br.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    write_ci(&work, "true");
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/br-1"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "x"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/br-1"]));
+    let o = mf(&s, &owner, &["-R", "br", "ci", "wait", "agent/br-1", "--timeout", "60", "--json"]);
+    assert!(!o.status.success(), "refusing bubblewrap makes the job fail, not pass");
+    let v = json(&o);
+    assert_eq!(v["ci"]["status"], "fail", "{v}");
+    let summary = v["ci"]["jobs"].as_array().unwrap().iter().filter_map(|j| j["summary"].as_str()).collect::<Vec<_>>().join(" ");
+    for want in [
+        "bubblewrap",
+        "bwrap: Creating new namespace failed: Operation not permitted",
+        "sandbox = \"none\"",
+        "as your user",
+        "only for trying mf out with code you trust",
+    ] {
+        assert!(summary.contains(want), "{want:?} in {summary:?} ({v})");
+    }
+    fn has_bwrap_note(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else { return false };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".bwrap-note")) {
+                return true;
+            }
+            if p.is_dir() && has_bwrap_note(&p) {
+                return true;
+            }
+        }
+        false
+    }
+    assert!(!has_bwrap_note(&root), "a failed job leaves no bwrap-note file beside its log");
+    // A working fake bwrap (not sandboxing, but running the job) lets the same server pass it.
+    std::fs::write(
+        &bwrap,
+        "#!/bin/sh\nwork=; script=;\nwhile [ $# -gt 0 ]; do case \"$1\" in --bind) if [ \"$3\" = /work ]; then work=$2; fi; shift 3;; --ro-bind) if [ \"$3\" = /mf/job.sh ]; then script=$2; fi; shift 3;; --setenv) export \"$2=$3\"; shift 3;; *) shift;; esac; done\n[ -n \"$script\" ] || exit 0\ncd \"$work\" || exit 1\nexec bash \"$script\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ok(&mf(&s, &owner, &["-R", "br", "ci", "run", "agent/br-1"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let v = loop {
+        let v = json(&mf(&s, &owner, &["-R", "br", "ci", "status", "agent/br-1", "--json"]));
+        if matches!(v["ci"]["status"].as_str(), Some("pass" | "fail" | "error")) && v["ci"]["sha"] == v["sha"] {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "rerun never finished: {v}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(v["ci"]["status"], "pass", "{v}");
+    // Without bubblewrap at all, a job says which package to install and never runs.
+    std::fs::remove_file(&bwrap).unwrap();
+    std::fs::write(work.join("without-bwrap.txt"), "x").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "without bwrap"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/br-1"]));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let v = loop {
+        let v = json(&mf(&s, &owner, &["-R", "br", "ci", "status", "agent/br-1", "--json"]));
+        if v["ci"]["status"] == "error" && v["ci"]["sha"] == v["sha"] {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "missing bubblewrap never finished: {v}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let summary = v["ci"]["jobs"].as_array().unwrap().iter().filter_map(|j| j["summary"].as_str()).collect::<Vec<_>>().join(" ");
+    for want in ["bubblewrap is not installed", "bubblewrap package", "sandbox = \"none\"", "as your user"] {
+        assert!(summary.contains(want), "{want:?} in {summary:?} ({v})");
+    }
+}
+
+#[test]
+fn a_runner_blocked_by_read_only_or_no_merge_says_it_can_only_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let add = |extra: &str| -> String {
+        let o = Command::new(MF)
+            .args(["token", "add", "--user", "alex", "--role", "agent", "--agent", "runner.host", "--repos", "rr", "--expires", "1d", extra, "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        ok(&o).trim().to_string()
+    };
+    let ro = add("--read-only");
+    let nm = add("--no-merge");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    ok(&mf(&s, &owner, &["repo", "create", "rr"]));
+    for (tok, flag) in [(&ro, "read-only flag"), (&nm, "--no-merge flag")] {
+        let who = ok(&mf(&s, tok, &["whoami"]));
+        let want = format!("runner: its {flag} blocks the runner's calls; may only fetch its repos with git only (no LFS)");
+        assert!(who.lines().any(|l| l == want), "{who}");
+        assert!(!who.contains("run the \"host\" profile's jobs"), "{who}");
+        match ureq::post(&format!("{}/api/ci/runner/claim", s.url)).set("Authorization", &format!("Bearer {tok}")).set("content-type", "application/json").send_string("{}") {
+            Err(ureq::Error::Status(403, _)) => {}
+            Ok(_) => panic!("a blocked runner token claimed a job"),
+            Err(e) => panic!("expected 403 from claim: {e}"),
+        }
+    }
 }
 
 #[test]
@@ -3547,7 +3689,7 @@ fn restart(root: &Path) -> Server {
         assert!(Instant::now() < deadline, "the restarted server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    Server { child, url, sandboxed: false, stderr }
+    Server { child, url, sandboxed: false, stderr, startup: String::new() }
 }
 
 #[test]
@@ -6545,7 +6687,7 @@ fn https_in_front_of_the_plain_listener() {
     let (child, stderr) = spawn_captured(Command::new(MF)
         .args(["serve", "--tls-listen", &format!("127.0.0.1:{tls}"), "--tls-cert"])
         .arg(&cert).arg("--tls-key").arg(&key).arg("--root").arg(&root));
-    let s = Server { child, url: format!("https://localhost:{tls}"), sandboxed: false, stderr };
+    let s = Server { child, url: format!("https://localhost:{tls}"), sandboxed: false, stderr, startup: String::new() };
     let curl = |path: &str| Command::new("curl").args(["-sS", "--max-time", "10", "--cacert"]).arg(&cert).arg(format!("{}{path}", s.url)).output().unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     while !curl("/healthz").status.success() {
@@ -6656,7 +6798,7 @@ fn an_old_data_root_gets_its_mf_toml_once() {
     std::fs::write(root.join("ci.toml"), "sandbox = \"none\"\n[profile.rust]\nenv = { X = \"1\" }\n").unwrap();
     let port = free_port();
     let (child, stderr) = spawn_captured(Command::new(MF).args(["serve", "--listen", &format!("127.0.0.1:{port}"), "--root"]).arg(&root));
-    let s = Server { child, url: format!("http://127.0.0.1:{port}"), sandboxed: false, stderr };
+    let s = Server { child, url: format!("http://127.0.0.1:{port}"), sandboxed: false, stderr, startup: String::new() };
     let deadline = Instant::now() + Duration::from_secs(120);
     while ureq::get(&format!("{}/healthz", s.url)).call().is_err() {
         assert!(Instant::now() < deadline, "server did not start");
@@ -7582,7 +7724,7 @@ fn the_lfs_push_check_reads_the_config_mf_serve_was_given_not_the_data_roots() {
         assert!(Instant::now() < deadline, "server did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let s = Server { child, url, sandboxed: false, stderr };
+    let s = Server { child, url, sandboxed: false, stderr, startup: String::new() };
     assert!(!root.join("mf.toml").exists(), "the data root has no mf.toml, as on wicket");
     ok(&mf(&s, &owner, &["repo", "create", "lc"]));
     let work = tmp.path().join("work");

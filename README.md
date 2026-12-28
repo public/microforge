@@ -145,7 +145,7 @@ mf merge agent/demo-1-first
 For an agent, make a token that can push but not merge:
 `mf token add --agent my-agent --repos demo --push 'agent/*' --no-merge`. To stop the server, run
 `kill %1` in the terminal where you started it. To remove everything, delete `~/.microforge`, `~/mf-demo`
-and the clone.
+and the clone. Cargo's downloaded crates stay in `~/.cargo`, which you'll want to keep if you use Rust otherwise.
 
 ## Where the tests run
 
@@ -160,6 +160,9 @@ both. If mf itself runs in wicket, it can use GitHub's machines too:
 | **wicket's boxes** | many agents, code nobody has read | strong: a fresh box for each job, isolated with gVisor by default | wicket, which isn't public yet |
 | **GitHub's machines** | public projects, more tests at once | strong: a fresh machine for each job, but whoever can read the GitHub repository can read the files | a GitHub repository set up for it; for now, mf itself must also run in wicket |
 | **A machine of your own** | jobs that need a whole machine, or that deploy | none from mf: the job can do what its user can | `mf runner` on the machine, or one that reaches it over ssh |
+
+With `sandbox = "none"` in `[ci]`, mf runs each job as your own user with nothing in between. Use
+it only for trying mf out with code you trust.
 
 For GitHub, mf pushes the files to a throwaway branch, reads the result and deletes the branch. The queue
 and the merge stay in mf.

@@ -1216,6 +1216,12 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 },
             };
             let ci = ci_settings::Settings::load(&root)?; // fail at start on a broken [ci]
+            // Warn only (never stop, never change a setting) when bubblewrap can't run here.
+            if matches!(&ci.sandbox, ci_settings::Sandbox::Bwrap)
+                && let Some(warning) = ci_settings::bwrap_serve_warning(&ci_settings::bwrap_check())
+            {
+                eprintln!("mf serve: warning: {warning}");
+            }
             // CI-signed releases (mf-22u): the key's public half, once, for wicket's trust records.
             if let Some(rc) = release::ReleaseConfig::load(&root)? {
                 release::check_key_hidden(&rc, &ci_settings::Settings::load(&root)?)?;

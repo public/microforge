@@ -73,7 +73,7 @@ fn db(root: &Root) -> Result<rusqlite::Connection, Error> {
 }
 
 fn web(root: &Root) -> Result<WebConfig, Error> {
-    WebConfig::load(root).map_err(Error::Internal)?.ok_or_else(|| Error::NotFound("no passkeys here: mf.toml has no [web]".into()))
+    WebConfig::load(root).map_err(Error::Internal)?.ok_or_else(|| Error::NotFound("no passkeys here: mf.toml has no [web]; add [web] with origin and rp_id to use passkeys and passkey approvals (docs/manual.md, Passkeys)".into()))
 }
 
 pub(crate) fn random_hex(n: usize) -> String {
@@ -237,7 +237,7 @@ pub fn ask_until(root: &Root, user: &str, asked_by: &str, action: &str, expires:
     }
     let c = db(root)?;
     if credentials(&c, user)?.is_empty() {
-        return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first (mf passkey enrol)") })));
+        return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first with mf passkey enrol") })));
     }
     let id = random_hex(16);
     let nonce: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -279,7 +279,7 @@ pub fn approval_for(root: &Root, user: &str, asked_by: &str, action: &str) -> Re
         return Err(Error::BadRequest("action: what is to be approved, at most 2000 characters".into()));
     }
     if credentials(&c, user)?.is_empty() {
-        return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first (mf passkey enrol)") })));
+        return Err(Error::Refused(json!({ "error": format!("{user} has no passkey to approve with: enrol one first with mf passkey enrol") })));
     }
     // An older mf signs with the row's nonce; a signing here replaces it with its own.
     let nonce: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -886,6 +886,19 @@ mod person_tests {
 
     fn who(role: Role, agent: Option<&str>) -> Principal {
         Principal { user: "alex".into(), role, agent: agent.map(String::from), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+    }
+
+    #[test]
+    fn passkey_asks_say_what_to_configure_or_enrol() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Root::new(tmp.path());
+        root.ensure().unwrap();
+        std::fs::write(&root.config, "").unwrap();
+        let e = format!("{}", ask(&root, "alex", "mf", "approve this").unwrap_err());
+        assert!(e.contains("no [web]") && e.contains("origin") && e.contains("rp_id") && e.contains("docs/manual.md"), "{e}");
+        std::fs::write(&root.config, "[web]\norigin = \"http://localhost:1234\"\nrp_id = \"localhost\"\n").unwrap();
+        let e = format!("{}", ask(&root, "alex", "mf", "approve this").unwrap_err());
+        assert!(e.contains("alex has no passkey to approve with") && e.contains("mf passkey enrol"), "{e}");
     }
 
     #[test]

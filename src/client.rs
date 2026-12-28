@@ -426,17 +426,96 @@ mod tests {
         let (_d, root, owner) = root_with_owner();
         let agent = root.add_token("alex", Role::Agent, &NewToken::default()).unwrap();
         let url = crate::server::serve_here(Forge::new(root));
-        // Every token may do everything (mf-8n4); whoami names who it acts as.
+        // whoami names who it acts as and describes the limits its fields show.
         let a = whoami_text(&as_token(&url, &agent).whoami_json().unwrap());
         assert_eq!(a.lines().next(), Some("alex"), "{a}");
-        assert!(a.contains("merge on green CI"), "{a}");
+        assert!(a.contains("with the right grants") && a.contains("merge on green CI"), "{a}");
         let o = whoami_text(&as_token(&url, &owner).whoami_json().unwrap());
         assert_eq!(o.lines().next(), Some("alex"), "{o}");
+        assert!(o.contains("server: person's own owner token with admin on *"), "{o}");
         let v = as_token(&url, &agent).whoami_json().unwrap();
         assert_eq!((v["user"].as_str(), v["role"].as_str()), (Some("alex"), Some("agent")));
         // Only a named agent's token expires by default (mf-8n4); this one names none.
         assert!(v.get("expires").is_none_or(|e| e.is_null()) && v.get("repos").is_none(), "no expiry, every repo: {v}");
         assert!(as_token(&url, "mf_wrong").whoami_json().is_err(), "whoami with a bad token");
+    }
+
+    #[test]
+    fn whoami_text_says_what_this_token_may_do() {
+        use serde_json::json;
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // A developer's token: its push patterns, review work, limits and none of the other writes.
+        let dev = whoami_text(&json!({
+            "user": "alex", "agent": "dev1", "role": "agent",
+            "repos": ["demo"], "push": ["agent/*"], "no_merge": true,
+            "expires": future
+        }));
+        assert_eq!(dev.lines().next(), Some("dev1 for alex"), "{dev}");
+        assert!(dev.lines().any(|l| l == "push: may push only branches matching agent/* (grants can narrow)"), "{dev}");
+        assert!(dev.lines().any(|l| l.starts_with("review: with the right grants, run CI, ask for review")), "{dev}");
+        assert!(dev.lines().any(|l| l.starts_with("limits: may not approve, merge")), "{dev}");
+        assert!(dev.lines().any(|l| l.starts_with("other writes: none")), "{dev}");
+        assert!(dev.contains("repos: only the repos demo"), "{dev}");
+        assert!(dev.contains(&format!("expires in 2h ({future})")), "{dev}");
+        assert!(!dev.contains("may push any branch") && !dev.contains("merge on green CI") && !dev.contains("own its branch"), "{dev}");
+
+        // A read-only or reader token reads and fetches, nothing more.
+        for v in [json!({"user": "alex", "role": "reader"}), json!({"user": "alex", "role": "agent", "read_only": true})] {
+            let t = whoami_text(&v);
+            assert!(t.lines().any(|l| l.starts_with("read-only: may only read and fetch")), "{t}");
+            assert!(!t.contains("may push") && !t.contains("merge on green CI") && !t.contains("create repos"), "{t}");
+        }
+
+        // A runner token runs its profile's jobs and git-fetches its repos, never LFS.
+        let runner = whoami_text(&json!({"user": "alex", "agent": "runner.ci", "role": "agent"}));
+        assert!(runner.lines().any(|l| l == "runner: may only run the \"ci\" profile's jobs and fetch its repos with git only (no LFS)"), "{runner}");
+        assert!(!runner.contains("may push") && !runner.contains("merge on green CI"), "{runner}");
+        // A runner also --read-only or --no-merge can't make the runner's calls: fetch only.
+        for (flag, text) in [("read-only", "read-only flag"), ("no-merge", "--no-merge flag")] {
+            let mut v = json!({"user": "alex", "agent": "runner.ci", "role": "agent", "repos": ["rr"]});
+            v[flag.replace('-', "_")] = json!(true);
+            let t = whoami_text(&v);
+            assert!(t.lines().any(|l| l == format!("runner: its {text} blocks the runner's calls; may only fetch its repos with git only (no LFS)")), "{t}");
+            assert!(!t.contains("run the \"ci\" profile's jobs"), "{t}");
+            assert!(!t.contains("may push") && !t.contains("merge on green CI"), "{t}");
+        }
+
+        // A push limit without --no-merge keeps review, merge and repo writes with grants.
+        let restricted = whoami_text(&json!({"user": "alex", "role": "agent", "push": ["agent/*"]}));
+        assert!(restricted.lines().any(|l| l == "push: may push only branches matching agent/* (grants can narrow)"), "{restricted}");
+        assert!(!restricted.contains("may push any branch"), "{restricted}");
+        assert!(restricted.lines().any(|l| l == "review and merge: with the right grants, review, approve and merge on green CI"), "{restricted}");
+        assert!(restricted.lines().any(|l| l == "other writes: with the right grants, API tags, package uploads, create repos with maintain on *"), "{restricted}");
+        assert!(restricted.lines().any(|l| l == "tags: protected API tags (v* by default) need a person's own owner token"), "{restricted}");
+        assert!(!restricted.lines().any(|l| l.starts_with("server:")));
+        // Limited to some repos, it does not claim it can create repos.
+        let scoped = whoami_text(&json!({"user": "alex", "role": "agent", "repos": ["demo"]}));
+        assert!(scoped.contains("repos: only the repos demo") && !scoped.contains("create repos"), "{scoped}");
+
+        // An owner's own token has owner-only server actions with the right grant; an owner-role
+        // token naming an agent says only what it cannot do on the server.
+        let owner = whoami_text(&json!({"user": "alex", "role": "owner"}));
+        assert!(owner.lines().any(|l| l == "server: person's own owner token with admin on *: passkeys, identities, CI drain, revoke other tokens"), "{owner}");
+        assert!(!owner.contains("administer"), "{owner}");
+        let owner_agent = whoami_text(&json!({"user": "alex", "agent": "dev1", "role": "owner"}));
+        assert!(owner_agent.lines().any(|l| l == "server: cannot enrol or delete passkeys, change identities, set the CI drain or revoke other tokens"), "{owner_agent}");
+        assert!(!owner_agent.contains("administer") && !owner_agent.contains("owner-only") && !owner_agent.contains("list passkeys"), "{owner_agent}");
+
+        // Extra read-only repos, expiry forms, and a server that sends fewer fields: say less, never guess.
+        let read = whoami_text(&json!({"user": "alex", "role": "agent", "repos": ["demo"], "read_repos": ["other", "*"]}));
+        assert!(read.contains("repos: only the repos demo") && read.contains("may also read every repo"), "{read}");
+        assert_eq!(super::reviews::time_left_words(3599), "1h");
+        assert_eq!(super::reviews::time_left_words(7199), "2h");
+        assert_eq!(super::reviews::time_left_words(86399), "1d");
+        let past = whoami_text(&json!({"user": "alex", "role": "agent", "expires": "2000-01-01T00:00:00Z"}));
+        assert_eq!(past.lines().last(), Some("expired"), "{past}");
+        let bad = whoami_text(&json!({"user": "alex", "role": "agent", "expires": "whenever"}));
+        assert_eq!(bad.lines().last(), Some("expires whenever"), "{bad}");
+        let bare = whoami_text(&json!({"user": "me"}));
+        assert_eq!(bare, "me\nits role and grants decide what it may do", "{bare}");
+        assert!(!bare.contains("may push") && !bare.contains("merge") && !bare.contains("create repos") && !bare.contains("tag"), "{bare}");
+        let no_role = whoami_text(&json!({"user": "me", "push": ["agent/*"], "repos": ["demo"]}));
+        assert_eq!(no_role, "me\nits role and grants decide what it may do\nrepos: only the repos demo", "{no_role}");
     }
 
     #[test]

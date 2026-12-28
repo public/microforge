@@ -531,7 +531,7 @@ impl Run {
         };
         let log = log_file(&self.logs, run, Some(&pj.id));
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge: &self.forge, job, run, pj, log: &log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, Err(anyhow::anyhow!("{}", ci_spawn::STOPPED)));
+        let verdict = judge_job(&JobEnd { forge: &self.forge, job, run, pj, log: &log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, Err(anyhow::anyhow!("{}", ci_spawn::STOPPED)), None);
         self.job_ended(i, verdict, queued_at, None);
     }
 
@@ -898,11 +898,11 @@ impl Run {
             }
             Some(_) => None,
         };
-        let outcome = match (&adopted, &profile.runner) {
-            _ if on_github.is_some() => on_github.expect("checked just above"),
+        let outcome: Result<(Outcome, Option<String>)> = match (&adopted, &profile.runner) {
+            _ if on_github.is_some() => on_github.expect("checked just above").map(|o| (o, None)),
             // A spawn sandbox's adopted box went to the ticker above.
             (Some(_), _) => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
-            (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout),
+            (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout).map(|o| (o, None)),
             (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || {
                 // On a spawn sandbox its checkout is made once it is among the line's first jobs, so
                 // a flood of waiting runs holds nothing on disk (mf-8o9.3).
@@ -944,8 +944,12 @@ impl Run {
             Some(b) => chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339()),
             None => take_box_started(&job.repo, run, &pj.id),
         };
+        let (outcome, bwrap_hint) = match outcome {
+            Ok((outcome, hint)) => (Ok(outcome), hint),
+            Err(e) => (Err(e), None),
+        };
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, bwrap_hint);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(line_slot);
         drop(thread_slot);
@@ -974,7 +978,7 @@ impl Run {
         // When its box started running, under the old server.
         let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
         // Forget the row before writing the verdict: if mf dies between the two, the note still
         // says running with no row, so the next restart queues the commit again (the job repeats;
         // it is never lost, and no pass exists without the note's own verdict).
@@ -1002,7 +1006,7 @@ impl Run {
         drop(kept);
         let box_started = take_box_started(&job.repo, run, &pj.id);
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
         self.job_ended(i, verdict, jt, box_started);

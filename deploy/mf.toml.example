@@ -19,6 +19,14 @@ listen = "127.0.0.1:8470"
 #                        # closed at once. Clients behind one proxy share an address, so this mostly bounds bursts:
 #                        # header_timeout_s is what closes a stalled connection
 
+# [web]: mf's pages and passkeys (mf-ys9.1): origin is the URL mf's pages are served at
+# (https://, or http://localhost to try it out), rp_id is its host. The values below work with
+# the [serve] listen = "127.0.0.1:8470" above. Without this section there are no passkeys or passkey
+# approvals; with it, a person enrols one with `mf passkey enrol`.
+# [web]
+# origin = "http://localhost:8470"
+# rp_id = "localhost"
+
 # GitHub test jobs and main push (mf-200p, mf-ym0a): which mf repo may use which GitHub repo is in
 # `github.toml` beside this file (`[repos]` with `"<mf repo>" = "owner/name"`), not here. The list
 # is read at every use; a repo not listed there sends nothing to GitHub.
@@ -32,43 +40,30 @@ timeout_s = 1800
 # jobs with no `needs` between them run side by side; a job starts once all it
 # needs has passed.
 jobs = 4
-sandbox = "bwrap"                   # bwrap, wicket, spawn, off, or none (tests only)
+sandbox = "bwrap"                   # bwrap, wicket, spawn, off, or none (none: tests run as your user, only for trying mf out with code you trust)
 
 # Every job gets these, plus CI=1 and MF_SHA, MF_REF, MF_JOB, MF_BASE, MF_WORK from mf.
 [ci.env]
 PATH = "/usr/local/bin:/usr/bin:/bin"
 HOME = "/tmp"
 
-# runs-on: rust: the stable toolchain and the host's crate cache, read-only.
-# CARGO_HOME is the job's writable /tmp, with the registry mounted inside it.
-[ci.profile.rust]
-ro_binds = [
-  "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu",
-  "/home/alexs/.cargo/registry:/tmp/cargo/registry",
-]
-env = { PATH = "/home/alexs/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo" }
+# runs-on: rust: an example named profile. ro_binds are host paths made read-only in the job
+# (host:inside, or just a path mapped as it is); overlays are copied writable; env adds to
+# [ci.env] for this profile's jobs. Bind only paths this server has:
+# [ci.profile.rust]
+# ro_binds = [
+#   "/opt/rust/toolchain",
+#   "/opt/cargo/registry:/tmp/cargo/registry",
+# ]
+# env = { PATH = "/opt/rust/toolchain/bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo" }
 
-# runs-on: wicket: the toolchain wicket's rust-toolchain.toml pins (1.99.1, with
-# clippy and rustfmt), cargo-deny, the crate cache and cargo-deny's advisory
-# database, all read-only; cargo kept offline. Node (wicket's pinned 26.13.1,
-# sha256 from its CI config) and an npm cache filled from
-# web/session/package-lock.json (npm ci --ignore-scripts), for the console's
-# session view; npm kept offline. Refill the cache when the lockfile changes.
-[ci.profile.wicket]
-timeout_s = 5400
-ro_binds = [
-  "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu",
-  "/home/alexs/.cargo/registry:/tmp/cargo/registry",
-  "/home/alexs/.cargo/bin:/opt/cargo-bin",
-  "/home/alexs/.local/share/microforge/node-v26.13.1:/opt/node",
-]
-# cargo-deny locks its advisory database, and npm writes to its cache: each job
-# gets writable copies.
-overlays = [
-  "/home/alexs/.cargo/advisory-dbs:/tmp/cargo/advisory-dbs",
-  "/home/alexs/.cache/microforge/npm:/tmp/npm-cache",
-]
-env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin:/opt/cargo-bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin", CARGO_HOME = "/tmp/cargo", CARGO_NET_OFFLINE = "true", npm_config_cache = "/tmp/npm-cache", npm_config_offline = "true", npm_config_update_notifier = "false" }
+# runs-on: node: another named profile, with a shorter timeout and its own image and limits
+# (image, memory and cpus are for sandbox = "wicket" or "spawn"):
+# [ci.profile.node]
+# timeout_s = 600
+# image = "registry.example.com/ci-node@sha256:..."
+# memory = "2g"
+# cpus = 2
 
 # In wicket boxes instead (mf-7b2.3): each job in a one-job program box with no
 # reach, run by `wicket run` (mf's user in wicket-operators). Host paths can't
@@ -98,32 +93,23 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # feed_port = 8471                              # never mf's own port
 # start_timeout_s = 300                         # a job's box must fetch its payload within this
 # [ci.profile.rust]
-# image = "microforge/ci-rust@sha256:..."
+# image = "registry.example.com/ci-rust@sha256:..."
 #
 # What each job box reserves of its node's vCPUs (mf-v3lw), beside its `cpus` limit: fixed numbers
 # per repo and job id. A job with none reserves its whole `cpus` limit; a value is held to 0.25 (the
 # zone's floor) at least and its limit at most. `cpu_reserve = false` (under [ci]) asks for none:
 # wicket then reserves each box's whole `cpus` limit, as before.
 # cpu_reserve = true
-# [ci.cpus_reserve.microforge]
+# [ci.cpus_reserve.example]
 # "ci/test" = 3                # job ids are workflow stem/job
 # "build/build" = 2.5
-# [ci.cpus_reserve.wicket]
-# "tests/tests" = 3.5
-# "tests/clippy" = 3
-# "ci/clippy" = 2.75
-# "ci/checks" = 1.5
-# "build/build" = 3.25
-# [ci.cpus_reserve.footprint]
-# "ci/test" = 3
-# "build/build" = 1.5
 
 # [wake]: who hears of mf's own trouble, where no branch is there to say who: a backup that
 # failed, or none that has worked for a day (mf-5y9). Actors, each reached at its linked wicket
-# identity (`mf identity add alex wicket spiffe://…/a/alex`).
+# identity (`mf identity add you wicket spiffe://…/a/you`).
 #
 # [wake]
-# owners = ["alex"]
+# owners = ["you"]
 # gateway = "http://wicket.internal:8081/mcp"   # only when mf doesn't run in a wicket box: in one,
 #                                              # [ci.spawn]'s gateway sends them
 # follow_up_s = 3600                           # how long a red main waits for an owner before mf asks again
@@ -140,7 +126,7 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # refs = "mf", ci = "mf", reviews = "mf", changes = "mf", approvals = "mf-passkey".
 # mf lists the checks an adapter can't keep; it refuses an approvals adapter that gives no proof
 # while main has human-only paths unless click_is_enough = true says a click is enough.
-# [repo.wicket]
+# [repo.example]
 # refs = "mf"
 # ci = "mf"
 # reviews = "mf"
@@ -155,7 +141,7 @@ env = { PATH = "/home/alexs/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/b
 # Branches/tags are never force-pushed; refs/mf/* and refs/notes/* are. Each push is killed after
 # timeout_seconds (default 300). See docs/manual.md, "Mirroring to external git remotes".
 # [[mirror]]
-# repo = "microforge"
+# repo = "example"
 # url = "https://example.com/owner/mirror.git"
 # refs = ["main", "tags"]          # or "branches", "notes", "audit", "dolt", "refs/heads/x", ...
 # every_minutes = 15

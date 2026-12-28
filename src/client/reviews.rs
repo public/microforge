@@ -230,20 +230,109 @@ impl Client {
     }
 }
 
-/// `mf whoami`'s text: whom the token acts as, what it may do, and its limits.
+/// `mf whoami`'s text: whom the token acts as, what it may do, and its limits. The fields the
+/// server sends are the limits (mf-ufy.3, mf-hz1.1, mf-gah.1): an absent one means its default in
+/// config::Principal, and without a role it only says its role and grants decide, rather than
+/// guessing what an older server left out. Grants can narrow or widen what the flags allow, so
+/// the role's actions are said with the right grants.
 pub(super) fn whoami_text(v: &Value) -> String {
-    let may = "may push any branch but main, review, merge on green CI, tag, publish and create repos";
     let who = match v["agent"].as_str() {
         Some(a) => format!("{a} for {}", v["user"].as_str().unwrap_or("?")),
         None => v["user"].as_str().unwrap_or("?").to_string(),
     };
-    let mut s = format!("{who}\n{may}");
+    let role = v["role"].as_str();
+    let read_only = v["read_only"].as_bool().unwrap_or(false) || role == Some("reader");
+    let no_merge = v["no_merge"].as_bool().unwrap_or(false);
+    let push: Option<Vec<&str>> = v["push"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect());
+    let runner = v["agent"].as_str().and_then(|a| a.strip_prefix("runner.")).filter(|p| !p.is_empty());
+    let push_line = || match push.as_deref() {
+        None => "push: may push any branch but main (grants can narrow)".to_string(),
+        Some([]) => "push: may not push any branch".to_string(),
+        Some(ps) => format!("push: may push only branches matching {} (grants can narrow)", ps.join(", ")),
+    };
+    let mut lines = vec![who];
+    if let Some(profile) = runner {
+        if read_only || no_merge {
+            let flag = match (read_only, no_merge) {
+                (true, true) => "read-only and --no-merge flags",
+                (true, false) => "read-only flag",
+                _ => "--no-merge flag",
+            };
+            lines.push(format!("runner: its {flag} blocks the runner's calls; may only fetch its repos with git only (no LFS)"));
+        } else {
+            lines.push(format!("runner: may only run the \"{profile}\" profile's jobs and fetch its repos with git only (no LFS)"));
+        }
+    } else if read_only {
+        lines.push("read-only: may only read and fetch; cannot push, review, merge, tag, publish or change anything".to_string());
+    } else if no_merge {
+        lines.push(push_line());
+        lines.push("review: with the right grants, run CI, ask for review and open, reply to or address threads".to_string());
+        lines.push("limits: may not approve, merge, queue a merge or manage tokens".to_string());
+        lines.push("other writes: none (no API tags, package uploads or new repos)".to_string());
+    } else {
+        match role {
+            Some("owner") | Some("agent") => {
+                lines.push(push_line());
+                lines.push("review and merge: with the right grants, review, approve and merge on green CI".to_string());
+                // `--repos` limits which repos the token may use; creating a new repo needs maintain
+                // on `*` and the token's own repo list to cover it, so say so only when unrestricted.
+                let create = if v.get("repos").is_none() { ", create repos with maintain on *" } else { "" };
+                lines.push(format!("other writes: with the right grants, API tags, package uploads{create}"));
+                lines.push("tags: protected API tags (v* by default) need a person's own owner token".to_string());
+                if role == Some("owner") {
+                    if v["agent"].as_str().is_none() {
+                        lines.push("server: person's own owner token with admin on *: passkeys, identities, CI drain, revoke other tokens".to_string());
+                    } else {
+                        lines.push("server: cannot enrol or delete passkeys, change identities, set the CI drain or revoke other tokens".to_string());
+                    }
+                }
+            }
+            _ => lines.push("its role and grants decide what it may do".to_string()),
+        }
+    }
     if let Some(r) = v["repos"].as_array() {
         let names: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
-        s.push_str(&format!("\nonly the repos {}", names.join(", ")));
+        if names.is_empty() {
+            lines.push("repos: none".to_string());
+        } else {
+            lines.push(format!("repos: only the repos {}", names.join(", ")));
+        }
+    }
+    if let Some(r) = v["read_repos"].as_array() {
+        let names: Vec<&str> = r.iter().filter_map(Value::as_str).collect();
+        if names.contains(&"*") {
+            lines.push("may also read every repo".to_string());
+        } else if !names.is_empty() {
+            lines.push(format!("may also read the repos {}", names.join(", ")));
+        }
     }
     if let Some(e) = v["expires"].as_str() {
-        s.push_str(&format!("\nexpires {e}"));
+        lines.push(expiry_line(e));
     }
-    s
+    lines.join("\n")
+}
+
+/// How long is left, in one short rounded-up unit: days, hours, minutes or seconds.
+pub(super) fn time_left_words(secs: i64) -> String {
+    let secs = secs.max(1);
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let minutes = (secs + 59) / 60;
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = (secs + 3599) / 3600;
+    if hours < 24 { format!("{hours}h") } else { format!("{}d", (secs + 86399) / 86400) }
+}
+
+/// `expires in 2h (2026-12-28T15:09:20Z)`, the raw value when it can't be read, or `expired`.
+fn expiry_line(e: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(e) {
+        Ok(t) => {
+            let left = (t.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+            if left <= 0 { "expired".to_string() } else { format!("expires in {} ({e})", time_left_words(left)) }
+        }
+        Err(_) => format!("expires {e}"),
+    }
 }

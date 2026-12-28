@@ -2009,6 +2009,26 @@ fn out_note(log_path: &Path) -> PathBuf {
     log_path.with_extension("out-note")
 }
 
+/// Say in the log why bubblewrap may have failed this job, only when the check after its failure
+/// is sure it can't make a sandbox here; returns the hint for the summary, in memory only (a file
+/// beside the log would outlive an interrupted job's reused log path and poison a later failure).
+fn note_bwrap_failed(log_path: &Path) -> Option<String> {
+    let check = crate::ci_settings::bwrap_check();
+    let hint = crate::ci_settings::bwrap_failed_hint(&check)?;
+    append_log_best_effort(log_path, &format!("\nmicroforge: {hint}\n"));
+    Some(hint)
+}
+
+fn sandbox_start_context(sandbox: &Sandbox) -> &'static str {
+    match sandbox {
+        Sandbox::Bwrap => "starting the job with bubblewrap",
+        Sandbox::Wicket(_) => "starting the job's box (is wicket installed, and mf's user a wicket operator?)",
+        Sandbox::None => "starting the job with bash (sandbox = \"none\")",
+        Sandbox::Off => "starting the job (CI is off on this server)",
+        Sandbox::Spawn(_) => "starting the job's box through the wicket gateway",
+    }
+}
+
 /// Say in the job's log what came of its $MF_OUT; when nothing was kept, in its summary too.
 pub(crate) fn log_out(log_path: &Path, kept: Result<OutKept>) {
     let nothing = matches!(kept, Ok(OutKept::Dropped(_) | OutKept::Hollow | OutKept::NotSent) | Err(_));
@@ -2945,7 +2965,7 @@ fn junit_time_s(text: &str) -> Option<f64> {
 /// outcome means for its note. Its outcome becomes a status and summary (its steps, annotations,
 /// flaky and quarantined tests, a merge queue run's stop), with what that records in mf's store and
 /// says in the job's log along the way. No note is written here: the caller records the verdict.
-fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
+fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -> JobVerdict {
     let JobEnd { forge, job, run, pj, log, timeout, repo, queue_run, stop, stopped_summary } = *e;
     // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
     // so, and the note keeps it for the queue to test the candidate again.
@@ -3142,6 +3162,11 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>) -> JobVerdict {
     };
     if let Some(why) = &conversion_refused_short {
         summary = format!("{summary}; not converted to pass: {why}");
+    }
+    if let Some(note) = bwrap_hint
+        && matches!(status, "fail" | "error")
+    {
+        summary = format!("{summary}; {note}");
     }
     // Keep the last passing main run's test total for this job (never a converted
     // pass), so a truncated report can't silently convert failures (mf-wqy.2 review).
@@ -3503,7 +3528,7 @@ fn checkout_git() -> Command {
 /// `park`: on a spawn sandbox, the job's box waits for its turn with no thread (mf-8o9.3.2): once
 /// its payload is packed, `execute` takes `park` (leaving None), parks the box in the line and
 /// returns at once; `park` then gets the box's end, and the Outcome returned means nothing.
-fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration, park: &mut Option<ParkThen>) -> Result<Outcome> {
+fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, profile: &Profile, timeout: Duration, park: &mut Option<ParkThen>) -> Result<(Outcome, Option<String>)> {
     std::fs::create_dir_all(ctx.work)?;
     let tmp = tempfile::Builder::new().prefix(&work_prefix(me())).tempdir_in(ctx.work)?;
     // A box's /workspace is a copy of `box/`: its checkout, script and prelude, nothing else.
@@ -3661,7 +3686,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         if let (true, Some(f)) = (profile.fetch, &r.fetch)
             && let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, ctx.run, log_path, &ctx.forge.root.dir)?
         {
-            return Ok(failed);
+            return Ok((failed, None));
         }
         // It reserves its job's recent mean memory, at most its limit (mf-a0a); none yet, its limit.
         let memory_reserve = match crate::store::open(&ctx.forge.root.dir) {
@@ -3697,12 +3722,12 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
             let result = publish.map(|_| sent.clone());
             let kept = SpawnKept { _tmp: tmp, sent, out_tar: out_tar.clone() };
             ci_spawn::run_parked(r, feed, &child, &boxdir, log_path, timeout, result.as_deref(), Some(&out_tar), &ctx.forge.root.dir, Box::new(move |end, slot| then(end, kept, slot)));
-            return Ok(Outcome::Exited(0));
+            return Ok((Outcome::Exited(0), None));
         }
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
         // a real exit code is the job's own failure, and is reported as it is.
         let end = ci_spawn::run_retrying(r, feed, &child, &boxdir, log_path, timeout, publish.map(|_| sent.as_path()), Some(&out_tar), &ctx.forge.root.dir, |e, _| ci_spawn::job_infrastructure(e))?;
-        return spawn_box_result(ctx, job, log_path, timeout, publish, publish.map(|_| sent.as_path()), Some(&out_tar), end);
+        return spawn_box_result(ctx, job, log_path, timeout, publish, publish.map(|_| sent.as_path()), Some(&out_tar), end).map(|outcome| (outcome, None));
     }
     // $MF_OUT (mf-pvx.1): beside the checkout, not in it. A wicket run's files stay in its box,
     // so that sandbox gets none.
@@ -3766,17 +3791,25 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     };
     cmd.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     let boxed = matches!(sandbox, Sandbox::Wicket(_));
-    let what = match boxed {
-        true => "starting the job's box (is wicket installed, and mf's user a wicket operator?)",
-        false => "starting the job (is bubblewrap installed?)",
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if matches!(sandbox, Sandbox::Bwrap)
+                && e.kind() == std::io::ErrorKind::NotFound
+                && let Some(text) = crate::ci_settings::bwrap_job_error(&crate::ci_settings::BwrapCheck::Missing)
+            {
+                bail!("{text}");
+            }
+            return Err(anyhow::Error::new(e).context(sandbox_start_context(sandbox)));
+        }
     };
-    let mut child = cmd.spawn().context(what)?;
     box_started_now();
     // A box stops itself at its zone's timeout; mf waits a little longer for it.
     let deadline = Instant::now() + timeout + if boxed { BOX_GRACE } else { Duration::ZERO };
     loop {
         if let Some(st) = child.try_wait()? {
             let code = st.code().unwrap_or(-1);
+            let bwrap_hint = if matches!(sandbox, Sandbox::Bwrap) && code != 0 { note_bwrap_failed(log_path) } else { None };
             let outcome = match (boxed, code) {
                 (true, 0) => Outcome::Exited(0),
                 (true, c) => Outcome::BoxFailed(c),
@@ -3791,7 +3824,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 }
                 publish_or_hold(ctx, job, p, &work, log_path)?;
             }
-            return Ok(outcome);
+            return Ok((outcome, bwrap_hint));
         }
         // Its run was stopped (mf-b5a): a decided or unneeded run's job ends here, not at its timeout.
         if ci_spawn::run_stopped() {
@@ -3799,14 +3832,14 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
                 true => stop(&mut child),
                 false => terminate_child(&mut child),
             }
-            return Ok(Outcome::BoxFailed(-1));
+            return Ok((Outcome::BoxFailed(-1), None));
         }
         if Instant::now() >= deadline {
             match boxed {
                 true => stop(&mut child),
                 false => terminate_child(&mut child),
             }
-            return Ok(Outcome::TimedOut);
+            return Ok((Outcome::TimedOut, None));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -3828,6 +3861,15 @@ mod tests {
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
         assert!(ident(checkout_git()).starts_with("microforge <mf@localhost> "), "{}", ident(checkout_git()));
+    }
+
+    #[test]
+    fn a_spawn_error_names_the_sandbox_that_was_started() {
+        let none = sandbox_start_context(&Sandbox::None);
+        assert!(none.contains("bash") && none.contains("sandbox = \"none\"") && !none.contains("wicket"), "{none}");
+        let wicket = sandbox_start_context(&Sandbox::Wicket(crate::ci_settings::WicketRunner { bin: "w".into(), node: None }));
+        assert!(wicket.contains("wicket installed") && wicket.contains("wicket operator"), "{wicket}");
+        assert_eq!(sandbox_start_context(&Sandbox::Bwrap), "starting the job with bubblewrap");
     }
 
     #[test]
@@ -9824,7 +9866,7 @@ test -z "$(git ls-remote origin)"
         let stopped = || "stopped: its merge queue run had already failed".to_string();
         let end = |queue_run: bool| JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, queue_run, stop: &stop, stopped_summary: &stopped };
         let verdict = |queue_run: bool, o: Result<Outcome>| {
-            let v = judge_job(&end(queue_run), o);
+            let v = judge_job(&end(queue_run), o, None);
             (v.status, v.summary, v.mf_setup)
         };
         assert_eq!(verdict(false, Ok(Outcome::Exited(0))), ("pass", "exit 0".to_string(), false));
@@ -9847,6 +9889,34 @@ test -z "$(git ls-remote origin)"
         let (st, sum, _) = verdict(true, Ok(Outcome::Exited(1)));
         assert_eq!((st, sum.as_str()), ("skipped", "stopped: its merge queue run had already failed"));
         assert_eq!(verdict(true, Ok(Outcome::Exited(0))).0, "pass", "a job that passed is no stopped one");
+    }
+
+    #[test]
+    fn a_stale_bwrap_note_file_changes_no_summary_and_the_hint_rides_with_the_outcome() {
+        let f = crate::testfx::fx();
+        let t = tempfile::tempdir().unwrap();
+        let log = t.path().join("job.log");
+        std::fs::write(&log, "").unwrap();
+        // A file left by an earlier try beside the same log path is not read at all.
+        let stale = "bubblewrap is installed but can't make a sandbox here (stale): check";
+        std::fs::write(log.with_extension("bwrap-note"), stale).unwrap();
+        let sha = f.commit("agent/mf-qxyn-bwrap", Some("main"), "x");
+        let run_job = Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-qxyn-bwrap".into(), sha, pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        let pj = job("ci/test");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stopped = || "stopped".to_string();
+        let end = JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, queue_run: false, stop: &stop, stopped_summary: &stopped };
+        let v = judge_job(&end, Ok(Outcome::Exited(1)), None);
+        assert_eq!((v.status, v.summary.as_str()), ("fail", "exit 1"), "the stale file changes nothing");
+        // The hint comes with this job's outcome, in memory, and never changes its status.
+        let hint = "bubblewrap is installed but can't make a sandbox here (bwrap: refused): check";
+        let v = judge_job(&end, Ok(Outcome::Exited(1)), Some(hint.to_string()));
+        assert_eq!(v.status, "fail");
+        assert_eq!(v.summary, format!("exit 1; {hint}"));
+        let v = judge_job(&end, Ok(Outcome::Exited(0)), Some(hint.to_string()));
+        assert_eq!((v.status, v.summary.as_str()), ("pass", "exit 0"), "a pass stays a pass");
+        let v = judge_job(&end, Ok(Outcome::Exited(1)), None);
+        assert_eq!((v.status, v.summary.as_str()), ("fail", "exit 1"), "no hint, no bubblewrap text");
     }
 
     #[test]

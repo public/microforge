@@ -783,7 +783,7 @@ pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str
     let (signed, digest) = match (crate::policy::protected_digest(repo_dir, main.as_deref(), sha, paths), protected_digest(repo_dir, main.as_deref(), sha, paths)) {
         (Ok(s), Some(d)) => (s, d),
         (signed, _) => {
-            eprintln!("mf queue: {repo}: asking {user} for a passkey approval of {full}: its protected change can't be read: {:?}", signed.err());
+            eprintln!("mf queue: {repo}: asking {user} for a passkey approval of {full}: its protected change can't be read: {}", signed.err().map(|e| format!("{e:#}")).unwrap_or_default());
             return String::new();
         }
     };
@@ -818,7 +818,7 @@ pub(crate) fn ask_passkey(forge: &Forge, repo_dir: &Path, repo: &str, full: &str
             ask.url
         }
         Err(e) => {
-            eprintln!("mf queue: {repo}: asking {user} for a passkey approval of {full}: {e:?}");
+            crate::merge_asks::say_once(format!("mf queue: {repo}: can't ask {user} for a passkey approval of {full}: {e}"));
             String::new()
         }
     };

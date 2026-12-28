@@ -1512,7 +1512,9 @@ endpoint.
 ## The bubblewrap sandbox
 
 The bubblewrap CI sandbox runs as your own user and still sees `/etc`, so it isn't
-strong isolation (`sandbox = "wicket"` is).
+strong isolation (`sandbox = "wicket"` is). With `sandbox = "none"` in `[ci]`, mf runs each job as
+your own user with nothing in between (no bubblewrap, no network or home isolation). Use it only
+for trying mf out with code you trust.
 
 ## Notifications
 

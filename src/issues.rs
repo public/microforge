@@ -149,6 +149,22 @@ fn configured_url(root: &Root) -> Option<String> {
     v.get("url").and_then(|u| u.as_str()).map(|u| u.trim_end_matches('/').to_string())
 }
 
+/// Whether Beads is in use, from the server's settings only: a configured `[beads] url` (a
+/// shared bd serve, or tests), or `[ci.spawn] gateway` (mf runs as a wicket program, so a repo
+/// can link its bd). A plain install with neither gets no Beads traffic and no log lines about
+/// it. Settings that can't be read count as in use, as mf behaved before.
+pub(crate) fn beads_in_use(root: &Root) -> bool {
+    match crate::config::serve::optional_section(&root.config, "beads") {
+        Ok(Some(v)) if v.get("url").is_some() => return true,
+        Err(_) => return true,
+        _ => {}
+    }
+    match crate::ci_settings::Settings::load(root) {
+        Ok(s) => matches!(s.sandbox, crate::ci_settings::Sandbox::Spawn(_)),
+        Err(_) => true,
+    }
+}
+
 /// The base URL of `repo`'s bd serve: configured, or linked through mf's gateway.
 ///
 /// One link attempt per repo at a time: another caller waits for its result. A failure never
@@ -210,7 +226,7 @@ fn base_url(root: &Root, repo: &str) -> Result<String> {
 
 /// Links mf's box to `bd-<repo>.beads` through its gateway: the URL to reach it at.
 fn link(root: &Root, repo: &str) -> Result<String> {
-    let gateway = crate::ci_settings::gateway(root).context("mf has no wicket gateway ([ci.spawn] gateway), so no link to Beads")?;
+    let gateway = crate::ci_settings::gateway(root).context("mf has no wicket gateway ([ci.spawn] gateway): to reach Beads, set [ci.spawn] gateway, or [beads] url in mf.toml")?;
     let name = format!("bd-{repo}.beads");
     let said = crate::ci_spawn::call(&gateway, "connect", serde_json::json!({ "name": name }), Duration::from_secs(30))?;
     if said.contains("await_grant") || said.contains("request id") {
@@ -409,7 +425,7 @@ pub fn main_finished(root: &Root, repo_name: &str, note: &CiNote) {
         return;
     }
     let Ok(repo) = crate::base::repo(root, repo_name) else { return };
-    if !crate::repoconf::RepoConfig::load_or_default(&repo).file_main_failures {
+    if !crate::repoconf::RepoConfig::load_or_default(&repo).file_main_failures || !beads_in_use(root) {
         return;
     }
     let (repo_name, note) = (repo_name.to_string(), note.clone());
@@ -480,6 +496,9 @@ pub fn main_tests_finished(
     new: Vec<(Option<String>, String)>,
     passed: Vec<(Option<String>, String)>,
 ) {
+    if !beads_in_use(root) {
+        return;
+    }
     let (repo_name, sha, job) = (repo_name.to_string(), sha.to_string(), job.to_string());
     later(root, move |root| {
         let c = crate::store::open(&root.dir).ok();
@@ -508,6 +527,9 @@ pub fn main_tests_finished(
 /// An owner marked a test quarantined (mf-wqy.2): file or comment on its Beads issue so it is
 /// not forgotten. Best effort, off the request's path.
 pub fn owner_quarantined(root: &Root, repo_name: &str, classname: Option<&str>, test: &str, reason: Option<&str>) {
+    if !beads_in_use(root) {
+        return;
+    }
     let (repo_name, classname, test, reason) = (repo_name.to_string(), classname.map(str::to_string), test.to_string(), reason.map(str::to_string));
     later(root, move |root| {
         let c = crate::store::open(&root.dir).ok();
@@ -676,6 +698,9 @@ fn wake_outbox() {
 /// all here — repo, ref, sha, previous main, by, time, issue id, and whether the branch named it.
 /// A failure is one log line; the merge itself has already landed.
 pub(crate) fn record_merge(root: &Root, repo_name: &str, full_ref: &str, sha: &str, by: &str, previous_main: Option<&str>, at: i64) {
+    if !beads_in_use(root) {
+        return;
+    }
     let Some(issue) = merge_issue(root, repo_name, full_ref, sha, previous_main) else { return };
     let branch_named = crate::base::issue_of(full_ref).as_deref() == Some(issue.as_str());
     let stored = crate::store::open(&root.dir).and_then(|c| crate::store::outbox_merge(&c, repo_name, &issue, full_ref, sha, by, previous_main, branch_named, at));
@@ -1089,6 +1114,9 @@ fn state_of(note: &CiNote) -> Option<String> {
 /// A branch's run is in (mf-pvx.6): a comment on its issue only when its state changed since
 /// the last one mf wrote: its first red run, a different set of failing jobs, green again.
 pub fn ci_finished(root: &Root, repo_name: &str, full_ref: &str, note: &CiNote) {
+    if !beads_in_use(root) {
+        return;
+    }
     let Some(issue) = crate::base::issue_of(full_ref) else { return };
     let Some(now) = state_of(note) else { return };
     let Ok(c) = crate::store::open(&root.dir) else { return };
@@ -1237,6 +1265,32 @@ mod tests {
 
     fn set_beads_url(root: &Root, url: &str) {
         std::fs::write(&root.config, format!("[beads]\nurl = \"{url}\"\n")).unwrap();
+    }
+
+    #[test]
+    fn beads_in_use_comes_from_server_settings_without_looking_at_the_repo() {
+        let f = crate::testfx::fx();
+        let rows = || crate::store::outbox_rows(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().len();
+        // A plain bwrap server with no [beads] url and no [ci.spawn] gateway: quiet.
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"bwrap\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n").unwrap();
+        assert!(!beads_in_use(&f.forge.root));
+        record_merge(&f.forge.root, "r", "refs/heads/agent/mf-9-work", SHA, "alex", None, merge_at());
+        assert_eq!(rows(), 0, "no Beads, no outbox row");
+        // [ci.spawn] gateway: Beads is in use, no metadata file needed.
+        std::fs::write(&f.forge.root.config, "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"512m\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"http://gw/mcp\"\nfeed_port = 8471\nstart_timeout_s = 300\n").unwrap();
+        assert!(beads_in_use(&f.forge.root));
+        record_merge(&f.forge.root, "r", "refs/heads/agent/mf-9-work", SHA, "alex", None, merge_at());
+        assert_eq!(rows(), 1, "gateway configured: outbox row as before");
+        // [beads] url alone turns it on and the link error no longer mentions repo metadata.
+        set_beads_url(&f.forge.root, "http://beads.example");
+        assert!(beads_in_use(&f.forge.root));
+        let e = format!("{:#}", link(&f.forge.root, "r").unwrap_err());
+        assert!(e.contains("[beads] url") && e.contains("[ci.spawn] gateway") && !e.contains(".beads/metadata.json"), "{e}");
+        // Unreadable settings count as in use, never as a plain install.
+        std::fs::write(&f.forge.root.config, "[ci\n").unwrap();
+        assert!(beads_in_use(&f.forge.root));
+        record_merge(&f.forge.root, "r", "refs/heads/agent/mf-10-work", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "alex", None, merge_at());
+        assert_eq!(rows(), 2, "unreadable settings behave as before");
     }
 
     #[test]

@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use crate::ci_spawn::{self, SpawnRunner};
 
 /// `[ci]` in the server's mf.toml (deploy/mf.toml.example, `mf config example`).
@@ -499,6 +500,126 @@ impl Settings {
     }
 }
 
+/// What a quick check of bubblewrap found: `bwrap --ro-bind / / --unshare-all true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BwrapCheck {
+    Works,
+    Missing,
+    Refused(String),
+    /// The check couldn't tell (it timed out, say): say nothing rather than guess.
+    Unknown,
+}
+
+/// How long a bubblewrap check may take before it is killed (a short limit: mf serve warns and
+/// starts, and a failed job's hint doesn't hang).
+const BWRAP_CHECK_LIMIT: Duration = Duration::from_secs(3);
+
+/// What running `sandbox = "none"` means, in the same words the docs use.
+const SANDBOX_NONE: &str = "run tests as your user with nothing in between (only for trying mf out with code you trust)";
+
+/// Checks whether bubblewrap can make a sandbox here, in a few seconds at most.
+pub fn bwrap_check() -> BwrapCheck {
+    bwrap_check_at(std::path::Path::new("bwrap"), BWRAP_CHECK_LIMIT)
+}
+
+/// bubblewrap's own first stderr line, trimmed and at most 200 characters: what it said failed.
+fn first_stderr_line(stderr: &str) -> Option<String> {
+    stderr.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(200).collect())
+}
+
+fn bwrap_check_at(bin: &std::path::Path, limit: Duration) -> BwrapCheck {
+    let Ok(mut stderr) = tempfile::tempfile() else { return BwrapCheck::Unknown };
+    let Ok(child_stderr) = stderr.try_clone() else { return BwrapCheck::Unknown };
+    let mut child = match Command::new(bin)
+        .args(["--ro-bind", "/", "/", "--unshare-all", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_stderr))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BwrapCheck::Missing,
+        Err(e) => return BwrapCheck::Refused(e.to_string()),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return BwrapCheck::Works,
+            Ok(Some(s)) => {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                let _ = stderr.seek(SeekFrom::Start(0));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while raw.len() < 4096 {
+                    match stderr.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(4096 - raw.len());
+                            raw.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+                let said = String::from_utf8_lossy(&raw);
+                let why = first_stderr_line(&said).unwrap_or_else(|| format!("bwrap --ro-bind / / --unshare-all true failed: {s}"));
+                return BwrapCheck::Refused(why);
+            }
+            Ok(None) => {
+                if start.elapsed() >= limit {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return BwrapCheck::Unknown;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return BwrapCheck::Unknown;
+            }
+        }
+    }
+}
+
+fn bwrap_refused(why: &str) -> String {
+    format!(
+        "bubblewrap is installed but can't make a sandbox here ({why}): check whether this system allows user namespaces and bwrap's setuid helper, or set sandbox = \"none\" in [ci] of mf.toml to {SANDBOX_NONE}"
+    )
+}
+
+/// Why a job with `sandbox = "bwrap"` can't start here, naming the package and the setting.
+pub fn bwrap_job_error(check: &BwrapCheck) -> Option<String> {
+    match check {
+        BwrapCheck::Works | BwrapCheck::Unknown => None,
+        BwrapCheck::Missing => Some(format!(
+            "starting the job: bubblewrap is not installed: install the bubblewrap package (on Debian or Ubuntu: sudo apt install bubblewrap), or set sandbox = \"none\" in [ci] of mf.toml to {SANDBOX_NONE}"
+        )),
+        BwrapCheck::Refused(why) => Some(format!("starting the job: {}", bwrap_refused(why))),
+    }
+}
+
+/// The hint added to a failed `sandbox = "bwrap"` job's log and summary, when the check after it
+/// is sure bubblewrap can't make a sandbox here. Unknown or Missing says nothing.
+pub fn bwrap_failed_hint(check: &BwrapCheck) -> Option<String> {
+    match check {
+        BwrapCheck::Refused(why) => Some(bwrap_refused(why)),
+        BwrapCheck::Works | BwrapCheck::Missing | BwrapCheck::Unknown => None,
+    }
+}
+
+/// What `mf serve` warns at its start when bubblewrap can't run, without stopping or changing
+/// anything.
+pub fn bwrap_serve_warning(check: &BwrapCheck) -> Option<String> {
+    match check {
+        BwrapCheck::Works | BwrapCheck::Unknown => None,
+        BwrapCheck::Missing => Some(format!(
+            "bubblewrap is not installed: CI jobs with sandbox = \"bwrap\" will fail to start; install the bubblewrap package (on Debian or Ubuntu: sudo apt install bubblewrap), or set sandbox = \"none\" in [ci] of mf.toml to {SANDBOX_NONE}"
+        )),
+        BwrapCheck::Refused(why) => Some(format!(
+            "bubblewrap can't make a sandbox here ({why}): CI jobs with sandbox = \"bwrap\" will fail to start; check whether this system allows user namespaces and bwrap's setuid helper, or set sandbox = \"none\" in [ci] of mf.toml to {SANDBOX_NONE}"
+        )),
+    }
+}
+
 /// mf's wicket gateway (`[ci.spawn] gateway`), when it runs as a wicket program.
 pub fn gateway(root: &crate::config::Root) -> Option<String> {
     let settings = match Settings::load(root) {
@@ -813,5 +934,97 @@ mod tests {
         assert_eq!(s.profiles["wicket"].overlays.len(), 3, "the default profile's two and npm's");
         assert_eq!(s.profiles["rust"].env["CARGO_HOME"], "/workspace/.cargo");
         assert_eq!(s.profiles["rust"].env["CARGO_NET_OFFLINE"], "true");
+    }
+
+    fn fake_bwrap(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("bwrap");
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn the_bubblewrap_check_says_missing_refused_and_works_and_keeps_a_short_time_limit() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(bwrap_check_at(&d.path().join("missing"), Duration::from_secs(1)), BwrapCheck::Missing);
+        let refused = fake_bwrap(d.path(), "#!/bin/sh\necho 'bwrap: Creating new namespace failed: Operation not permitted' >&2\nexit 1\n");
+        match bwrap_check_at(&refused, Duration::from_secs(1)) {
+            BwrapCheck::Refused(why) => assert_eq!(why, "bwrap: Creating new namespace failed: Operation not permitted"),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        // Only the first stderr line, trimmed and at most 200 characters.
+        let many = fake_bwrap(d.path(), "#!/bin/sh\necho '  first line  ' >&2\necho 'second line' >&2\nexit 1\n");
+        match bwrap_check_at(&many, Duration::from_secs(1)) {
+            BwrapCheck::Refused(why) => assert_eq!(why, "first line"),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        let long_line = "x".repeat(250);
+        let long = fake_bwrap(d.path(), &format!("#!/bin/sh\necho '{long_line}' >&2\nexit 1\n"));
+        match bwrap_check_at(&long, Duration::from_secs(1)) {
+            BwrapCheck::Refused(why) => assert_eq!(why, "x".repeat(200)),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+        let works = fake_bwrap(d.path(), "#!/bin/sh\nexit 0\n");
+        assert_eq!(bwrap_check_at(&works, Duration::from_secs(1)), BwrapCheck::Works);
+        let slow = fake_bwrap(d.path(), "#!/bin/sh\nexec sleep 30\n");
+        let t = std::time::Instant::now();
+        assert_eq!(bwrap_check_at(&slow, Duration::from_millis(100)), BwrapCheck::Unknown, "a timeout can't tell: no guess");
+        assert!(t.elapsed() < Duration::from_secs(3), "the check has a short time limit: {:?}", t.elapsed());
+        for (check, want) in [(BwrapCheck::Missing, "bubblewrap package"), (BwrapCheck::Refused("boom".into()), "sandbox = \"none\"")] {
+            let text = bwrap_job_error(&check).unwrap();
+            assert!(text.contains("bubblewrap") && text.contains("sandbox = \"none\"") && text.contains("as your user") && text.contains("only for trying mf out with code you trust") && text.contains(want), "{text}");
+            let warn = bwrap_serve_warning(&check).unwrap();
+            assert!(warn.contains("bubblewrap") && warn.contains("sandbox = \"none\"") && warn.contains("as your user"), "{warn}");
+        }
+        let refused = BwrapCheck::Refused("bwrap: Creating new namespace failed: Operation not permitted".into());
+        let hint = bwrap_failed_hint(&refused).unwrap();
+        assert!(hint.contains("bwrap: Creating new namespace failed: Operation not permitted") && hint.contains("sandbox = \"none\"") && !hint.contains("starting the job"), "{hint}");
+        for check in [BwrapCheck::Works, BwrapCheck::Missing, BwrapCheck::Unknown] {
+            assert!(bwrap_failed_hint(&check).is_none(), "no hint for {check:?}");
+        }
+        assert!(bwrap_job_error(&BwrapCheck::Unknown).is_none());
+        assert!(bwrap_serve_warning(&BwrapCheck::Works).is_none());
+        assert!(bwrap_serve_warning(&BwrapCheck::Unknown).is_none());
+    }
+
+    #[test]
+    fn the_host_config_example_loads_has_a_localhost_web_section_and_no_our_installation() {
+        let text = include_str!("../deploy/mf.toml.example");
+        for bad in ["/home/alexs", "alex", "/home/", "microforge/ci-rust", "cpus_reserve.microforge", "cpus_reserve.wicket", "cpus_reserve.footprint"] {
+            assert!(!text.contains(bad), "the host example still mentions our installation: {bad}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("mf.toml");
+        std::fs::write(&path, text).unwrap();
+        let serve = crate::config::serve::Serve::load(&path).unwrap();
+        assert_eq!(serve.listen, "127.0.0.1:8470");
+        let mut root = crate::config::Root::new(d.path());
+        root.config = path.clone();
+        let ci = Settings::load(&root).unwrap();
+        assert_eq!(ci.sandbox, Sandbox::Bwrap);
+        assert!(crate::passkeys::WebConfig::load(&root).unwrap().is_none(), "the [web] example starts commented out");
+        let mut out = Vec::new();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut i = 0;
+        let mut saw_web = false;
+        while i < lines.len() {
+            if lines[i].trim() == "# [web]" {
+                saw_web = true;
+                out.push("[web]".to_string());
+                i += 1;
+                while i < lines.len() && lines[i].trim_start().starts_with("# ") {
+                    out.push(lines[i].trim_start().strip_prefix("# ").unwrap().to_string());
+                    i += 1;
+                }
+                continue;
+            }
+            out.push(lines[i].to_string());
+            i += 1;
+        }
+        assert!(saw_web, "the host example has a commented [web] section");
+        std::fs::write(&path, out.join("\n")).unwrap();
+        let web = crate::passkeys::WebConfig::load(&root).unwrap().expect("the commented [web] example works when uncommented");
+        assert_eq!((web.origin.as_str(), web.rp_id.as_str()), ("http://localhost:8470", "localhost"));
     }
 }
