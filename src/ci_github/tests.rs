@@ -29,6 +29,12 @@ struct Fake {
     lie: Mutex<Option<fn(&mut GhRun)>>,
     /// Branches there besides the pushed ones (for the sweep).
     extra: Mutex<Vec<String>>,
+    /// The run's artifacts as GitHub lists them (None: it lists none), and the zip of one.
+    listed: Mutex<Option<serde_json::Value>>,
+    zip: Mutex<Vec<u8>>,
+    /// The download fails, or its reading panics.
+    no_download: AtomicBool,
+    panics: AtomicBool,
 }
 
 impl Fake {
@@ -61,6 +67,7 @@ impl Fake {
             status: status.into(),
             conclusion: if status == "completed" { self.conclusion.lock().unwrap().clone() } else { None },
             html_url: "https://github.com/o/r/actions/runs/77".into(),
+            run_attempt: 1,
         };
         if let Some(l) = *self.lie.lock().unwrap() {
             l(&mut r);
@@ -124,6 +131,18 @@ impl Github for Fake {
                 serde_json::json!([])
             })
         }))
+    }
+    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value> {
+        assert_eq!((id, name), (77, "mf-out-1"), "its own run, this one name");
+        Ok(self.listed.lock().unwrap().clone().unwrap_or_else(|| serde_json::json!({"total_count": 0, "artifacts": []})))
+    }
+    fn artifact_zip(&self, id: u64, _limit: Duration) -> Result<Box<dyn Read>> {
+        assert_eq!(id, 9);
+        assert!(!self.panics.load(Ordering::SeqCst), "the fake's panic");
+        if self.no_download.load(Ordering::SeqCst) {
+            bail!("HTTP 410");
+        }
+        Ok(Box::new(std::io::Cursor::new(self.zip.lock().unwrap().clone())))
     }
     fn delete(&self, branch: &str) -> Result<()> {
         self.deleted.lock().unwrap().push(branch.into());
@@ -829,7 +848,7 @@ pub(super) fn runner(gateway: String) -> crate::ci_spawn::SpawnRunner {
 /// writes no result. Each shows its request in the job's log.
 fn box_passes(r: &BoxRequest) -> String {
     let deleted = std::iter::once(r.branch.clone()).chain(r.delete.iter().cloned()).collect();
-    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted };
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted, out: None };
     format!("cat \"$MF_BOX/req.json\"; echo 'microforge: ran on GitHub, pass'; printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
 }
 fn box_fails(r: &BoxRequest) -> String {
@@ -837,7 +856,7 @@ fn box_fails(r: &BoxRequest) -> String {
 }
 /// A verdict, but GitHub took none of its deletes.
 fn box_deletes_nothing(r: &BoxRequest) -> String {
-    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted: vec![] };
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted: vec![], out: None };
     format!("printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
 }
 /// mf's own program refusing its request (a bad bundle, say) before any delete.
@@ -1279,4 +1298,283 @@ fn github_request_main_uses_the_server_list_and_names_why_it_stays_home() {
     assert!(e.contains("it stays home: github.toml is missing"), "{e}");
     assert!(!dir.join("req.json").exists());
     assert_eq!(root_for_repo(&t.f.bare).unwrap().dir, t.f.forge.root.dir);
+}
+
+// mf-x4dd: a GitHub job's $MF_OUT.
+
+use super::artifact::{self, OutSaid};
+
+const DEFLATED: zip::CompressionMethod = zip::CompressionMethod::Deflated;
+
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        w.start_file(*name, zip::write::SimpleFileOptions::default().compression_method(DEFLATED)).unwrap();
+        w.write_all(bytes).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// GitHub's list: run 77's one artifact, of `size` bytes.
+fn listing(size: u64) -> serde_json::Value {
+    serde_json::json!({"total_count": 1, "artifacts": [{"id": 9, "name": "mf-out-1", "size_in_bytes": size, "workflow_run": {"id": 77}}]})
+}
+
+fn with_artifact(conclusion: &str, zip: Vec<u8>) -> Arc<Fake> {
+    let f = Fake::with(conclusion);
+    *f.listed.lock().unwrap() = Some(listing(zip.len() as u64));
+    *f.zip.lock().unwrap() = zip;
+    f.pushes.lock().unwrap().push(("c".repeat(40), "mf/r/x".into()));
+    f
+}
+
+/// What `fetch` says of `gh`'s artifact, the tar it left, and its lines.
+fn fetched(gh: &Fake) -> (Option<OutSaid>, Option<Vec<u8>>, String) {
+    let d = tempfile::tempdir().unwrap();
+    let said = Mutex::new(String::new());
+    let got = artifact::fetch(gh, 77, d.path(), Duration::from_secs(60), Duration::from_millis(1), &|t| said.lock().unwrap().push_str(t));
+    assert!(!d.path().join("out.zip").exists(), "no zip is left behind");
+    (got, std::fs::read(d.path().join("out.tar")).ok(), said.into_inner().unwrap())
+}
+
+fn refused_for(gh: &Fake, why: &str) {
+    let (got, tar, _) = fetched(gh);
+    assert!(matches!(&got, Some(OutSaid::Dropped(w)) if w.contains(why)), "{why}: {got:?}");
+    assert!(tar.is_none(), "{why}: nothing is kept");
+}
+
+#[test]
+fn the_boxs_fetch_takes_the_one_tar_of_the_one_artifact_and_nothing_else() {
+    let tar = b"not looked into here".to_vec();
+    let gh = with_artifact("success", zip_of(&[("mf-out.tar", &tar)]));
+    let (got, kept, said) = fetched(&gh);
+    assert_eq!((got, kept.as_deref(), said.as_str()), (Some(OutSaid::Got(tar.len() as u64)), Some(tar.as_slice()), ""));
+
+    // A wrapper without the upload, or a job that got nowhere: one line, and nothing for mf.
+    let none = Fake::passing();
+    none.pushes.lock().unwrap().push(("c".repeat(40), "mf/r/x".into()));
+    let (got, kept, said) = fetched(&none);
+    assert!(got.is_none() && kept.is_none(), "{got:?}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+
+    refused_for(&with_artifact("success", zip_of(&[("mf-out.tar", b"a"), ("other", b"b")])), "2 entries");
+    refused_for(&with_artifact("success", zip_of(&[])), "0 entries");
+    for name in ["other.tar", "../mf-out.tar", "/mf-out.tar", "d/mf-out.tar"] {
+        refused_for(&with_artifact("success", zip_of(&[(name, b"a")])), "other than the file mf-out.tar");
+    }
+    let mut link = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    link.add_symlink("mf-out.tar", "/etc/passwd", zip::write::SimpleFileOptions::default()).unwrap();
+    refused_for(&with_artifact("success", link.finish().unwrap().into_inner()), "other than the file");
+    let mut dir = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    dir.add_directory("mf-out.tar", zip::write::SimpleFileOptions::default()).unwrap();
+    refused_for(&with_artifact("success", dir.finish().unwrap().into_inner()), "other than the file");
+    refused_for(&with_artifact("success", b"PK nothing of a zip".to_vec()), "doesn't read");
+    refused_for(&with_artifact("success", zip_of(&[("mf-out.tar", &b"PK\x01\x02".repeat(2000))]).into_iter().chain(b"PK\x01\x02".repeat(1001)).collect()), "too many files");
+
+    // The download, and GitHub's list of it.
+    let gh = with_artifact("success", zip_of(&[("mf-out.tar", b"a")]));
+    gh.no_download.store(true, Ordering::SeqCst);
+    refused_for(&gh, "HTTP 410");
+    let gh = with_artifact("success", zip_of(&[("mf-out.tar", b"a")]));
+    gh.panics.store(true, Ordering::SeqCst);
+    refused_for(&gh, "panicked");
+    let one = listing(10)["artifacts"][0].clone();
+    let with = |key: &str, v: serde_json::Value| {
+        let mut l = listing(10);
+        l["artifacts"][0][key] = v;
+        l
+    };
+    for (listed, why) in [
+        (serde_json::json!({"total_count": 2, "artifacts": [one.clone(), one.clone()]}), "lists 2 artifacts"),
+        (serde_json::json!({"total_count": 2, "artifacts": [one.clone()]}), "not the one artifact"),
+        (with("name", "mf-out-2".into()), "not the one artifact"),
+        (with("workflow_run", serde_json::json!({"id": 76})), "not the one artifact"),
+        (with("size_in_bytes", (crate::ci_spawn::OUT_TAR_MAX + 1).into()), "more than 64 MiB"),
+        (serde_json::json!({"message": "Not Found"}), "has no artifacts"),
+    ] {
+        let gh = with_artifact("success", zip_of(&[("mf-out.tar", b"a")]));
+        *gh.listed.lock().unwrap() = Some(listed);
+        refused_for(&gh, why);
+    }
+}
+
+#[test]
+fn a_zip_bomb_and_a_size_that_lies_are_cut_at_the_cap() {
+    let big = vec![0u8; crate::ci_spawn::OUT_TAR_MAX as usize + 1];
+    // It says its size, over the cap.
+    let honest = zip_of(&[("mf-out.tar", &big)]);
+    refused_for(&with_artifact("success", honest.clone()), "more than 64 MiB");
+    // It says 10 bytes, in its central directory and where the data starts: the bytes unpacked
+    // are what is counted.
+    let lie = |mut z: Vec<u8>| {
+        let central = z.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+        z[central + 24..central + 28].copy_from_slice(&10u32.to_le_bytes());
+        z
+    };
+    refused_for(&with_artifact("success", lie(honest)), "");
+    refused_for(&with_artifact("success", lie(zip_of(&[("mf-out.tar", &[7u8; 4096])]))), "");
+    // A download past the cap, whatever GitHub listed.
+    let gh = with_artifact("success", big);
+    *gh.listed.lock().unwrap() = Some(listing(10));
+    refused_for(&gh, "more than 64 MiB");
+}
+
+#[test]
+fn the_box_fetches_after_the_verdict_and_says_so_in_its_result() {
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let a = t.ask(&sha, "refs/heads/agent/x");
+    let tar = b"the tar".to_vec();
+    for (conclusion, broken) in [("success", false), ("failure", false), ("success", true), ("failure", true)] {
+        let zip = if broken { b"nothing".to_vec() } else { zip_of(&[("mf-out.tar", &tar)]) };
+        let gh = with_artifact(conclusion, zip);
+        gh.pushes.lock().unwrap().clear();
+        let dir = t.f.d.path().join(format!("box-{conclusion}-{broken}"));
+        let req = write_request(&a, &t.allowed(), &[], &dir, &|_| {}).unwrap().unwrap();
+        let res = github_box(gh.as_ref(), &dir.join("req.json"), &dir.join("result.json"), TEST_PATIENCE).unwrap();
+        let want = if conclusion == "success" { "pass" } else { "fail" };
+        assert_eq!(res.conclusion, want, "broken={broken}");
+        assert_eq!(matches!(res.out, Some(OutSaid::Got(7))), !broken, "{:?}", res.out);
+        assert_eq!(std::fs::read(dir.join("out.tar")).ok(), (!broken).then(|| tar.clone()));
+        assert_eq!(read_box_result(&dir.join("result.json"), &req).unwrap().out, res.out);
+    }
+}
+
+/// A box that leaves `make`'s tar where the GitHub box leaves the run's, and its result.
+fn box_with(r: &BoxRequest, conclusion: &str, out: Option<OutSaid>, make: &str) -> String {
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: conclusion.into(), why: None, deleted: vec![r.branch.clone()], out };
+    format!("cd \"$MF_BOX\" && mkdir -p o && ( {make} ) && printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
+}
+
+const REPORT: &str = r##"mkdir o/artifacts o/empty && echo "<testsuites><testsuite name=\"s\" tests=\"1\"><testcase classname=\"c\" name=\"t\"><failure message=\"boom\">at src/a.rs:1</failure></testcase></testsuite></testsuites>" > o/artifacts/junit.xml && echo "# Said" > o/summary.md && echo h > o/.hidden && tar -C o -cf "$MF_BOX/out.tar" ."##;
+
+fn out_passes(r: &BoxRequest) -> String {
+    box_with(r, "pass", Some(OutSaid::Got(1)), REPORT)
+}
+fn out_fails(r: &BoxRequest) -> String {
+    box_with(r, "fail", Some(OutSaid::Got(1)), REPORT)
+}
+fn out_link(r: &BoxRequest) -> String {
+    box_with(r, "pass", Some(OutSaid::Got(1)), r#"echo k > o/kept && ln -s /etc/passwd o/link && tar -C o -cf "$MF_BOX/out.tar" ."#)
+}
+fn out_climbs(r: &BoxRequest) -> String {
+    box_with(r, "pass", Some(OutSaid::Got(1)), r#"echo k > o/kept && tar -C o -P --transform 's,kept,../kept,' -cf "$MF_BOX/out.tar" kept"#)
+}
+fn out_no_tar(r: &BoxRequest) -> String {
+    box_with(r, "pass", Some(OutSaid::Got(1)), r#"echo k > "$MF_BOX/out.tar""#)
+}
+fn out_lost(r: &BoxRequest) -> String {
+    box_with(r, "pass", Some(OutSaid::Got(1)), "true")
+}
+fn out_dropped(r: &BoxRequest) -> String {
+    box_with(r, "fail", Some(OutSaid::Dropped("its zip says no".into())), "true")
+}
+fn out_none(r: &BoxRequest) -> String {
+    box_with(r, "pass", None, "true")
+}
+fn out_home(r: &BoxRequest) -> String {
+    box_with(r, "home", Some(OutSaid::Got(1)), r#"echo k > o/kept && tar -C o -cf "$MF_BOX/out.tar" ."#)
+}
+
+#[test]
+fn mf_reads_the_boxs_tar_as_a_home_jobs_and_the_verdict_never_changes() {
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let (gw, _) = github_gateway(t.f.d.path().join("boxes"), None);
+    let r = runner(gw);
+    let out = crate::ci::out_dir(&t.log);
+    let note = t.log.with_extension("out-note");
+    let mut attempt = 0;
+    let mut go = |cmd: fn(&BoxRequest) -> String| {
+        attempt += 1;
+        let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_file(&note);
+        std::fs::write(&t.log, "").unwrap();
+        send_as(&t, &Ask { attempt, ..t.ask(&sha, "refs/heads/agent/x") }, Some(&r), cmd)
+    };
+
+    for (cmd, code) in [(out_passes as fn(&BoxRequest) -> String, 0), (out_fails, 1)] {
+        // A report that names a failure changes nothing of a pass.
+        let got = go(cmd).expect("a verdict").unwrap();
+        assert!(matches!(got, Outcome::Exited(c) if c == code), "{got:?}");
+        assert!(out.join("artifacts/junit.xml").is_file() && out.join(".hidden").is_file() && out.join("empty").is_dir(), "{}", t.log());
+        assert!(t.log().contains("$MF_OUT: kept 3 file(s)"), "{}", t.log());
+        let report = crate::ci::job_report(&t.log);
+        assert_eq!(report.failed.len(), 1, "{:?}", report.wrong);
+        assert_eq!(crate::ci::job_summary(&t.log).as_deref(), Some("Said"));
+    }
+
+    // A link or a path out refuses the whole tar, as a home box's does.
+    for (cmd, why) in [
+        (out_link as fn(&BoxRequest) -> String, "./link: only plain files and directories"),
+        (out_climbs, "../kept: only plain files and directories"),
+        (out_no_tar, "it is not a plain tar"),
+        (out_lost, "it never reached mf"),
+        (out_dropped, "its zip says no"),
+    ] {
+        assert!(go(cmd).expect("a verdict").is_ok());
+        assert!(t.log().contains("$MF_OUT: kept nothing:") && t.log().contains(why), "{why}: {}", t.log());
+        assert!(!out.exists() && note.exists(), "{why}");
+    }
+    assert!(matches!(go(out_dropped).expect("a verdict"), Ok(Outcome::Exited(1))));
+
+    // No artifact (the box said its line): mf adds nothing, not to the log nor the summary.
+    go(out_none).expect("a verdict").unwrap();
+    assert!(!t.log().contains("$MF_OUT") && !out.exists() && !note.exists(), "{}", t.log());
+    // A job that comes home keeps nothing of GitHub's: it writes its own.
+    assert!(go(out_home).is_none());
+    assert!(!out.exists(), "{}", t.log());
+    *BOX_COMMAND.lock().unwrap() = None;
+}
+
+#[test]
+fn the_download_follows_githubs_redirect_and_its_errors_never_show_the_signed_url() {
+    let store = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let store_url = format!("http://127.0.0.1:{}/blob?sig=SECRET", store.server_addr().to_ip().unwrap().port());
+    let api = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let api_url = format!("http://127.0.0.1:{}", api.server_addr().to_ip().unwrap().port());
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let req = api.recv().unwrap();
+            let url = req.url().to_string();
+            if url == "/repos/o/r/actions/runs/77/artifacts?name=mf-out-1&per_page=10" {
+                req.respond(tiny_http::Response::from_string(listing(3).to_string())).unwrap();
+            } else {
+                assert_eq!(url, "/repos/o/r/actions/artifacts/9/zip");
+                let to = tiny_http::Header::from_bytes("Location", store_url.as_str()).unwrap();
+                req.respond(tiny_http::Response::empty(302).with_header(to)).unwrap();
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        store.recv().unwrap().respond(tiny_http::Response::from_string("zip")).unwrap();
+        store.recv().unwrap().respond(tiny_http::Response::empty(403)).unwrap();
+    });
+    let gh = Http { api: api_url, git: String::new(), repo: "o/r".into(), ca: None, agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).redirects(3).build(), format: "sha1" };
+    assert_eq!(gh.artifacts(77, "mf-out-1").unwrap(), listing(3));
+    let mut body = String::new();
+    gh.artifact_zip(9, Duration::from_secs(5)).unwrap().read_to_string(&mut body).unwrap();
+    assert_eq!(body, "zip");
+    let e = format!("{:#}", gh.artifact_zip(9, Duration::from_secs(5)).err().unwrap());
+    assert!(e.contains("HTTP 403") && e.contains("/blob") && !e.contains("SECRET"), "{e}");
+}
+
+#[test]
+fn the_wrapper_uploads_what_mf_looks_for() {
+    let w = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(WRAPPER)).unwrap();
+    let doc: serde_yaml::Value = serde_yaml::from_str(&w).unwrap();
+    let steps = doc["jobs"]["job"]["steps"].as_sequence().unwrap();
+    let [.., job, pack, upload] = steps.as_slice() else { panic!("{w}") };
+    assert_eq!(job["name"], "the job");
+    for s in [pack, upload] {
+        assert_eq!((s["if"].as_str(), s["continue-on-error"].as_bool()), (Some("always()"), Some(true)), "{w}");
+    }
+    assert_eq!(pack["run"].as_str(), Some(format!(r#"tar -C "$RUNNER_TEMP/out" -cf "$RUNNER_TEMP/{}" ."#, artifact::ENTRY).as_str()));
+    assert_eq!(upload["with"]["name"].as_str(), Some(format!("{}-${{{{ github.run_attempt }}}}", artifact::ARTIFACT).as_str()));
+    assert_eq!(upload["with"]["path"].as_str(), Some(format!("${{{{ runner.temp }}}}/{}", artifact::ENTRY).as_str()));
+    let action = upload["uses"].as_str().unwrap().strip_prefix("actions/upload-artifact@").unwrap();
+    assert!(action.len() == 40 && action.chars().all(|c| c.is_ascii_hexdigit()), "pinned by commit: {action}");
+    assert_eq!(upload["with"]["retention-days"].as_u64(), Some(1));
 }

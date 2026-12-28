@@ -339,6 +339,8 @@ pub fn job_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
 /// The most a job's $MF_OUT may hold (mf-pvx.1): over either cap, none of it is kept.
 pub const OUT_MAX_BYTES: u64 = 64 << 20;
 pub const OUT_MAX_FILES: usize = 1000;
+/// The most of $MF_OUT's tarball: the files' cap, with room for tar's headers.
+pub const OUT_TAR_MAX: u64 = OUT_MAX_BYTES + OUT_MAX_FILES as u64 * 1024 + (1 << 20);
 
 /// This server's name in the spool's claims: one per process.
 pub(crate) fn me() -> &'static str {
@@ -1576,7 +1578,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
                 respond_best_effort(req, not_found());
                 return;
             };
-            let cap = OUT_MAX_BYTES + OUT_MAX_FILES as u64 * 1024 + (1 << 20);
+            let cap = OUT_TAR_MAX;
             let part = dest.with_extension("part");
             let ok = File::create(&part).and_then(|mut f| std::io::copy(&mut std::io::Read::take(req.as_reader(), cap + 1), &mut f));
             let resp = match ok {

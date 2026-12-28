@@ -677,7 +677,14 @@ git config --global credential.https://home1.local:20000.helper \
   (its token reads Actions only): one it stopped waiting for ends at the wrapper's time limit. Never
   there: publishing jobs, scheduled runs, a tree with a blob over 100 MiB, a repo whose
   setting is unreadable. Main's runs go as any branch's: the setting's `jobs` alone decides, so
-  main's `ci/test` goes and its build and deploy jobs stay home. The GitHub side is `mf ci github-box --request req.json --out
+  main's `ci/test` goes and its build and deploy jobs stay home. What a job there leaves in
+  `$MF_OUT` comes back as a home job's does (mf-x4dd): the wrapper tars it and uploads the tar as
+  the run's artifact `mf-out-<attempt>`, kept a day and **downloadable by anyone signed in to
+  GitHub**; the GitHub box fetches that one artifact of its own run and sends the tar to mf, which
+  reads it into the run's `.out` under the same limits (64 MiB, 1000 files, plain files and
+  directories) before it judges the job. It never changes the verdict: an artifact that is
+  missing, too big or unreadable is a line in the job's log. A wrapper without the upload works,
+  with no reports. The GitHub side is `mf ci github-box --request req.json --out
   result.json`, which pushes from a bundle of mf's commit and writes the run's verdict; `mf ci
   github-request` writes such a request by hand, for a trial. **What goes is public**: the tree,
   the job's steps and its log; nothing names the tested branch (the env's `MF_REF` is the throwaway

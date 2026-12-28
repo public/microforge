@@ -265,6 +265,9 @@ pub struct GhRun {
     pub conclusion: Option<String>,
     #[serde(default)]
     pub html_url: String,
+    /// 1, and more once a run is run again (by a person: mf can't).
+    #[serde(default)]
+    pub run_attempt: u64,
 }
 
 /// What mf asks of GitHub: a small interface, faked in the tests.
@@ -278,6 +281,10 @@ pub trait Github: Send + Sync {
     /// runs' annotations (the failed tests). A later version may add the raw logs here; whatever
     /// this gives, or fails to, never changes the verdict.
     fn report(&self, run: &GhRun) -> Result<String>;
+    /// GitHub's list of run `id`'s artifacts called `name`.
+    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value>;
+    /// The zip of artifact `id`, the whole download within `limit`.
+    fn artifact_zip(&self, id: u64, limit: Duration) -> Result<Box<dyn Read>>;
     /// Deletes the branch (a git push: GitHub's API is read-only to mf). Gone already is fine.
     fn delete(&self, branch: &str) -> Result<()>;
     /// The branches under `prefix`.
@@ -1021,6 +1028,9 @@ pub struct BoxResult {
     /// those only (rev-github), and the others stay for the next box to delete.
     #[serde(default)]
     pub deleted: Vec<String>,
+    /// What came of the run's `$MF_OUT` artifact (mf-x4dd): none if the run had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<OutSaid>,
 }
 
 /// A Github that records the branches it deleted (`github_box`'s, for its result).
@@ -1041,6 +1051,12 @@ impl Github for Deleting<'_> {
     }
     fn report(&self, run: &GhRun) -> Result<String> {
         self.gh.report(run)
+    }
+    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value> {
+        self.gh.artifacts(id, name)
+    }
+    fn artifact_zip(&self, id: u64, limit: Duration) -> Result<Box<dyn Read>> {
+        self.gh.artifact_zip(id, limit)
     }
     fn delete(&self, branch: &str) -> Result<()> {
         self.gh.delete(branch)?;
@@ -1182,12 +1198,21 @@ pub fn write_request_with(a: &Ask, setting: &Allowed, sweep: Option<&[String]>, 
 /// and branch mf gave; anything else is Err(why), and the job goes home.
 #[cfg(test)]
 pub fn read_result(path: &Path, req: &BoxRequest) -> std::result::Result<Verdict, String> {
-    read_box_result(path, req)?.0
+    read_box_result(path, req)?.verdict
 }
 
-/// The box's result of `req`: its verdict (or why none), and the branches it deleted. Err: no
-/// result of this request, so nothing is known deleted.
-pub fn read_box_result(path: &Path, req: &BoxRequest) -> std::result::Result<(std::result::Result<Verdict, String>, Vec<String>), String> {
+/// What mf takes from a box's result.
+#[derive(Debug)]
+pub struct BoxRead {
+    /// Its verdict, or why none.
+    pub verdict: std::result::Result<Verdict, String>,
+    /// The branches it deleted.
+    pub deleted: Vec<String>,
+    pub out: Option<OutSaid>,
+}
+
+/// The box's result of `req`. Err: no result of this request, so nothing is known deleted.
+pub fn read_box_result(path: &Path, req: &BoxRequest) -> std::result::Result<BoxRead, String> {
     let f = std::fs::File::open(path).map_err(|e| format!("no result from the GitHub box: {e}"))?;
     let mut text = String::new();
     f.take(RESULT_MAX + 1).read_to_string(&mut text).map_err(|e| format!("its result is unreadable: {e}"))?;
@@ -1204,13 +1229,14 @@ pub fn read_box_result(path: &Path, req: &BoxRequest) -> std::result::Result<(st
         None if r.conclusion == "home" => Err(r.why.unwrap_or_else(|| "GitHub gave no verdict".into()).chars().take(500).collect()),
         None => Err(format!("its result's conclusion {:?} is none of mf's", r.conclusion.chars().take(40).collect::<String>())),
     };
-    Ok((v, r.deleted))
+    Ok(BoxRead { verdict: v, deleted: r.deleted, out: r.out })
 }
 
 /// The GitHub box's program (`mf ci github-box`): reads `req`, pushes its commit, waits for the
 /// run, prints the report (the job's log) on stdout, deletes the branch, sweeps the leftovers, and
 /// writes `out`. Its own errors (a bad request or bundle) are Err, and write no result.
 pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> Result<BoxResult> {
+    let began = Instant::now();
     let mut text = String::new();
     std::fs::File::open(req_path).with_context(|| format!("reading {}", req_path.display()))?.take(REQUEST_MAX).read_to_string(&mut text)?;
     let req: BoxRequest = serde_json::from_str(&text).context("the request")?;
@@ -1236,7 +1262,7 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
                 ("home".to_string(), Some(if parted { format!("{MAINS_PARTED} git said: {e}") } else { e }))
             }
         };
-        let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: None, conclusion, why, deleted: vec![] };
+        let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: None, conclusion, why, deleted: vec![], out: None };
         write_result(out, &res)?;
         return Ok(res);
     }
@@ -1276,7 +1302,15 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
         Drove::Stopped => ("home".to_string(), Some("stopped".into())),
     };
     let deleted = std::mem::take(&mut *gh.deleted.lock().unwrap_or_else(|e| e.into_inner()));
-    let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: r.run_id, conclusion, why, deleted };
+    // The verdict is fixed by now; what the job left in $MF_OUT comes after it (mf-x4dd).
+    let kept = match (conclusion.as_str(), r.run_id) {
+        ("home", _) | (_, None) => None,
+        (_, Some(id)) => {
+            let spare = (Duration::from_secs(req.timeout_s) + BOX_EXTRA).saturating_sub(began.elapsed() + artifact::AFTER_FETCH);
+            artifact::fetch(gh, id, dir, spare.min(artifact::FETCH_LIMIT), p.poll, &say)
+        }
+    };
+    let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: r.run_id, conclusion, why, deleted, out: kept };
     write_result(out, &res)?;
     Ok(res)
 }
@@ -1546,6 +1580,24 @@ impl Github for Http {
         Ok(text)
     }
 
+    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value> {
+        self.get(&format!("/actions/runs/{id}/artifacts?name={name}&per_page=10"))
+    }
+
+    fn artifact_zip(&self, id: u64, limit: Duration) -> Result<Box<dyn Read>> {
+        // GitHub answers with a redirect to a short-lived signed URL on its storage host: an
+        // error names that host and never the URL's query, which signs it.
+        let url = self.url(&format!("/actions/artifacts/{id}/zip"));
+        let r = self.req("GET", &url).timeout(limit).call().map_err(|e| match e {
+            ureq::Error::Status(code, r) => anyhow::anyhow!("{url}: HTTP {code} from {}", r.get_url().split('?').next().unwrap_or_default()),
+            ureq::Error::Transport(t) => {
+                let host = t.url().and_then(|u| u.host_str()).unwrap_or("?").to_string();
+                anyhow::anyhow!("{url}: {} from {host}", t.kind())
+            }
+        })?;
+        Ok(Box::new(r.into_reader()))
+    }
+
     fn delete(&self, branch: &str) -> Result<()> {
         // git pushes only from a repo, whatever it pushes: an empty one (the box has no other,
         // and mf's own cwd is none).
@@ -1737,6 +1789,15 @@ if [ -z "${{MF_GITHUB_CA_FILE:-}}" ]; then
 fi
 {line}
 c=$?
+# The job's $MF_OUT, if it fetched one (mf-x4dd): to mf as a home box sends its own.
+if [ -f "$MF_BOX/out.tar" ]; then
+  for i in 1 2 3; do
+    curl -sSf --max-time 60 --noproxy '*' -H 'Expect:' -T "$MF_BOX/out.tar" "$MF_FEED/out" >/dev/null && break
+    echo "mf-ci: sending \$MF_OUT to mf failed" >&2
+    sleep "$i"
+    MF_FEED=$(bash "$MF_BOX/.mf-feed" || echo "$MF_FEED")
+  done
+fi
 # Its result to mf, a few tries, a link cut under it made again.
 if [ -f "$MF_BOX/result.json" ]; then
   for i in 1 2 3 4 5 6; do
@@ -1874,14 +1935,16 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
     let zone = box_zone(s);
     let child = Child { name: BOX_NAME, image: None, memory: BOX_MEMORY, cpus: 1, reach: &[], job_box: false, nodes: Nodes::default(), git: None, memory_reserve: Some(BOX_MEMORY_RESERVE_MB), cpus_reserve: Some(BOX_CPUS_RESERVE), warm: &[], zone: Some(&zone) };
     let result = tmp.path().join("result.json");
+    let out_tar = tmp.path().join(artifact::BOX_TAR);
     let end = Feed::shared(r.feed_port).and_then(|f| {
         f.offer_to_children(&r.gateway)?;
-        crate::ci_spawn::run_bounded(r, f, &child, &dir, log, timeout + BOX_EXTRA, Some(&result), None, ROOM_WAIT)
+        crate::ci_spawn::run_bounded(r, f, &child, &dir, log, timeout + BOX_EXTRA, Some(&result), Some(&out_tar), ROOM_WAIT)
     });
     LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&req.branch);
     // Whether its program ran to its end: then it deleted its branch and the leftovers.
     // What its result says it deleted: only those leftovers are marked, and its own row ends only
     // if its own branch went (rev-github: a box that bailed out before deleting marked them all).
+    let mut out = None;
     let (got, deleted) = match end {
         Err(e) => {
             let t = format!("{e:#}");
@@ -1892,7 +1955,10 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
         }
         Ok(b) => match b.ended {
             Ended::Exited(0) => match read_box_result(&result, &req) {
-                Ok((v, deleted)) => (v, deleted),
+                Ok(read) => {
+                    out = read.out;
+                    (read.verdict, read.deleted)
+                }
                 Err(why) => (Err(why), vec![]),
             },
             Ended::Exited(n) => (Err(format!("its GitHub box exited {n}")), vec![]),
@@ -1910,7 +1976,11 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
     }
     // Else its row stays: the next box deletes its branch, if it pushed one (or GitHub has none).
     match got {
-        Ok(v) => Some(Ok(v.outcome())),
+        Ok(v) => {
+            // Before the job is judged: every reader of its `.out` then finds it there.
+            artifact::keep(log, &out_tar, out);
+            Some(Ok(v.outcome()))
+        }
         Err(_) if stop() => Some(Err(anyhow::anyhow!("{STOPPED}"))),
         Err(why) => {
             eprintln!("mf ci: {}@{}: job {} runs here, not on GitHub: {why}", a.repo_name, &a.sha[..12.min(a.sha.len())], job.id);
@@ -1922,6 +1992,8 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
 #[cfg(test)]
 pub const TEST_PATIENCE: Patience = Patience { find: Duration::from_secs(2), queued: Duration::from_secs(2), quiet: Duration::from_millis(300), poll: Duration::from_millis(20), grace: Duration::from_secs(1) };
 
+mod artifact;
+use artifact::OutSaid;
 pub mod push_main;
 
 #[cfg(test)]

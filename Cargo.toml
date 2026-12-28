@@ -22,6 +22,9 @@ zstd = "0.13"
 # Beads database dumps (src/beads.rs, mf-8i1.1) arrive gzip-compressed and are checked before
 # they replace the last good dump. Already in Cargo.lock through other crates.
 flate2 = "1"
+# The one-file zip GitHub hands an artifact in (src/ci_github.rs, mf-x4dd): reading only, deflate
+# through the flate2 above.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # mf's HTTP server (src/http.rs, mf-gah.9): the same stack, at the same versions, as wicket's,
 # so the CI image's crate cache has them.
 bytes = "1"
