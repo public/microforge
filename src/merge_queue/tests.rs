@@ -62,6 +62,233 @@
 
     use crate::testfx::fx;
 
+
+    #[test]
+    fn squash_title_picks_first_or_last_and_leaves_the_body_unchanged() {
+        let after_title = |msg: &str| -> String {
+            let (_, rest) = msg.split_once('\n').unwrap_or_else(|| panic!("no title line: {msg:?}"));
+            rest.to_string()
+        };
+        let run = |title: &str, author: Option<&str>| -> (String, String) {
+            let f = fx();
+            let mut conf = format!("squash_title = \"{title}\"\n");
+            if let Some(a) = author {
+                conf.push_str(&format!("commit_author = \"{a}\"\n"));
+            }
+            f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
+            // main already has this commit by content; it is not a commit the branch brings.
+            let shared = commit_as_author(
+                &f, "agent/topic", Some("main"), "landed", "Shared.\n",
+                "Ada", "ada@example.invalid", "already on main\n\nShared.",
+            );
+            f.git(&["checkout", "-q", "main"]);
+            f.git(&["cherry-pick", &shared]);
+            f.publish("main");
+            f.git(&["checkout", "-q", "agent/topic"]);
+            commit_as_author(
+                &f, "agent/topic", None, "first", "First body.\n\nMore first.\n",
+                "Ada", "ada@example.invalid", "first own title\n\nFirst body.\n\nMore first.",
+            );
+            let head = commit_as_author(
+                &f, "agent/topic", None, "second", "Second body.\n\nFixes: #7\n",
+                "Bob", "bob@example.invalid", "last own title\n\nSecond body.\n\nFixes: #7",
+            );
+            let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+            let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+            let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+            let who = bare_git(&f, &["log", "-1", "--format=%an|%ae|%cn|%ce", &cand]);
+            (msg, who)
+        };
+        let (first, first_who) = run("first", None);
+        assert!(first.starts_with("first own title\n"), "first commit brought titles it: {first}");
+        assert!(first.contains("First body.") && first.contains("More first.") && first.contains("Second body.") && first.contains("Fixes: #7"), "{first}");
+        assert!(!first.contains("already on main"), "main's copy is left out: {first}");
+        assert_eq!(first_who, "Ada|ada@example.invalid|microforge|mf@localhost");
+        let (last, _) = run("last", None);
+        assert!(last.starts_with("last own title\n"), "last commit titles it: {last}");
+        assert_eq!(after_title(&first), after_title(&last), "the body is the same whichever title is picked");
+
+        let ca = "Configured Person <configured@example.com>";
+        let (first_ca, first_ca_who) = run("first", Some(ca));
+        assert!(first_ca.starts_with("first own title\n"), "{first_ca}");
+        let (last_ca, _) = run("last", Some(ca));
+        assert!(last_ca.starts_with("last own title\n"), "{last_ca}");
+        assert_eq!(after_title(&first_ca), after_title(&last_ca), "the body is the same with commit_author");
+        assert_eq!(first_ca_who, "Configured Person|configured@example.com|Configured Person|configured@example.com");
+        assert!(first_ca.contains("First body.") && first_ca.contains("Second body."), "{first_ca}");
+    }
+
+    #[test]
+    fn squash_title_on_a_stacked_branch_uses_only_the_commits_it_brings() {
+        let run = |title: &str| -> String {
+            let f = fx();
+            f.commit_file("main", Some("main"), crate::repoconf::PATH, &format!("squash_title = \"{title}\"\n"));
+            commit_as_author(&f, "agent/lower", Some("main"), "lower-a", "Lower A body.\n", "Ada", "ada@example.invalid", "lower first\n\nLower A body.");
+            let lower_head = commit_as_author(&f, "agent/lower", None, "lower-b", "Lower B body.\n", "Ada", "ada@example.invalid", "lower last\n\nLower B body.");
+            commit_as_author(&f, "agent/upper", Some(&lower_head), "upper-a", "Upper A body.\n", "Ada", "ada@example.invalid", "upper first\n\nUpper A body.");
+            let upper_head = commit_as_author(&f, "agent/upper", None, "upper-b", "Upper B body.\n", "Ada", "ada@example.invalid", "upper last\n\nUpper B body.");
+            let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+            let cand = squash(&f.bare, &upper_head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+            bare_git(&f, &["log", "-1", "--format=%B", &cand])
+        };
+        let first = run("first");
+        assert!(first.starts_with("upper first\n"), "its own first commit: {first}");
+        assert!(first.contains("Upper A body.") && first.contains("Upper B body."), "{first}");
+        assert!(!first.contains("lower first") && !first.contains("Lower A body."), "lower's commits stay out: {first}");
+        let last = run("last");
+        assert!(last.starts_with("upper last\n"), "{last}");
+        assert!(!last.contains("lower first") && !last.contains("Lower A body."), "{last}");
+    }
+
+    #[test]
+    fn squash_title_on_a_stacked_branch_that_merged_main_leaves_out_main_commits_and_coauthors() {
+        for title in ["first", "last"] {
+            for author in [None, Some("Configured Person <configured@example.com>")] {
+                let f = fx();
+                let mut conf = format!("squash_title = \"{title}\"\n");
+                if let Some(a) = author {
+                    conf.push_str(&format!("commit_author = \"{a}\"\n"));
+                }
+                f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
+                commit_as_author(&f, "agent/lower", Some("main"), "lower-a", "Lower body.\n", "Lower Author", "lower@example.invalid", "lower title\n\nLower body.");
+                let lower_head = git::resolve(&f.bare, "refs/heads/agent/lower").unwrap().unwrap();
+                let _main_new = commit_as_author(&f, "main", Some("main"), "main-new", "Main body.\n", "Main Author", "main@example.invalid", "main new title\n\nMain body.");
+                commit_as_author(&f, "agent/upper", Some(&lower_head), "upper-one", "Upper one body.\n", "Ada", "ada@example.invalid", "upper first\n\nUpper one body.");
+                f.git(&["merge", "--no-ff", "-m", "merge main into upper", "main"]);
+                f.publish("agent/upper");
+                let head = commit_as_author(&f, "agent/upper", None, "upper-two", "Upper two body.\n", "Bob", "bob@example.invalid", "upper last\n\nUpper two body.");
+                let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+                let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+                let who = bare_git(&f, &["log", "-1", "--format=%an|%ae", &cand]);
+                let want = if title == "first" { "upper first" } else { "upper last" };
+                assert!(msg.starts_with(&format!("{want}\n")), "title {title}, author {author:?}: {msg}");
+                assert!(msg.contains("Upper one body.") && msg.contains("Upper two body."), "{msg}");
+                assert!(!msg.contains("main new title") && !msg.contains("Main body."), "main's merged commit is not the branch's: {msg}");
+                assert!(!msg.contains("Main Author") && !msg.contains("main@example.invalid"), "main's author is not a co-author: {msg}");
+                assert!(!msg.contains("lower title") && !msg.contains("Lower body."), "lower's commits stay out: {msg}");
+                if author.is_none() {
+                    assert_eq!(who, "Ada|ada@example.invalid", "{msg}");
+                    assert!(msg.contains("Co-authored-by: Bob <bob@example.invalid>"), "{msg}");
+                    assert!(!msg.contains("Co-authored-by: Ada"), "{msg}");
+                } else {
+                    assert_eq!(who, "Configured Person|configured@example.com", "{msg}");
+                    assert!(msg.contains("Ada <ada@example.invalid>") && msg.contains("Bob <bob@example.invalid>"), "{msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn squash_title_on_a_stacked_branch_skips_a_part_already_landed_on_main() {
+        for title in ["first", "last"] {
+            for author in [None, Some("Configured Person <configured@example.com>")] {
+                let f = fx();
+                let mut conf = format!("squash_title = \"{title}\"\n");
+                if let Some(a) = author {
+                    conf.push_str(&format!("commit_author = \"{a}\"\n"));
+                }
+                f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
+                commit_as_author(&f, "agent/lower", Some("main"), "lower-a", "Lower body.\n", "Lower Author", "lower@example.invalid", "lower title\n\nLower body.");
+                let lower_head = git::resolve(&f.bare, "refs/heads/agent/lower").unwrap().unwrap();
+                let _landed = commit_as_author(&f, "main", Some("main"), "landed", "Landed body.\n", "Landed Author", "landed@example.invalid", "landed title\n\nLanded body.");
+                commit_as_author(&f, "agent/upper", Some(&lower_head), "landed", "Landed body.\n", "Copy Author", "copy@example.invalid", "copy title\n\nCopy body.");
+                let head = commit_as_author(&f, "agent/upper", None, "own", "Own body.\n", "Bob", "bob@example.invalid", "own title\n\nOwn body.");
+                let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+                let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+                let who = bare_git(&f, &["log", "-1", "--format=%an|%ae", &cand]);
+                assert!(msg.starts_with("own title\n"), "title {title}, author {author:?}: {msg}");
+                assert!(msg.contains("Own body."), "{msg}");
+                assert!(!msg.contains("copy title") && !msg.contains("Copy body.") && !msg.contains("Landed body."), "the landed part is left out: {msg}");
+                assert!(!msg.contains("Copy Author") && !msg.contains("copy@example.invalid") && !msg.contains("Landed Author") && !msg.contains("landed@example.invalid"), "the landed author is not a co-author: {msg}");
+                if author.is_none() {
+                    assert_eq!(who, "Bob|bob@example.invalid", "{msg}");
+                    assert!(!msg.contains("Co-authored-by"), "{msg}");
+                } else {
+                    assert_eq!(who, "Configured Person|configured@example.com", "{msg}");
+                    assert!(msg.contains("Bob <bob@example.invalid>"), "{msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn squash_title_first_skips_an_empty_first_subject() {
+        for title in ["first", "last"] {
+            for author in [None, Some("Configured Person <configured@example.com>")] {
+                let f = fx();
+                let mut conf = format!("squash_title = \"{title}\"\n");
+                if let Some(a) = author {
+                    conf.push_str(&format!("commit_author = \"{a}\"\n"));
+                }
+                f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
+                f.git(&["checkout", "-q", "-B", "agent/empty", "main"]);
+                let path = f.d.path().join("w").join("first-empty");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "empty first\n").unwrap();
+                f.git(&["add", "-A"]);
+                f.git(&["commit", "-q", "--allow-empty-message", "-m", ""]);
+                f.publish("agent/empty");
+                commit_as_author(&f, "agent/empty", None, "second", "Second body.\n", "Ada", "ada@example.invalid", "next title\n\nSecond body.");
+                let head = commit_as_author(&f, "agent/empty", None, "third", "Third body.\n", "Bob", "bob@example.invalid", "last title\n\nThird body.");
+                let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+                let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+                let want = if title == "first" { "next title" } else { "last title" };
+                assert!(msg.starts_with(&format!("{want}\n")), "title {title}, author {author:?}: {msg}");
+                assert!(msg.contains("Second body.") && msg.contains("Third body."), "{msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn squash_title_when_below_and_main_leave_nothing_uses_the_empty_fallback() {
+        for title in ["first", "last"] {
+            for author in [None, Some("Configured Person <configured@example.com>")] {
+                let f = fx();
+                let mut conf = format!("squash_title = \"{title}\"\n");
+                if let Some(a) = author {
+                    conf.push_str(&format!("commit_author = \"{a}\"\n"));
+                }
+                f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
+                commit_as_author(&f, "agent/lower", Some("main"), "lower-a", "Lower body.\n", "Lower Author", "lower@example.invalid", "lower title\n\nLower body.");
+                let lower_head = git::resolve(&f.bare, "refs/heads/agent/lower").unwrap().unwrap();
+                commit_as_author(&f, "main", Some("main"), "main-new", "Main body.\n", "Main Author", "main@example.invalid", "main new title\n\nMain body.");
+                f.git(&["checkout", "-q", "-B", "agent/upper", &lower_head]);
+                f.git(&["merge", "--no-ff", "-m", "merge main into upper", "main"]);
+                let head = f.publish("agent/upper");
+                let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+                let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
+                assert_eq!(msg, format!("merge {}", &head[..12]), "title {title}, author {author:?}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn squash_title_on_a_one_commit_branch_is_the_same_with_first_or_last() {
+        let run = |title: &str, author: Option<&str>| -> String {
+            let f = fx();
+            let mut conf = format!("squash_title = \"{title}\"\n");
+            if let Some(a) = author {
+                conf.push_str(&format!("commit_author = \"{a}\"\n"));
+            }
+            f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
+            let head = commit_as_author(&f, "agent/one", Some("main"), "only", "Only body.\n", "Ada", "ada@example.invalid", "only title\n\nOnly body.");
+            let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+            let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+            bare_git(&f, &["log", "-1", "--format=%B", &cand])
+        };
+        for author in [None, Some("Configured Person <configured@example.com>")] {
+            let first = run("first", author);
+            let last = run("last", author);
+            assert_eq!(first, last, "one commit has one title");
+            assert!(first.starts_with("only title\n"), "{first}");
+            assert!(first.contains("Only body."), "{first}");
+        }
+    }
+
     /// The queue's helpers on the shared fixture.
     trait Queue {
         fn queue(&self, branch: &str);

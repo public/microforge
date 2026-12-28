@@ -19,6 +19,9 @@
 //! # Who the merge queue's squashed commits are by (mf-d9bo): author and committer, with everyone
 //! # else in one `Co-authored-by` block at the end of the message.
 //! # commit_author = "Name <address>"
+//! # What titles the merge queue's squashed commit (mf-9r2u): "last" (the default, its last commit's
+//! # subject) or "first" (the first commit the branch really brings).
+//! # squash_title = "first"
 //! ```
 
 use crate::git;
@@ -82,13 +85,25 @@ pub struct RepoConfig {
     /// Unset or not in that form: the queue's commits are as they were.
     #[serde(default)]
     pub commit_author: Option<String>,
+    /// Which commit's subject titles a squashed merge-queue commit (mf-9r2u): `"first"` or
+    /// `"last"` (the default). An unknown value is read as `"last"` and named by the CI check.
+    #[serde(default)]
+    pub squash_title: Option<String>,
 }
 
 /// The keys `RepoConfig` knows: another key is ignored at load (an older or newer mf's file), and
 /// refused by the CI check.
-const KNOWN_KEYS: [&str; 12] = [
-    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author",
+const KNOWN_KEYS: [&str; 13] = [
+    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author", "squash_title",
 ];
+
+/// Which commit's subject titles a squashed merge-queue commit (mf-9r2u).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SquashTitle {
+    First,
+    #[default]
+    Last,
+}
 
 /// The merge queue's batch-size settings (mf-olrp): the largest batch that passes with
 /// probability `pass_chance`, over an exponentially weighted history of `remember` branches.
@@ -116,7 +131,8 @@ impl RepoConfig {
     }
 
     /// As `load`, but what this mf can't use is left out and named: unknown keys, an unusable
-    /// `commit_author`. For callers that fall back to defaults; one that refuses on an error uses `load`.
+    /// `commit_author`, an unknown `squash_title`. For callers that fall back to defaults; one that
+    /// refuses on an error uses `load`.
     pub fn load_noted(repo: &Path) -> Result<(RepoConfig, Vec<String>)> {
         match git::read_blob(repo, &format!("{}:{PATH}", crate::base::MAIN))? {
             None => Ok((RepoConfig::default(), vec![])),
@@ -132,12 +148,30 @@ impl RepoConfig {
         for k in &unknown {
             t.remove(k);
         }
+        // A wrong type for this one key falls back to its default instead of failing the whole
+        // file; the rest of the config still counts. The strict check still refuses it.
+        let bad_title = match t.get("squash_title") {
+            Some(v) if !v.is_str() => {
+                let said = v.to_string();
+                t.remove("squash_title");
+                Some(said)
+            }
+            _ => None,
+        };
         let c: RepoConfig = toml::Value::Table(t).try_into().with_context(|| format!("{PATH} on main"))?;
         let mut notes: Vec<String> = unknown.iter().map(|k| format!("ignoring the unknown key {k:?}")).collect();
+        if let Some(v) = bad_title {
+            notes.push(format!("squash_title {v} must be \"first\" or \"last\": using \"last\""));
+        }
         if let Some(v) = &c.commit_author
             && crate::credit::parse_identity(v).is_none()
         {
             notes.push(format!("commit_author {v:?} is not \"Name <address>\": ignored"));
+        }
+        if let Some(v) = &c.squash_title
+            && !matches!(v.as_str(), "first" | "last")
+        {
+            notes.push(format!("squash_title {v:?} must be \"first\" or \"last\": using \"last\""));
         }
         Ok((c, notes))
     }
@@ -145,6 +179,15 @@ impl RepoConfig {
     /// `commit_author` when it is a good `Name <address>`.
     pub fn commit_author(&self) -> Option<(String, String)> {
         self.commit_author.as_deref().and_then(crate::credit::parse_identity)
+    }
+
+    /// Which commit's subject titles a squash: `"first"` or `"last"` (the default). An unknown
+    /// value reads as the default.
+    pub fn squash_title(&self) -> SquashTitle {
+        match self.squash_title.as_deref() {
+            Some("first") => SquashTitle::First,
+            _ => SquashTitle::Last,
+        }
     }
 
     /// `load`, but a broken config logs once per distinct error and falls back to the defaults
@@ -240,6 +283,11 @@ impl RepoConfig {
             && crate::credit::parse_identity(v).is_none()
         {
             bail!("commit_author {v:?} must be \"Name <address>\"");
+        }
+        if let Some(v) = &c.squash_title
+            && !matches!(v.as_str(), "first" | "last")
+        {
+            bail!("squash_title {v:?} must be \"first\" or \"last\"");
         }
         let (_, problems) = c.merge_queue_settings();
         if !problems.is_empty() {
@@ -387,6 +435,54 @@ mod tests {
         assert!(RepoConfig::check("commit_author = \"A B <a@b.c>\"\n").is_ok());
         let (c, notes) = RepoConfig::parse_lenient("commit_author = \"A <a@b.c\\n>\"\n").unwrap();
         assert_eq!((c.commit_author(), notes.len()), (None, 1), "a control character in the address");
+    }
+
+    #[test]
+    fn squash_title_takes_first_or_last_and_refuses_an_unknown_value() {
+        assert_eq!(RepoConfig::default().squash_title(), SquashTitle::Last);
+        let (c, notes) = RepoConfig::parse_lenient("squash_title = \"first\"\n").unwrap();
+        assert!(notes.is_empty(), "a known key with a valid value notes nothing: {notes:?}");
+        assert_eq!(c.squash_title(), SquashTitle::First);
+        let (c, notes) = RepoConfig::parse_lenient("squash_title = \"last\"\n").unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(c.squash_title(), SquashTitle::Last);
+        let (c, _) = RepoConfig::parse_lenient("").unwrap();
+        assert_eq!(c.squash_title(), SquashTitle::Last);
+        assert!(RepoConfig::check("squash_title = \"first\"\n").is_ok());
+        assert!(RepoConfig::check("squash_title = \"last\"\n").is_ok());
+        assert!(RepoConfig::check("squash_title = \"first\"\ncommit_author = \"Alex <a@x.org>\"\n").is_ok());
+        let (c, notes) = RepoConfig::parse_lenient("squash_title = \"newest\"\n").unwrap();
+        assert_eq!(c.squash_title(), SquashTitle::Last, "an unknown value reads as the default");
+        assert_eq!(notes.len(), 1, "one note, so one log line: {notes:?}");
+        assert!(notes[0].contains("squash_title") && notes[0].contains("\"newest\"") && notes[0].contains("\"last\""), "{notes:?}");
+        assert!(RepoConfig::check("squash_title = \"newest\"\n").is_err());
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), PATH, "squash_title = \"newest\"\n");
+        assert_eq!(RepoConfig::load_or_default(&f.bare).squash_title(), SquashTitle::Last);
+        assert_eq!(RepoConfig::load_or_default(&f.bare).squash_title(), SquashTitle::Last);
+    }
+
+    #[test]
+    fn squash_title_wrong_type_falls_back_to_last_and_keeps_the_rest_of_the_config() {
+        let s = "reviewers = [\"rev\"]\nbatch_linger_s = 7\ncommit_author = \"Alex <a@x.org>\"\nsquash_title = 1\nmerge_queue = { min_batch = 2, max_batch = 5 }\n";
+        let (c, notes) = RepoConfig::parse_lenient(s).unwrap();
+        assert_eq!(c.reviewers, ["rev"], "the rest of the file stands");
+        assert_eq!(c.batch_linger_s, 7);
+        assert_eq!(c.commit_author(), Some(("Alex".into(), "a@x.org".into())));
+        let (m, problems) = c.merge_queue_settings();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((m.min_batch, m.max_batch), (2, 5));
+        assert_eq!(c.squash_title(), SquashTitle::Last);
+        assert_eq!(notes.len(), 1, "one note, so one log line: {notes:?}");
+        assert!(notes[0].contains("squash_title") && notes[0].contains("last"), "{notes:?}");
+        assert!(RepoConfig::check(s).is_err(), "the strict check refuses the wrong type");
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), PATH, s);
+        let c = RepoConfig::load_or_default(&f.bare);
+        assert_eq!(c.reviewers, ["rev"], "load_or_default keeps the other settings");
+        assert_eq!(c.commit_author(), Some(("Alex".into(), "a@x.org".into())));
+        assert_eq!(c.batch_linger_s, 7);
+        assert_eq!(c.squash_title(), SquashTitle::Last);
     }
 
     #[test]

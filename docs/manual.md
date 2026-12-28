@@ -635,9 +635,14 @@ git config --global credential.https://home1.local:20000.helper \
   `Co-authored-by` and "Generated with" lines are dropped; a bot is a person here. A branch whose
   commits are all by one bot keeps it as author (the committer is still `commit_author`). A branch
   that already is one commit on main's head lands as pushed. Unset or not `Name <address>` (logged
-  once): as before. A key this mf doesn't know in `.mf/config.toml` is ignored (logged once) when
-  read, and refused by CI's config check. The approval page also shows the commit author, who pushed
-  the branch and its co-authors. The queue also leaves out a branch whose
+  once): as before.
+  `squash_title = "first"` or `"last"` (default) chooses which commit's subject titles a squashed
+  commit: the first commit the branch brings, or its last. The rest of the message is unchanged.
+  Any other value counts as `"last"`, is logged once, and fails CI's config check. An older mf
+  that doesn't know `squash_title` ignores the key, and its config check refuses it. A key this mf
+  doesn't know in `.mf/config.toml` is ignored (logged once) when read, and refused by CI's config
+  check. The approval page also shows the commit author, who
+  pushed the branch and its co-authors. The queue also leaves out a branch whose
   every change is already on `main`, such as one whose squashed copy was merged.
 - **A git dependency of a web project (mf-zumk):** one of a public GitHub repository under
   `public/`, pinned to a commit, is fetched by the fetch box from codeload.github.com as an archive.

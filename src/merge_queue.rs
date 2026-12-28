@@ -1406,12 +1406,25 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
         Err(files) => return Ok(Err(files)),
     };
     let commits = branch_commits(repo, head, main, below)?;
-    if let Some(ca) = crate::repoconf::RepoConfig::load_or_default(repo).commit_author() {
-        let (msg, author) = credited_message(repo, &commits, head, &ca, pusher)?;
+    let conf = crate::repoconf::RepoConfig::load_or_default(repo);
+    let title = conf.squash_title();
+    if let Some(ca) = conf.commit_author() {
+        let (msg, author) = credited_message(repo, &commits, head, &ca, pusher, title)?;
         return Ok(Ok(commit_squashed_as(repo, &tree, base, &author, &ca, &msg)?));
     }
-    let (msg, authors) = squash_message(repo, &commits, head)?;
+    let (msg, authors) = squash_message(repo, &commits, head, title)?;
     Ok(Ok(commit_squashed(repo, &tree, base, &authors, &msg)?))
+}
+
+/// The subject a squash is titled with, from the subjects of `branch_commits` in order: the first
+/// commit's or the last's, as the repo's `squash_title` says (mf-9r2u).
+fn squash_title_of(subjects: &[String], title: crate::repoconf::SquashTitle) -> Option<&str> {
+    use crate::repoconf::SquashTitle;
+    match title {
+        SquashTitle::First => subjects.iter().find(|s| !s.is_empty()),
+        SquashTitle::Last => subjects.last(),
+    }
+    .map(String::as_str)
 }
 
 /// The wicket caller recorded as `git_ref`'s last pusher (mf-d9bo), for the squash's credit.
@@ -1423,7 +1436,14 @@ fn pusher_of(forge: &Forge, repo_name: &str, git_ref: &str) -> Option<String> {
 /// The message of a squash under the repo's `commit_author` (mf-d9bo), and its author: the
 /// configured identity, or the one bot that wrote every commit. Same layout as `squash_message`,
 /// but the trailers of every message and everyone to credit are one block at the end.
-fn credited_message(repo: &Path, commits: &[String], head: &str, ca: &(String, String), pusher: Option<&str>) -> Result<(String, (String, String))> {
+fn credited_message(
+    repo: &Path,
+    commits: &[String],
+    head: &str,
+    ca: &(String, String),
+    pusher: Option<&str>,
+    title: crate::repoconf::SquashTitle,
+) -> Result<(String, (String, String))> {
     use crate::credit;
     let mut subjects = vec![];
     let mut bodies = vec![];
@@ -1438,8 +1458,8 @@ fn credited_message(repo: &Path, commits: &[String], head: &str, ca: &(String, S
     }
     let sifted = credit::sift(&bodies);
     let mut msg = String::new();
-    if let Some(last) = subjects.last() {
-        msg.push_str(last);
+    if let Some(heading) = squash_title_of(&subjects, title) {
+        msg.push_str(heading);
         msg.push('\n');
         if commits.len() > 1 {
             msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
@@ -1514,7 +1534,13 @@ fn merge_tree(repo: &Path, onto: &str, head: &str) -> Result<std::result::Result
 /// commits; the lower branch's are in its own candidate's message.
 fn branch_commits(repo: &Path, head: &str, main: Option<&str>, below: Option<&str>) -> Result<Vec<String>> {
     let o = match (below, main) {
-        (Some(b), _) => git_output(repo, &["log", "--reverse", "--no-merges", "--format=%H", &format!("{b}..{head}")])?,
+        // Leave out both the lower branch's commits and anything main already has (by content):
+        // a stacked branch that merged main must not report main's commits as its own.
+        (Some(b), Some(m)) => git_output(
+            repo,
+            &["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}"), &format!("^{b}")],
+        )?,
+        (Some(b), None) => git_output(repo, &["log", "--reverse", "--no-merges", "--format=%H", &format!("{b}..{head}")])?,
         (None, Some(m)) => git_output(repo, &["log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", &format!("{m}...{head}")])?,
         (None, None) => git_output(repo, &["log", "--reverse", "--no-merges", "--format=%H", head])?,
     };
@@ -1526,20 +1552,27 @@ fn commit_field(repo: &Path, commit: &str, field: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&git_output(repo, &["log", "-1", &format!("--format={field}"), commit])?.stdout).trim_end().to_string())
 }
 
-/// The squashed commit's message, and the authors to credit, in commit order. The subject is the
-/// last commit's title, which says what the branch ended as (Alex, mf-cu4: a first commit's
-/// "protocol 37" landed though a later one renumbered it to 36).
-fn squash_message(repo: &Path, commits: &[String], head: &str) -> Result<(String, Vec<(String, String)>)> {
+/// The squashed commit's message, and the authors to credit, in commit order. By default the
+/// title is the last commit's, which says what the branch ended as (Alex, mf-cu4: a first commit's
+/// "protocol 37" landed though a later one renumbered it to 36); `squash_title = "first"` picks
+/// the first commit `branch_commits` brings instead.
+fn squash_message(
+    repo: &Path,
+    commits: &[String],
+    head: &str,
+    title: crate::repoconf::SquashTitle,
+) -> Result<(String, Vec<(String, String)>)> {
     let mut msg = String::new();
     let mut authors: Vec<(String, String)> = vec![];
-    let last = match commits.last() {
-        Some(c) => commit_field(repo, c, "%s")?,
-        None => String::new(),
-    };
+    let mut subjects = Vec::with_capacity(commits.len());
+    for c in commits {
+        subjects.push(commit_field(repo, c, "%s")?);
+    }
     for (k, c) in commits.iter().enumerate() {
-        let (subject, body) = (commit_field(repo, c, "%s")?, commit_field(repo, c, "%b")?);
+        let subject = &subjects[k];
+        let body = commit_field(repo, c, "%b")?;
         if k == 0 {
-            msg.push_str(&last);
+            msg.push_str(squash_title_of(&subjects, title).unwrap_or(""));
             msg.push('\n');
             if commits.len() > 1 {
                 msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
