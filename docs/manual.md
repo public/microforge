@@ -2,7 +2,9 @@
 
 An agent-first code forge for people and their agents: one `mf` binary that serves git over
 HTTP, gates `main`, and runs CI. What it is and a first try are in the
-[README](../README.md), its design in [DESIGN.md](../DESIGN.md).
+[README](../README.md), its design in [DESIGN.md](../DESIGN.md). A guided first run with two
+agents, a reviewer and the merge queue is in the [tutorial](tutorial.md); turning on web pages,
+passkeys and protecting a path is in [Web pages and passkeys](how-to/web-pages.md).
 
 ## Run it
 
@@ -18,8 +20,9 @@ $MF serve --root ~/.microforge             # as its mf.toml says
 ```
 
 `mf token list` also says when each token was last used. A week before a token that was used in
-the last 30 days expires, mf asks its person to keep it 90 more days, with a passkey (mf passkey
-enrol; mf.toml's `[web]`), and tells them at their linked wicket identity (`mf identity add`), with
+the last 30 days expires, mf asks its person to keep it 90 more days, with a passkey (turning on
+`[web]` and enrolling: [Web pages and passkeys](how-to/web-pages.md)), and tells them at their
+linked wicket identity (`mf identity add`), with
 one reminder. Approving moves the same token's expiry: its secret stays as it is. With no answer
 it expires as before. Only the person's passkey approves; no token renews itself or another
 (mf-hz1.6).
@@ -550,16 +553,16 @@ git config --global credential.https://home1.local:20000.helper \
   "deploy/wicket/program/release.toml", "deploy/wicket/deploy.sh", "deploy/wicket/mf.yaml",
   "deploy/wicket/build.sh", "deploy/verify-release.sh", "deploy/release-signing.pub",
   "deploy/wicket/program/github.toml"]` (`**` any
-  segments, `*` within one). The policy file itself always is. `mf merge` of a branch that changes
-  one is held, and asks the token's person to approve exactly that merge (repo, branch, commit and
-  paths) at a link; once approved, the same `mf merge` goes through, and the audit names the
-  approval. The policy is always main's, never the branch's. Everything else merges on green CI.
+  segments, `*` within one). The policy file itself always is. How to write the policy and approve a
+  merge is in [Web pages and passkeys](how-to/web-pages.md); a merge that changes one is held until
+  the token's person approves exactly that merge (repo, branch, commit and paths), and the audit
+  names the approval. The policy is always main's, never the branch's. Everything else merges on
+  green CI.
   What a branch changes is read from its merge base with main (mf-o17n), so a branch based before
   a change to a protected file doesn't read as reverting it; with no common history, several merge
   bases, or a git that can't say, it is compared with main itself (an error never means "nothing
   protected"). The approved digest covers each path's tree entry (mode, type and object) at that
-  base and in the branch, and the
-  approval page shows the diff from the same base. What lands is a fast-forward of main, checked
+  base and in the branch. What lands is a fast-forward of main, checked
   against main itself: when main changed a signed file meanwhile, the merged version is asked
   for once more, and the branch queues by itself once that is approved.
   An approval (and a reviewer's approve or changes verdict) carries over when the merge queue
@@ -574,20 +577,16 @@ git config --global credential.https://home1.local:20000.helper \
 - **Unresolved threads (mf-t50.5), opt-in.** `unresolved_threads_hold = true` in `.mf/policy.toml`
   holds a branch's merge while its review has threads open or addressed, naming each; resolved
   and dismissed ones don't hold it. Off by default: threads, like verdicts, are notes.
-- **Passkeys (mf-ys9.1).** With `[web]` in mf.toml (`origin`, the https:// origin, or http://localhost to try it out, mf's pages are
-  served at, and `rp_id`, its host), a person can enrol a passkey: `mf passkey enrol` prints a
-  one-time link (10 minutes) to open in their browser. Approvals ask that person to approve one
-  exact action with it: `mf passkey approve "<action>" [--wait S]` prints a link; the page shows the
-  action and signs a challenge bound to that text, and mf keeps what was signed. `mf passkey list`
-  and `revoke` manage them. A merge that changes human-only paths is approved the same way (mf-sxdi):
-  the queue asks as soon as the branch is approved and green (it stays out of the queue until the
-  approval exists, then queues itself), and the signed text names the commit, the protected paths
-  and a sha256 of what the merge changes in them (each path's blob in main and in the branch, worked
-  out by mf from the repo, never from the page), so a changed protected file, or main changing it,
-  is another action the old approval doesn't cover. The approval page (`/ui/approve/<id>`) shows
-  that protected diff first and in full, then the branch's title, author, reviewer and a link to the
-  whole diff; the diff block wraps or scrolls inside itself, so the page doesn't scroll sideways on
-  a phone.
+- **Passkeys (mf-ys9.1).** Turning on `[web]`, enrolling a passkey, protecting a path and approving
+  a merge are in [Web pages and passkeys](how-to/web-pages.md). Approvals ask that person to approve
+  one exact action with it: `mf passkey approve "<action>" [--wait S]` prints a link; the page shows
+  the action and signs a challenge bound to that text, and mf keeps what was signed. `mf passkey
+  list` and `revoke` manage them. A merge that changes human-only paths is approved the same way
+  (mf-sxdi): the queue asks as soon as the branch is approved and green (it stays out of the queue
+  until the approval exists, then queues itself), and the signed text names the commit, the
+  protected paths and a sha256 of what the merge changes in them (each path's blob in main and in
+  the branch, worked out by mf from the repo, never from the page), so a changed protected file, or
+  main changing it, is another action the old approval doesn't cover.
   A merge's request has no end time (mf-elq1), and `/ui/needs` shows one per branch. It stays open
   while the branch's head is the commit it names, its protected files read as it says and something
   still waits for it. A new head is not signable until its merge is asked for; the same version of
@@ -603,7 +602,7 @@ git config --global credential.https://home1.local:20000.helper \
   it. Free-text requests (`mf passkey approve`) have no branch to compare with and keep 1 hour.
   ES256 passkeys only, with user verification. The pages and their public
   ceremony endpoints need no token (an enrolment has its code, an approval needs the person's
-  passkey); everything else does. Human-only paths (mf-spl.1) will ask for these approvals.
+  passkey); everything else does.
   `<origin>/ui/signin` signs a browser in with a passkey: a session cookie (12 hours, HttpOnly,
   Secure, SameSite=Strict) that acts as the person, read-only, for mf's pages and API but never
   git. The person's role is that of their own live tokens, checked on every request, so revoking

@@ -54,8 +54,8 @@ that write code tokens that can't merge, and let a reviewer do the merging.
 ### What needs you
 
 A repository can list paths, such as its CI workflows, that only a person may change. mf shows you exactly
-what the branch changes there, and you approve it with a passkey (with `[web]` set in mf.toml; the manual
-has the setup), which an agent can't do with its token. Give every agent its own token, held to some
+what the branch changes there, and you approve it with a passkey (with `[web]` set in mf.toml;
+[Web pages and passkeys](docs/how-to/web-pages.md) has the setup), which an agent can't do with its token. Give every agent its own token, held to some
 repositories and to branches like `agent/*`. The audit log records each review and merge as "this agent,
 for this person", and shows if an earlier line was changed.
 
@@ -110,11 +110,12 @@ cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 export MF_TOKEN=$(mf token add --root ~/.microforge --user me --new-person --role owner)
 mf serve --root ~/.microforge --listen 127.0.0.1:8470 2> ~/.microforge/serve.log &
+MF_TRY_PID=$!
 sleep 3; cat ~/.microforge/serve.log
 ```
 
 The log should end with `listening on http://127.0.0.1:8470`. If it says `Address already in use`, run the
-last two lines again with another port, and use that port in `MF_URL` too. A new server waits up to 25
+last three lines again with another port, and use that port in `MF_URL` too. A new server waits up to 25
 seconds for an old one to stop: repeat the `cat` until it says `listening`.
 
 Make a repository with one test, and push it on a branch:
@@ -144,7 +145,7 @@ mf merge agent/demo-1-first
 
 For an agent, make a token that can push but not merge:
 `mf token add --agent my-agent --repos demo --push 'agent/*' --no-merge`. To stop the server, run
-`kill %1` in the terminal where you started it. To remove everything, delete `~/.microforge`, `~/mf-demo`
+`kill "$MF_TRY_PID"` in the terminal where you started it. To remove everything, delete `~/.microforge`, `~/mf-demo`
 and the clone. Cargo's downloaded crates stay in `~/.cargo`, which you'll want to keep if you use Rust otherwise.
 
 ## Where the tests run
@@ -176,8 +177,11 @@ mf is young. Commands, config and stored data will still change. Missing:
 - teams, signing up, and removing someone: the server's owner adds each person with `mf token add`;
 - git over SSH, and ready-made downloads.
 
-[The manual](docs/manual.md) has everything else: all commands, the queue's rules, tokens, passkeys,
-backups, mirrors, Git LFS, and running mf in wicket.
+## Where next
+
+- [Tutorial: two agents and a reviewer](docs/tutorial.md)
+- [Turn on web pages, enrol a passkey, protect a path](docs/how-to/web-pages.md)
+- [The manual](docs/manual.md): all commands, the queue's rules, tokens, backups, mirrors, Git LFS, and running mf in wicket.
 
 ## Contributing
 
