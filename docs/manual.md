@@ -29,7 +29,9 @@ it expires as before. Only the person's passkey approves; no token renews itself
 
 Without `--root`, `mf token add/list/revoke` ask the server (`MF_URL`, `MF_TOKEN`), for a
 server whose data root you can't reach (mf in a wicket box). A token mints only an agent's token,
-for its own person, no wider than itself: the same repos or fewer, expiring no later.
+for its own person, no wider than itself: the same repos or fewer, expiring no later. Over the
+API `--role` may only be `agent` and `--new-person` is refused; an owner or reader token needs
+`--root` on the server's machine, and `--read-only` makes a read-only token over the API.
 
 ```sh
 mf token add --agent builder --repos wicket --expires 30d   # the token alone on stdout
@@ -75,7 +77,7 @@ mf merge --queue agent/a agent/b           # the merge queue: each tested on mai
 mf merge --queue --when-green agent/a     # record it now: mf queues it the moment its own CI passes on that head,
                                           # and tells you if that CI fails or the head moves (then the request lapses)
 mf merge --queue --first agent/urgent     # leads the next batch when the running one ends (alone on main only while the queue is held on a red main; audited); mf ci run --first does the same for a CI slot
-mf tag create v0.1.0 main -m "first release"   # tags name commits on main; they never move
+mf tag create v0.1.0 main -m "first release"   # tags name commits on main; protected tags never move
 
 # the agent reads the newest review, even after pushing fixes:
 mf review show agent/mf-1-fix-thing
@@ -518,7 +520,8 @@ git config --global credential.https://home1.local:20000.helper \
   `mf merge`.
 - Tags are plain git, as on GitHub (mf-wgx.13): any token that pushes branches may push, move or delete
   one. Main's `.mf/policy.toml` names protected tags (`protected_tags`, `v*` by default; `[]` protects
-  none): only an owner's token makes one, by `mf tag create <name> [<commit>]` or a push; it never moves
+  none): only a person's own owner token (and admin on the repository when grants exist) makes one,
+  by `mf tag create <name> [<commit>]` or a push; it never moves
   and is never deleted; and making one releases the commit's signed build, unchanged, as
   `<package>-release <tag>` (refused when the commit has no signed build, or for `vX`, no build of
   version X). With no commit, `mf tag create vX` tags the newest commit on main with a signed build of

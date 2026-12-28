@@ -471,14 +471,16 @@ mod tests {
         assert!(runner.lines().any(|l| l == "runner: may only run the \"ci\" profile's jobs and fetch its repos with git only (no LFS)"), "{runner}");
         assert!(!runner.contains("may push") && !runner.contains("merge on green CI"), "{runner}");
         // A runner also --read-only or --no-merge can't make the runner's calls: fetch only.
-        for (flag, text) in [("read-only", "read-only flag"), ("no-merge", "--no-merge flag")] {
+        for (flag, text, verb) in [("read-only", "read-only flag", "blocks"), ("no-merge", "--no-merge flag", "blocks")] {
             let mut v = json!({"user": "alex", "agent": "runner.ci", "role": "agent", "repos": ["rr"]});
             v[flag.replace('-', "_")] = json!(true);
             let t = whoami_text(&v);
-            assert!(t.lines().any(|l| l == format!("runner: its {text} blocks the runner's calls; may only fetch its repos with git only (no LFS)")), "{t}");
+            assert!(t.lines().any(|l| l == format!("runner: its {text} {verb} the runner's calls; may only fetch its repos with git only (no LFS)")), "{t}");
             assert!(!t.contains("run the \"ci\" profile's jobs"), "{t}");
             assert!(!t.contains("may push") && !t.contains("merge on green CI"), "{t}");
         }
+        let both = whoami_text(&json!({"user": "alex", "agent": "runner.ci", "role": "agent", "repos": ["rr"], "read_only": true, "no_merge": true}));
+        assert!(both.lines().any(|l| l == "runner: its read-only and --no-merge flags block the runner's calls; may only fetch its repos with git only (no LFS)"), "{both}");
 
         // A push limit without --no-merge keeps review, merge and repo writes with grants.
         let restricted = whoami_text(&json!({"user": "alex", "role": "agent", "push": ["agent/*"]}));
@@ -486,19 +488,19 @@ mod tests {
         assert!(!restricted.contains("may push any branch"), "{restricted}");
         assert!(restricted.lines().any(|l| l == "review and merge: with the right grants, review, approve and merge on green CI"), "{restricted}");
         assert!(restricted.lines().any(|l| l == "other writes: with the right grants, API tags, package uploads, create repos with maintain on *"), "{restricted}");
-        assert!(restricted.lines().any(|l| l == "tags: protected API tags (v* by default) need a person's own owner token"), "{restricted}");
+        assert!(restricted.lines().any(|l| l == "tags: protected API tags (v* by default) need a person's own owner token and admin on the repository when grants exist"), "{restricted}");
         assert!(!restricted.lines().any(|l| l.starts_with("server:")));
         // Limited to some repos, it does not claim it can create repos.
         let scoped = whoami_text(&json!({"user": "alex", "role": "agent", "repos": ["demo"]}));
         assert!(scoped.contains("repos: only the repos demo") && !scoped.contains("create repos"), "{scoped}");
 
         // An owner's own token has owner-only server actions with the right grant; an owner-role
-        // token naming an agent says only what it cannot do on the server.
+        // token naming an agent says what it cannot do and what it still may.
         let owner = whoami_text(&json!({"user": "alex", "role": "owner"}));
         assert!(owner.lines().any(|l| l == "server: person's own owner token with admin on *: passkeys, identities, CI drain, revoke other tokens"), "{owner}");
         assert!(!owner.contains("administer"), "{owner}");
         let owner_agent = whoami_text(&json!({"user": "alex", "agent": "dev1", "role": "owner"}));
-        assert!(owner_agent.lines().any(|l| l == "server: cannot enrol or delete passkeys, change identities, set the CI drain or revoke other tokens"), "{owner_agent}");
+        assert!(owner_agent.lines().any(|l| l == "server: cannot enrol or delete passkeys, change identities or set the CI drain; may revoke itself and tokens it minted"), "{owner_agent}");
         assert!(!owner_agent.contains("administer") && !owner_agent.contains("owner-only") && !owner_agent.contains("list passkeys"), "{owner_agent}");
 
         // Extra read-only repos, expiry forms, and a server that sends fewer fields: say less, never guess.
@@ -508,7 +510,7 @@ mod tests {
         assert_eq!(super::reviews::time_left_words(7199), "2h");
         assert_eq!(super::reviews::time_left_words(86399), "1d");
         let past = whoami_text(&json!({"user": "alex", "role": "agent", "expires": "2000-01-01T00:00:00Z"}));
-        assert_eq!(past.lines().last(), Some("expired"), "{past}");
+        assert_eq!(past.lines().last(), Some("expired at 2000-01-01T00:00:00Z"), "{past}");
         let bad = whoami_text(&json!({"user": "alex", "role": "agent", "expires": "whenever"}));
         assert_eq!(bad.lines().last(), Some("expires whenever"), "{bad}");
         let bare = whoami_text(&json!({"user": "me"}));

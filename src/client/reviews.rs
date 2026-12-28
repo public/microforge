@@ -253,12 +253,12 @@ pub(super) fn whoami_text(v: &Value) -> String {
     let mut lines = vec![who];
     if let Some(profile) = runner {
         if read_only || no_merge {
-            let flag = match (read_only, no_merge) {
-                (true, true) => "read-only and --no-merge flags",
-                (true, false) => "read-only flag",
-                _ => "--no-merge flag",
+            let (flag, verb) = match (read_only, no_merge) {
+                (true, true) => ("read-only and --no-merge flags", "block"),
+                (true, false) => ("read-only flag", "blocks"),
+                _ => ("--no-merge flag", "blocks"),
             };
-            lines.push(format!("runner: its {flag} blocks the runner's calls; may only fetch its repos with git only (no LFS)"));
+            lines.push(format!("runner: its {flag} {verb} the runner's calls; may only fetch its repos with git only (no LFS)"));
         } else {
             lines.push(format!("runner: may only run the \"{profile}\" profile's jobs and fetch its repos with git only (no LFS)"));
         }
@@ -278,12 +278,12 @@ pub(super) fn whoami_text(v: &Value) -> String {
                 // on `*` and the token's own repo list to cover it, so say so only when unrestricted.
                 let create = if v.get("repos").is_none() { ", create repos with maintain on *" } else { "" };
                 lines.push(format!("other writes: with the right grants, API tags, package uploads{create}"));
-                lines.push("tags: protected API tags (v* by default) need a person's own owner token".to_string());
+                lines.push("tags: protected API tags (v* by default) need a person's own owner token and admin on the repository when grants exist".to_string());
                 if role == Some("owner") {
                     if v["agent"].as_str().is_none() {
                         lines.push("server: person's own owner token with admin on *: passkeys, identities, CI drain, revoke other tokens".to_string());
                     } else {
-                        lines.push("server: cannot enrol or delete passkeys, change identities, set the CI drain or revoke other tokens".to_string());
+                        lines.push("server: cannot enrol or delete passkeys, change identities or set the CI drain; may revoke itself and tokens it minted".to_string());
                     }
                 }
             }
@@ -331,7 +331,7 @@ fn expiry_line(e: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(e) {
         Ok(t) => {
             let left = (t.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
-            if left <= 0 { "expired".to_string() } else { format!("expires in {} ({e})", time_left_words(left)) }
+            if left <= 0 { format!("expired at {e}") } else { format!("expires in {} ({e})", time_left_words(left)) }
         }
         Err(_) => format!("expires {e}"),
     }

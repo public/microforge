@@ -2673,6 +2673,59 @@ fn a_token_minted_over_the_api_names_its_agent() {
     refused_says(&o, "--agent");
 }
 
+/// `mf token add` without --root drops no flag: --role other than agent and --new-person are
+/// refused before any request, and plain --role agent / --read-only over the API still work.
+#[test]
+fn token_add_over_the_api_refuses_root_only_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start(&root);
+    let add = |args: &[&str]| {
+        Command::new(MF)
+            .args(["token", "add"])
+            .args(args)
+            .env("MF_URL", &s.url)
+            .env("MF_TOKEN", &owner)
+            .env_remove("MF_ROOT")
+            .env_remove("MF_REPO")
+            .current_dir(outside_any_checkout())
+            .output()
+            .unwrap()
+    };
+    let before = json(&mf(&s, &owner, &["--json", "token", "list"]));
+    assert_eq!(before.as_array().unwrap().len(), 1, "{before}");
+    let r = refused(&add(&["--agent", "foo", "--role", "reader", "--expires", "1h"]), "--role reader");
+    assert!(r.contains("--role reader needs --root") && r.contains("--read-only"), "{r}");
+    let r = refused(&add(&["--agent", "foo", "--role", "owner", "--expires", "1h"]), "--role owner");
+    assert!(r.contains("--role owner needs --root"), "{r}");
+    let r = refused(&add(&["--user", "newbie", "--agent", "foo", "--new-person", "--expires", "1h"]), "--new-person");
+    assert!(r.contains("--new-person needs --root"), "{r}");
+    let after = json(&mf(&s, &owner, &["--json", "token", "list"]));
+    assert_eq!(after.as_array().unwrap().len(), 1, "no token minted: {after}");
+    // The refusal is the client's own, before any request.
+    let o = Command::new(MF)
+        .args(["token", "add", "--agent", "foo", "--role", "reader"])
+        .env("MF_URL", "http://127.0.0.1:9")
+        .env("MF_TOKEN", "mf_unused")
+        .env_remove("MF_ROOT")
+        .output()
+        .unwrap();
+    let r = refused(&o, "--role reader");
+    assert!(r.contains("--role reader needs --root") && !r.contains("talking to"), "{r}");
+    // Plain --role agent works over the API, and --read-only gives a read-only token.
+    let plain = ok(&add(&["--agent", "plain", "--role", "agent", "--expires", "1h"])).trim().to_string();
+    assert!(plain.starts_with("mf_"));
+    let ro = ok(&add(&["--agent", "follower", "--expires", "1h", "--read-only"])).trim().to_string();
+    assert!(ro.starts_with("mf_"));
+    let rows = json(&mf(&s, &owner, &["--json", "token", "list"]));
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let row = |agent: &str| rows.iter().find(|t| t["agent"] == agent).unwrap_or_else(|| panic!("no {agent}: {rows:?}"));
+    assert_eq!((row("plain")["read_only"].as_bool(), row("follower")["read_only"].as_bool()), (Some(false), Some(true)));
+    assert!(ok(&mf(&s, &owner, &["token", "list"])).contains("follower for alex (agent) all repos, read-only"));
+}
+
 #[test]
 fn serve_caps_requests_at_once_push_size_and_token_minting() {
     use std::io::{Read, Write};
@@ -6048,7 +6101,8 @@ fn tags_are_on_main_and_never_move() {
     let msg = ok(&git(&work, &["tag", "-l", "--format=%(contents)", "v0.1.0"]));
     assert!(msg.contains("first release") && msg.contains("Tagged by alex through microforge."), "{msg}");
 
-    // And no push makes, moves or deletes one, the owner's included.
+    // A pushed tag still has to pass the checks: moving or deleting a protected one, or creating
+    // one off main, is refused, the owner's included.
     let owner_remote = format!("{}/git/t.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
     refused(&git(&work, &["push", "-q", &owner_remote, "HEAD:refs/tags/v9"]), "pushing a tag");
     refused(&git(&work, &["push", "-q", "-f", &owner_remote, &format!("{off_main}:refs/tags/v0.1.0")]), "moving a tag");

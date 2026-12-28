@@ -2393,7 +2393,7 @@ impl Forge {
 
     /// Tag a commit on main (owner). The tag is annotated, its tagger
     /// microforge and its message naming who asked; it never moves and is
-    /// never deleted, and no push may make one.
+    /// never deleted. A protected tag is made by this or by a push.
     pub fn tag_create(&self, p: &Principal, repo_name: &str, name: &str, rev: Option<&str>, message: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let protected = crate::policy::tag_protected(&repo, name);

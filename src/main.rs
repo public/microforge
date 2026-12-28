@@ -109,26 +109,33 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum ReleaseCmd {
-    /// Make a CI release key (Ed25519, PKCS#8 PEM, 0600) at --out, which must not exist, and print
-    /// its public key and id. Keep it where only mf's server reads it ([release] key_file).
+    /// Make a release signing key
+    ///
+    /// Creates an Ed25519 key in PKCS#8 PEM format at --out (mode 0600; must not exist), and
+    /// prints its public key and id. Set the file as [release] key_file in mf.toml or release.toml
+    /// beside it, with [release] environment (e.g. mf-ci).
     Keygen {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Print a key's public key (base64url) and id (the first 16 hex digits of its sha256).
+    /// Print a signing key's public key and id
+    ///
+    /// Prints the public key in base64url and the id (the first 16 hex digits of its sha256).
     Pubkey {
         #[arg(long)]
         key: PathBuf,
     },
-    /// Verify a CI release signature (<artifact>.sig) against a pinned public key. Checks the
-    /// claims given with --claim-repo, --ref, --environment and --commit; each omitted claim is
-    /// listed on stderr as not checked.
+    /// Verify a signed release artifact
+    ///
+    /// Checks an artifact's `.sig` file against a pinned public key, and checks the claims
+    /// given with --claim-repo, --ref, --environment and --commit. Each omitted claim is listed
+    /// on stderr as not checked.
     Verify {
         /// The artifact file (e.g. mf).
         artifact: PathBuf,
         /// Its .sig file.
         sig: PathBuf,
-        /// The pinned public key: PEM SubjectPublicKeyInfo or base64url raw (e.g. deploy/release-signing.pub).
+        /// The pinned public key: PEM SubjectPublicKeyInfo or base64url raw.
         #[arg(long)]
         pubkey: PathBuf,
         /// The artifact name the claims must name (default: the file's name).
@@ -151,14 +158,20 @@ enum ReleaseCmd {
 
 #[derive(Subcommand)]
 enum BackupCmd {
-    /// One backup, as mf serve makes them on its schedule.
+    /// Back up the data root now
+    ///
+    /// Makes one backup to the configured S3-compatible store, as the server does on its
+    /// schedule.
     Now {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Download a backup from the S3 store for restore.sh: manifests, the chain's tarballs, restore kit and package files; --logs adds CI logs last.
+    /// Download a backup for a restore
+    ///
+    /// Downloads the manifests, the chain's tarballs, the restore kit and package files from the
+    /// S3-compatible store. With --logs, also downloads the current CI logs last.
     Fetch {
         /// Where to put them: <into>/<tarball> and <into>/packages/.
         #[arg(long)]
@@ -177,7 +190,9 @@ enum BackupCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Verify a backup manifest's signature and every file it lists (size and sha256).
+    /// Verify a backup's signature and files
+    ///
+    /// Checks the manifest's signature and every file it lists, by size and sha256.
     Verify {
         /// The manifest file, beside the backup's downloaded files.
         manifest: PathBuf,
@@ -197,10 +212,13 @@ enum BackupCmd {
         #[arg(long)]
         packages_dir: Option<PathBuf>,
     },
-    /// Unpack a backup tarball (zstd, gzip or plain) into a directory; zstd is decompressed
-    /// in-process, so no zstd(1) is needed (restore.sh uses this).
+    /// Unpack a backup tarball into a directory
+    ///
+    /// Handles zstd, gzip or plain tarballs; zstd is decompressed in-process.
     Unpack { file: PathBuf, dir: PathBuf },
-    /// List a manifest's backup chain oldest first: the weekly full, then each daily increment to this one (for restore.sh).
+    /// List a backup's chain of files
+    ///
+    /// Lists oldest first: the weekly full backup, then each daily increment up to this manifest.
     Chain {
         /// The manifest file whose chain to read.
         manifest: PathBuf,
@@ -211,21 +229,27 @@ enum BackupCmd {
         #[arg(long, alias = "fingerprint")]
         key_fingerprint: Option<String>,
     },
-    /// What the S3 store holds: each tarball's name, size and time, and the package files' count and size.
+    /// List backups in the store
+    ///
+    /// Shows each tarball's name, size and time, and the package files' count and size.
     List {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Check the newest backup's signed manifest and files and a random sample of LFS objects now.
+    /// Check the newest backup and sample stored objects
+    ///
+    /// Verifies the newest backup's signed manifest and files and a random sample of LFS objects.
     Scrub {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// The backup schedule, last upload, and the last scrub's result.
+    /// Show the backup schedule and last results
+    ///
+    /// Reports the schedule, the last upload and the last scrub's result.
     Status {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
@@ -236,14 +260,18 @@ enum BackupCmd {
 
 #[derive(Subcommand)]
 enum MirrorCmd {
-    /// Push every configured mirror now (or -R's repo), recording the results.
+    /// Push configured mirrors now
+    ///
+    /// Pushes every configured mirror, or the repo named by -R, and records the results.
     Push {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Each configured mirror's schedule, last attempt, last success and last failure.
+    /// Show mirror schedules and last results
+    ///
+    /// Shows each configured mirror's schedule, last attempt, last success and last failure.
     Status {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
@@ -254,7 +282,10 @@ enum MirrorCmd {
 
 #[derive(Subcommand)]
 enum LfsCmd {
-    /// Remove LFS objects no ref reaches after [lfs] gc_grace_days; with --dry-run, list them.
+    /// Remove unreferenced LFS objects
+    ///
+    /// Removes objects no ref reaches after `[lfs] gc_grace_days`; with --dry-run, lists what
+    /// would go.
     Gc {
         /// List what would go and why; delete nothing.
         #[arg(long)]
@@ -264,14 +295,19 @@ enum LfsCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// The cache's size against its cap, the store's object count and bytes, and the last GC pass.
+    /// Show LFS cache and store usage
+    ///
+    /// Shows the cache's size against its cap, the store's object count and bytes, and the last
+    /// GC pass.
     Status {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Write one object a repo holds to a file, from the cache or the store (a restore check).
+    /// Write one stored LFS object to a file
+    ///
+    /// Reads the object from the cache or the store, as a restore check.
     Download {
         /// The repo that holds the object.
         repo: String,
@@ -289,13 +325,17 @@ enum LfsCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Print a complete mf.toml to start from: `host` (CI in bubblewrap on this machine)
-    /// or `box` (mf in a wicket box, CI in child boxes).
+    /// Print a complete sample mf.toml
+    ///
+    /// Prints a starting config: `host` puts CI in bubblewrap on this machine; `box` is for mf
+    /// inside a wicket box (wicket's sandbox), with CI in child boxes.
     Example {
         #[arg(long = "for", value_parser = ["host", "box"])]
         kind: String,
     },
-    /// Check a config file: every field mf serve needs, and nothing it doesn't know.
+    /// Check a config file
+    ///
+    /// Checks every field the server needs, and reports anything it does not know.
     Check {
         #[arg(long, env = "MF_CONFIG")]
         config: PathBuf,
@@ -304,8 +344,13 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run the server (git over HTTP, API, CI worker), as its config file
-    /// (MF_ROOT/mf.toml, or --config) says.
+    /// Run the server
+    ///
+    /// Runs git over HTTP, the API and the CI worker with the data root and settings in mf.toml.
+    /// Use --listen to override the HTTP address, or --tls-listen with --tls-cert and --tls-key
+    /// for HTTPS.
+    ///
+    /// Example: mf serve --root ~/.microforge --listen 127.0.0.1:8470
     Serve {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
@@ -326,133 +371,202 @@ enum Cmd {
         #[arg(long)]
         tls_key: Option<PathBuf>,
     },
-    /// CI release keys (mf-22u): make one, or show one's public key for wicket's trust records.
+    /// Manage release signing keys
+    ///
+    /// Makes a CI release signing key, prints a key's public key and id, or verifies a signed
+    /// build against a pinned public key.
     Release {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Back up the data root to the S3 store mf.toml's [backup] names, now.
+    /// Back up and restore the server's data
+    ///
+    /// Backs up the data root to the configured S3-compatible store, downloads a backup for
+    /// restore, verifies backups and lists what the store holds.
     Backup {
         #[command(subcommand)]
         cmd: BackupCmd,
     },
-    /// Push selected refs of repos to external git remotes on a schedule (mf-msg).
+    /// Mirror repositories to external git remotes
+    ///
+    /// Pushes selected refs of repositories to external git remotes on a schedule.
     Mirror {
         #[command(subcommand)]
         cmd: MirrorCmd,
     },
-    /// Post the open issues commits on main name on each repo's standing Beads bead now (mf-qqn).
+    /// Post open issues from main's commits to the issue tracker
+    ///
+    /// Scans commits on main for issue references and posts the open ones to the issue tracker
+    /// now. Runs on the server's machine.
     Orphans {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// One-time pass: archive branches mf's audit says landed under refs/mf/merged/, leaving
-    /// unmerged branches and branches pushed to since alone (mf-dlf.6).
+    /// Archive branches that were already merged
+    ///
+    /// One-time pass: moves branches the audit shows as merged under refs/mf/merged/, leaving
+    /// unmerged branches and branches pushed to since alone.
     Archive {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Git LFS: remove objects no ref reaches, after [lfs] gc_grace_days.
+    /// Manage Git LFS objects and storage
+    ///
+    /// Removes unreferenced objects, reports cache and store usage, and writes one object to a
+    /// file.
     Lfs {
         #[command(subcommand)]
         cmd: LfsCmd,
     },
-    /// The server's own database (mf.db: tokens), on the server's machine (mf-chb.1).
+    /// Inspect the server's database
+    ///
+    /// Tools for the server's own database on the server's machine.
     Db {
         #[command(subcommand)]
         cmd: DbCmd,
     },
-    /// The server's config file (mf.toml).
+    /// Print or check server configuration
+    ///
+    /// Prints a sample mf.toml or checks a config file.
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// Manage tokens (on the server's machine).
+    /// Make, list or revoke access tokens
+    ///
+    /// With --root, acts directly on the server's data. Without --root, uses the server API for
+    /// your own person. A token may mint only tokens no wider than itself.
+    ///
+    /// Example: mf token add --agent builder --repos demo --expires 7d
     Token {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
-    /// The people mf knows (mf-spl.7.3), on the server's machine: handles, admins, and the names
-    /// its records hold that no new person may take (tombstones).
+    /// List people known to the server
+    ///
+    /// People, admins and retired names that no new person may take. Runs on the server's
+    /// machine.
     Person {
         #[command(subcommand)]
         cmd: PersonCmd,
     },
-    /// A principal's identities at other providers (mf-7b2.4): `mf identity add dev1 wicket
-    /// spiffe://…/a/dev1`. mf tells a branch's owner of its CI, review and merge there.
+    /// Manage identity links for notifications
+    ///
+    /// Links a principal (an agent or person) to its identity with a provider, so mf can notify
+    /// the branch's owner. One link per provider.
     Identity {
         #[command(subcommand)]
         cmd: IdentityCmd,
     },
-    /// Grants (mf-hz1.2): which role a principal has on a repo: read, write, maintain or admin.
-    /// `mf grant add fpdev1 maintain`. Owners and the repo's admins only.
+    /// Manage repository grants
+    ///
+    /// A grant gives a principal a role on a repository: read, write, maintain or admin. Owners
+    /// and the repo's admins may manage grants.
     Grant {
         #[command(subcommand)]
         cmd: GrantCmd,
     },
-    /// List or create repos.
+    /// List, create or import repositories
+    ///
+    /// Example: mf repo list
     Repo {
         #[command(subcommand)]
         cmd: RepoCmd,
     },
-    /// What the gate says about a branch.
+    /// Show a branch's status
+    ///
+    /// Shows what the gate says about a branch: review, CI, queue and merge state.
+    ///
+    /// Example: mf status agent/demo-1
     Status { branch: String },
-    /// A branch's (or bead's) whole outcome history (mf-em5): every head and CI run, each review
-    /// request and verdict, queue entries and drops, the merge, a red main that its merge broke
-    /// (and the revert or fix), and any later revert. Reads refs and mf.db, so it still answers
-    /// after the branch is gone. With
-    /// --since and no branch or bead: every bead branch merged since then.
+    /// Show a branch or issue's outcome history
+    ///
+    /// Shows every head and CI run, review request and verdict, queue entry and drop, the merge,
+    /// a red main it caused and its revert or fix. Reads refs and the database, so it still
+    /// answers after a branch is gone. With --since and no target, lists issue branches merged
+    /// since then.
+    ///
+    /// Example: mf outcome agent/demo-1
     Outcome {
-        /// A branch, or a bead id (every branch of it). Omit with --since for the batch.
+        /// A branch, or an issue id (every branch of it). Omit with --since for the batch.
         target: Option<String>,
         /// An RFC 3339 time or YYYY-MM-DD: only branches merged since then.
         #[arg(long)]
         since: Option<String>,
     },
-    /// A commit's full id, whether it is on main and how far behind its head;
-    /// with --since, whether it descends from that commit.
+    /// Show a commit's full id and relation to main
+    ///
+    /// Shows whether the commit is on main and how far behind the head; with --since, whether it
+    /// descends from that commit.
+    ///
+    /// Example: mf commit main
     Commit {
         rev: String,
         #[arg(long)]
         since: Option<String>,
     },
-    /// Print microforge's MIT licence and the third-party notices for the released binary.
+    /// Print the license and third-party notices
+    ///
+    /// Prints microforge's MIT licence and the third-party notices for the released binary.
     License,
-    /// Replace the running mf client with the newest mf-main build (or --version's). Checks the
-    /// package's sha256; when the version has mf.sig it verifies it against the pinned release
-    /// key and requires claims repo microforge, ref refs/heads/main, environment mf-ci and commit
-    /// equal to the version, else reports the build unsigned (only the package's own sha256 was
-    /// checked). Writes over the running binary when writable, else into $MF_BIN_DIR (default /workspace/bin).
+    /// Replace this mf client with a newer build
+    ///
+    /// Replaces the running mf binary with the newest mf-main build (or --version's). Checks the
+    /// package's sha256; when the version has mf.sig, verifies its signature against the pinned
+    /// release key and requires its claims to name repository microforge, ref refs/heads/main,
+    /// CI environment mf-ci and commit equal to the version. A version without mf.sig is reported
+    /// unsigned: only its sha256 is checked. Writes over the running binary when possible,
+    /// otherwise into $MF_BIN_DIR (default /workspace/bin).
     Update {
-        /// A specific mf-main version (usually the main commit id) instead of the newest.
+        /// A specific build version (usually the main commit id) instead of the newest.
         #[arg(long)]
         version: Option<String>,
     },
-    /// The audit log: every verdict, merge, tag, package and repo change, hash-chained.
+    /// Read or verify the audit log
+    ///
+    /// The audit log records every verdict, merge, tag, package and repository change in a
+    /// hash chain.
     Audit {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
-    /// Tags: an owner tags a commit on main; tags never move and no push makes one.
+    /// List or create tags
+    ///
+    /// Protected tags are never moved, deleted or reused; `mf tag create` or a push makes one,
+    /// both only with a person's own owner token (and admin on the repository when grants
+    /// exist). Unprotected tags can be pushed, moved and deleted.
     Tag {
         #[command(subcommand)]
         cmd: TagCmd,
     },
-    /// Files published by version: builds and releases (owner publishes, any token reads).
+    /// List, publish or download build packages
+    ///
+    /// Files published by version: needs the maintain role to publish or delete; any token
+    /// reads.
     Package {
         #[command(subcommand)]
         cmd: PackageCmd,
     },
-    /// CI results and logs.
+    /// Run and inspect CI
+    ///
+    /// Shows CI results and logs, waits for runs, triggers or drains CI, and manages artifacts,
+    /// annotations, summaries and flaky tests.
+    ///
+    /// Example: mf ci status agent/demo-1
     Ci {
         #[command(subcommand)]
         cmd: CiCmd,
     },
-    /// The merge queue and your own branches (all repos, or -R one); --all is the whole board.
+    /// Show the merge queue and your branches
+    ///
+    /// Shows the merge queue and your own branches in this repository, or in all repositories
+    /// with --all. With --needs-review, shows only branches a reviewer should look at now.
+    ///
+    /// Example: mf queue
     Queue {
         /// Every repo and every branch: the whole board, computed on request.
         #[arg(long)]
@@ -469,32 +583,50 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<QueueCmd>,
     },
-    /// What a session needs first (mf-tj0.2): the repo's rules (.mf/prime.md on main), your
-    /// claimed issues with their branches, CI and review, then the top of bd ready.
+    /// Show what a session needs first
+    ///
+    /// Shows the repository's rules from .mf/prime.md on main, your claimed issues with their
+    /// branches, CI and review, then ready issues.
+    ///
+    /// Example: mf prime
     Prime {
         /// How many ready issues to show.
         #[arg(long, default_value_t = 5)]
         ready: usize,
     },
-    /// Own a failed merge-queue batch for your branch (mf-26o): when mf tells you a batch with your
-    /// branch failed and the failure is your branch's, say so. mf drops it with your reason and
-    /// retests the rest without it, instead of searching for the branch that broke the batch.
+    /// Own a failed merge queue batch for your branch
+    ///
+    /// When mf says a batch with your branch failed and the failure is your branch's, say so. mf
+    /// drops it with your reason and retests the rest without it.
+    ///
+    /// Example: mf own agent/demo-1 -m "the test failure is mine"
     Own {
         branch: String,
         /// Why the failure is this branch's.
         #[arg(short = 'm', long)]
         message: String,
     },
-    /// Which person and role your token acts as.
+    /// Show the person and role your token acts as
+    ///
+    /// Shows the token's user, agent name, role, grants and limits.
+    ///
+    /// Example: mf whoami
     Whoami,
-    /// Your passkeys (mf-ys9.1): what you approve human-only actions with.
+    /// Manage passkeys for approvals
+    ///
+    /// Passkeys approve human-only actions. Enrol one in your browser, list or revoke yours, or
+    /// ask yourself to approve an action.
+    ///
+    /// Example: mf passkey list
     Passkey {
         #[command(subcommand)]
         cmd: PasskeyCmd,
     },
-    /// Run a runner profile's jobs outside mf's sandbox (mf-chb.9): over ssh on another machine
-    /// (--ssh user@host), or in a directory here (--local). Needs a runner token: an agent token
-    /// named runner.<profile>, limited to the profile's repos.
+    /// Run CI jobs outside the sandbox
+    ///
+    /// Runs a runner profile's jobs over SSH on another machine or in a directory on this one.
+    /// Needs a runner token: an agent token named runner.<profile> limited to the profile's
+    /// repos.
     Runner {
         /// The runner profile ([ci.profile.<name>] runner = true).
         #[arg(long)]
@@ -517,8 +649,8 @@ enum Cmd {
         /// Take one job, then stop.
         #[arg(long)]
         once: bool,
-        /// A shell command that starts the machine jobs run on (mf-myo.3: ci-vm), run before a job
-        /// when it isn't up; with --ssh, the runner then waits for ssh to answer.
+        /// A shell command that starts the machine jobs run on, run before a job when it isn't
+        /// up; with --ssh, the runner then waits for ssh to answer.
         #[arg(long)]
         start_cmd: Option<String>,
         /// A shell command that stops that machine once no job came for --idle-stop seconds.
@@ -527,9 +659,13 @@ enum Cmd {
         #[arg(long, default_value_t = 900)]
         idle_stop: u64,
     },
-    /// Ready this clone for an agent session (mf-tj0.3): git's credential helper, Beads' config,
-    /// Claude Code hooks that run mf prime (and BEADS_ACTOR for an agent token), the microforge
-    /// skill. Idempotent.
+    /// Prepare this clone for an agent session
+    ///
+    /// Sets up git's credential helper, issue tracker configuration, session hooks that run mf
+    /// prime, and the agent skill. Safe to repeat. With --check, only reports what is missing;
+    /// with --remove, undoes what mf setup set.
+    ///
+    /// Example: mf setup
     Setup {
         /// Only report what's in place; exit 1 if anything is missing.
         #[arg(long, conflicts_with = "remove")]
@@ -538,16 +674,25 @@ enum Cmd {
         #[arg(long)]
         remove: bool,
     },
-    /// Block until CI finishes, a review lands, the branch merges or moves.
+    /// Wait for CI, review, merge or branch changes
+    ///
+    /// Blocks until CI finishes, a review lands, the branch merges or moves, or the timeout
+    /// passes.
+    ///
+    /// Example: mf wait agent/demo-1 --timeout 300
     Wait {
         branch: String,
         /// Seconds to wait (default 4 hours).
         #[arg(long, default_value_t = 14400)]
         timeout: u64,
     },
-    /// Stream one line per event on branches (CI ended, review, queued, queue place changed,
-    /// dropped, merged, needs rebase) over one long-lived connection (mf-83s). Without flags:
+    /// Stream events for branches
+    ///
+    /// Streams one line per event on branches (CI ended, review, queued, queue place changed,
+    /// dropped, merged, needs rebase) over one long-lived connection. Without flags, watches
     /// the branches you pushed; reconnects resume from the last event id.
+    ///
+    /// Example: mf watch --branch agent/demo-1
     Watch {
         /// Watch this branch only.
         #[arg(long, conflicts_with = "all")]
@@ -556,8 +701,12 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Approve a branch's head commit (owner). Same as `mf review approve`.
-    /// Each a branch, or an issue or epic id, as for merge.
+    /// Approve a branch's head commit
+    ///
+    /// Same as mf review approve. Each target may be a branch, an issue id or an epic id, as for
+    /// merge.
+    ///
+    /// Example: mf approve agent/demo-1
     Approve {
         #[arg(required = true)]
         targets: Vec<String>,
@@ -565,22 +714,31 @@ enum Cmd {
         #[arg(long)]
         no_queue: bool,
     },
-    /// Review verdicts and comments.
+    /// Review branches and comment on changes
+    ///
+    /// Records review verdicts and comments, requests review, manages drafts, and opens and
+    /// answers review threads.
+    ///
+    /// Example: mf review threads agent/demo-1
     Review {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
-    /// Fast-forward main to a branch, if the gate allows it (owner).
-    /// Each a branch, or an issue or epic id (every open branch for it, ancestors first). A batch
-    /// stops at the first branch that can't merge, saying why (mf-grr.3).
+    /// Merge branches into main
+    ///
+    /// Fast-forwards main to a branch if the gate allows it, or puts branches in the merge queue
+    /// with --queue. Each target may be a branch, an issue id or an epic id (every open branch
+    /// for it, ancestors first). A batch stops at the first branch that cannot merge.
+    ///
+    /// Example: mf merge agent/demo-1
     Merge {
         #[arg(required = true)]
         targets: Vec<String>,
         /// Put them in the merge queue instead: mf squashes each onto main in turn (one commit,
-        /// keeping every commit's message), reruns its CI, and fast-forwards when green (mf-ab8).
+        /// keeping every commit's message), reruns its CI, and fast-forwards when green.
         #[arg(long)]
         queue: bool,
-        /// With --queue: to the front of the queue, behind only a branch already in its CI (mf-62g).
+        /// With --queue: to the front of the queue, behind only a branch already in its CI.
         #[arg(long, requires = "queue")]
         first: bool,
         /// With --queue: queue it even though its own CI hasn't passed on its head. Without it, a
@@ -588,14 +746,15 @@ enum Cmd {
         #[arg(long, requires = "queue")]
         force: bool,
         /// With --queue: record it now and queue it the moment its own CI passes on this head. mf
-        /// tells you (and the request lapses) if that CI fails or the head moves (mf-6ub).
+        /// tells you (and the request lapses) if that CI fails or the head moves.
         #[arg(long, requires = "queue", conflicts_with = "force")]
         when_green: bool,
     },
-    /// Git credential helper: answers git's `get` with your token, so no
-    /// token goes in a URL. Configure:
-    ///   git config --global credential.http://HOST:PORT.helper \
-    ///     "$HOME/.local/bin/mf git-credential --token-file ~/.config/microforge/token"
+    /// Git credential helper for mf
+    ///
+    /// Answers git's `get` request with your token, so no token goes in a URL. Configure it with
+    /// `git config --global credential.http://HOST:PORT.helper '!mf git-credential --token-file
+    /// ~/.config/microforge/token'`.
     #[command(name = "git-credential")]
     GitCredential {
         /// get | store | erase (only get answers)
@@ -604,18 +763,20 @@ enum Cmd {
         #[arg(long)]
         token_file: Option<PathBuf>,
     },
-    /// Git hooks; installed into each repo, not run by hand.
+    /// Git hooks installed into repositories
+    ///
+    /// Installed into each repository; not run by hand.
     #[command(hide = true)]
     Hook {
         #[command(subcommand)]
         cmd: HookCmd,
     },
 }
-
 #[derive(Subcommand)]
 enum DbCmd {
-    /// Write a consistent copy of mf.db to OUT (which must not exist) while the server runs:
-    /// what backup.sh puts in the tarball.
+    /// Write a consistent snapshot of the server's database
+    ///
+    /// Writes a consistent copy of mf.db to OUT, which must not exist, while the server runs.
     Snapshot {
         out: PathBuf,
         #[arg(long, env = "MF_ROOT")]
@@ -625,9 +786,11 @@ enum DbCmd {
 
 #[derive(Subcommand)]
 enum GrantCmd {
-    /// Give a principal (an agent's name, or a person) a role on the repo (-R): read (fetch),
-    /// write (push agent/*, run CI, request review), maintain (approve, merge, queue) or admin
-    /// (grants, settings). A repeat replaces the principal's grant.
+    /// Give a principal a role on the repository
+    ///
+    /// Gives a principal (an agent name or a person) a role on the repo named by -R: read
+    /// (fetch), write (push allowed branches, run CI, request review), maintain (approve, merge,
+    /// queue) or admin (grants, settings). A repeat replaces the principal's grant.
     Add {
         principal: String,
         role: String,
@@ -638,15 +801,18 @@ enum GrantCmd {
         #[arg(long)]
         expires: Option<String>,
     },
-    /// The repo's grants.
+    /// List the repository's grants
     List,
-    /// Take a principal's grant on the repo away.
+    /// Remove a principal's grant
     Rm { principal: String },
 }
 
 #[derive(Subcommand)]
 enum PersonCmd {
-    /// Every person and tombstone.
+    /// List every person and retired name
+    ///
+    /// Lists people, admins and retired names that no new person may take. Runs on the server's
+    /// machine.
     List {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
@@ -655,26 +821,36 @@ enum PersonCmd {
 
 #[derive(Subcommand)]
 enum IdentityCmd {
-    /// Link a principal (an agent's name, or a person) to its identity at a provider; one per
-    /// provider, so a new one replaces it. Owners only.
+    /// Link a principal to an identity at a provider
+    ///
+    /// Links a principal (agent or person) to its identity at a provider; one per provider, so
+    /// a new one replaces it. Needs a person's own owner token.
     Add { actor: String, provider: String, subject: String },
-    /// Every link, or one principal's.
+    /// List identity links
+    ///
+    /// Lists every link, or one principal's.
     List { actor: Option<String> },
-    /// Unlink a principal at a provider. Owners only.
+    /// Remove an identity link
+    ///
+    /// Unlinks a principal at a provider. Needs a person's own owner token.
     Remove { actor: String, provider: String },
 }
 
 #[derive(Subcommand)]
 enum TokenCmd {
-    /// Mint a token. Printed once (the token alone, for a pipe); only its hash is stored.
-    /// With --root (or MF_ROOT), in that data root, for any person. Without, over mf's API: an
-    /// agent token for your own person, no wider than the token you use (mf-0sm).
+    /// Create a token
+    ///
+    /// Prints the token once; only its hash is stored. With --root or MF_ROOT, runs on that data
+    /// root for any person. Without --root, uses the server API to mint an agent token for your
+    /// own person, no wider than the token you use.
     Add {
         /// The person. Required with --root; over the API, yours (and may be left out).
         #[arg(long)]
         user: Option<String>,
-        /// A label for the token, kept for older tools: every token may do
-        /// everything (mf-8n4). Default: agent.
+        /// What the token gives: owner (admin on its repos, and owner-only acts), agent
+        /// (maintain on its repos; the default) or reader (read-only). Owner and reader are only
+        /// with --root (on the server's machine); over the API use --read-only for a read-only
+        /// token.
         #[arg(long, default_value = "agent")]
         role: String,
         /// For an agent token: the agent's name, which its records name as the
@@ -685,7 +861,7 @@ enum TokenCmd {
         #[arg(long = "repos", value_delimiter = ',')]
         repos: Vec<String>,
         /// Further repos it may only read, not write (comma-separated, or * for every repo): a
-        /// fetch, the read API, never a push, review, queue or CI run there (mf-hz1.1).
+        /// fetch, the read API, never a push, review, queue or CI run there.
         #[arg(long = "read-repos", value_delimiter = ',')]
         read_repos: Vec<String>,
         /// When it stops working: 30d, 12h, an RFC 3339 time, or never.
@@ -697,29 +873,35 @@ enum TokenCmd {
         #[arg(long)]
         read_only: bool,
         /// Push only branches like these (comma-separated; a trailing * for the rest, e.g.
-        /// agent/*), never others (mf-ufy.3). Without it, any branch but main.
+        /// agent/*), never others. Without it, any branch but main.
         #[arg(long = "push", value_delimiter = ',')]
         push: Vec<String>,
         /// A developer's token: it pushes, runs CI, asks for review, opens, replies to or marks
         /// addressed review threads and owns its own branch's queue failure; never settles a
-        /// thread, merges, approves, queues, tags, publishes, mints or administers (mf-ufy.3).
+        /// thread, merges, approves, queues, tags, publishes, mints or administers.
         #[arg(long)]
         no_merge: bool,
-        /// With --root: --user is a new person, made now (mf-spl.7.3). Without it, --user must
+        /// Only with --root: --user is a new person, made now. Without --root, --user must
         /// already be one of mf's people (mf person list), so a typo makes no one.
         #[arg(long)]
         new_person: bool,
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
-    /// Every token: id, person, role, agent, repos, expiry. No secrets. Over the API (no
-    /// --root): your person's.
+    /// List tokens
+    ///
+    /// Shows each token's id, person, role, agent, repos and expiry, never secrets. With --root,
+    /// every token on the server; otherwise your person's tokens.
     List {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
     },
-    /// Remove a token by its id (at least 8 hex digits, from mf token list). Over the API
-    /// (no --root): one of your person's.
+    /// Revoke a token by id
+    ///
+    /// Revokes a token by its id: at least 8 hex digits, from mf token list. Over the API (no
+    /// --root), needs a token that writes, not with a --no-merge or read-only token: a person's own
+    /// owner token may revoke any of their tokens, another token only itself and the tokens it
+    /// minted. With --root, removes it from the server's data.
     Revoke {
         id: String,
         #[arg(long, env = "MF_ROOT")]
@@ -729,10 +911,18 @@ enum TokenCmd {
 
 #[derive(Subcommand)]
 enum RepoCmd {
+    /// List repositories
+    ///
+    /// Lists the repositories this token may use or read.
     List,
+    /// Create an empty repository
+    ///
+    /// Example: mf repo create demo
     Create { name: String },
-    /// Import an existing project once (owner): main, all tags and --branch ones.
-    /// The source is read by the server: a path on its machine or a URL it can fetch.
+    /// Import an existing project once
+    ///
+    /// Imports main, all tags and any --branch branches (owner). The source is read by the
+    /// server: a path on its machine or a URL it can fetch.
     Import {
         name: String,
         #[arg(long)]
@@ -745,7 +935,11 @@ enum RepoCmd {
 
 #[derive(Subcommand)]
 enum ReviewCmd {
-    /// Approve the branch's head commit (owner).
+    /// Approve the branch's head commit
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token.
+    ///
+    /// Example: mf review approve agent/demo-1 -m "Looks good"
     Approve {
         branch: String,
         /// Optional note.
@@ -755,7 +949,12 @@ enum ReviewCmd {
         #[arg(long)]
         no_queue: bool,
     },
-    /// Request changes on the head commit (owner). Comments from -m, -F or stdin.
+    /// Request changes on the branch's head commit
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token. Comments come from -m,
+    /// -F or stdin.
+    ///
+    /// Example: mf review changes agent/demo-1 -m "Please fix the test"
     Changes {
         branch: String,
         #[arg(short, long)]
@@ -764,20 +963,30 @@ enum ReviewCmd {
         #[arg(short = 'F', long)]
         file: Option<PathBuf>,
     },
-    /// The newest review on the branch, with its comments (what agents read).
+    /// Show the newest review and its comments
+    ///
+    /// Example: mf review show agent/demo-1
     Show { branch: String },
-    /// Mark the branch's head as a draft (work in progress), so a green head doesn't ask the
-    /// repo's reviewers by itself; --off clears the draft. A push starts a new head undrafted,
-    /// and `mf review request` ends the draft too.
+    /// Mark the branch's head as a draft
+    ///
+    /// A draft is work in progress, so a green head does not ask the repo's reviewers by itself.
+    /// --off clears the draft. A push starts a new head undrafted, and mf review request ends
+    /// the draft too.
+    ///
+    /// Example: mf review draft agent/demo-1
     Draft {
         branch: String,
         #[arg(long)]
         off: bool,
     },
-    /// Say the branch head is ready for review, whatever its CI. A note (-m/-F) is the
-    /// submission summary the reviewer reads: what was tested, what not, and the evidence it
+    /// Ask reviewers to look at the branch
+    ///
+    /// Says the branch head is ready for review, whatever its CI. A note (-m or -F) is the
+    /// submission summary the reviewer reads: what was tested, what was not, and the evidence it
     /// fails without the fix. --replaces names the branch this one continues, so the reviewer
     /// diffs from the last commit reviewed there.
+    ///
+    /// Example: mf review request agent/demo-1 -m "Ready for review"
     Request {
         branch: String,
         #[arg(short, long)]
@@ -789,8 +998,12 @@ enum ReviewCmd {
         #[arg(long)]
         replaces: Option<String>,
     },
-    /// Open a thread: on lines of a file (src/ci.rs:120 or src/ci.rs:120-134), or on the whole
-    /// branch (no location). Text from -m, -F or stdin.
+    /// Open a review thread
+    ///
+    /// Opens a thread on lines of a file (path:line or path:first-last), or on the whole branch
+    /// with no location. Text comes from -m, -F or stdin.
+    ///
+    /// Example: mf review comment agent/demo-1 test.sh:1 -m "Please fix this line"
     Comment {
         branch: String,
         /// path:line or path:first-last, in the branch's head commit.
@@ -800,7 +1013,9 @@ enum ReviewCmd {
         #[arg(short = 'F', long)]
         file: Option<PathBuf>,
     },
-    /// Reply on a thread.
+    /// Reply to a review thread
+    ///
+    /// Example: mf review reply agent/demo-1 r1 -m "Fixed"
     Reply {
         branch: String,
         thread: String,
@@ -809,7 +1024,11 @@ enum ReviewCmd {
         #[arg(short = 'F', long)]
         file: Option<PathBuf>,
     },
-    /// Say a thread is addressed, by the branch's head or --in a commit. Its opener resolves it.
+    /// Mark a review thread addressed
+    ///
+    /// Says the thread is addressed by the branch's head or by the commit named with --in.
+    ///
+    /// Example: mf review addressed agent/demo-1 r1 -m "Done"
     Addressed {
         branch: String,
         thread: String,
@@ -818,28 +1037,47 @@ enum ReviewCmd {
         #[arg(short, long)]
         message: Option<String>,
     },
-    /// Resolve a thread (its opener or an owner).
+    /// Resolve a review thread
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token: its opener or an owner
+    /// may resolve it.
+    ///
+    /// Example: mf review resolve agent/demo-1 r1 -m "Done"
     Resolve {
         branch: String,
         thread: String,
         #[arg(short, long)]
         message: Option<String>,
     },
-    /// Dismiss a thread, saying why (its opener or an owner).
+    /// Dismiss a review thread with a reason
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token: its opener or an owner
+    /// may dismiss it.
+    ///
+    /// Example: mf review dismiss agent/demo-1 r1 -m "No longer needed"
     Dismiss {
         branch: String,
         thread: String,
         #[arg(short, long)]
         message: String,
     },
-    /// Reopen a resolved, dismissed or addressed thread (its opener or an owner).
+    /// Reopen a review thread
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token: its opener or an owner
+    /// may reopen a resolved, dismissed or addressed thread.
+    ///
+    /// Example: mf review reopen agent/demo-1 r1 -m "Still an issue"
     Reopen {
         branch: String,
         thread: String,
         #[arg(short, long)]
         message: Option<String>,
     },
-    /// The branch's review threads, with where each points and what was said.
+    /// List the branch's review threads
+    ///
+    /// Shows each thread's location, state and comments.
+    ///
+    /// Example: mf review threads agent/demo-1
     Threads {
         branch: String,
         /// Only those still to act on: open and addressed.
@@ -861,30 +1099,45 @@ fn text_of(message: &Option<String>, file: &Option<PathBuf>) -> Result<String> {
 
 #[derive(Subcommand)]
 enum CiCmd {
-    /// The CI result for the branch's head commit.
+    /// Show CI status for a branch
+    ///
+    /// Shows the CI result for the branch's head commit.
+    ///
+    /// Example: mf ci status agent/demo-1
     Status { branch: String },
-    /// Block until CI finishes; exit 0 only on pass.
+    /// Wait for CI to finish
+    ///
+    /// Blocks until CI finishes; exits 0 only on pass.
+    ///
+    /// Example: mf ci wait agent/demo-1 --timeout 300
     Wait {
         branch: String,
         /// Seconds to wait.
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
     },
-    /// Run CI on the branch's head: one that never had it (an imported
-    /// branch), or a rerun. Jobs that passed are kept. Agents: agent/* only.
+    /// Run CI on a branch's head
+    ///
+    /// Runs CI on a branch that never had it (an imported branch), or reruns it. Jobs that passed
+    /// are kept.
+    ///
+    /// Example: mf ci run agent/demo-1
     Run {
         branch: String,
-        /// Ahead of everything waiting for a CI slot, across repos (mf-62g). Audited.
+        /// Ahead of everything waiting for a CI slot, across repos. Audited.
         #[arg(long)]
         first: bool,
     },
-    /// Drain the server's CI before a restart (mf-ils): start no new run (queued ones wait), and
-    /// say what still runs. --for <SECONDS> leases the drain (ask again to renew; it clears
-    /// itself and CI goes on when it runs out). --in-turn: take a turn in the queue instead, so
-    /// what's queued now still runs first and only later commits wait (a deploy waits like a
-    /// job). --off resumes; --status only says; --wait blocks until nothing runs or waits before
-    /// the turn (exit 2 if something does after that many seconds). A restarted server starts
-    /// undrained.
+    /// Pause or inspect new CI runs
+    ///
+    /// Starts no new run (queued ones wait) and shows what still runs. --for SECONDS leases the
+    /// drain, ask again to renew; it clears itself and CI goes on when it runs out. --in-turn
+    /// takes a turn in the queue instead, so what is queued now still runs first and only later
+    /// commits wait. --off resumes, --status only reports, and --wait blocks until nothing runs
+    /// or waits before the turn (exit 2 if something does after that many seconds). A restarted
+    /// server starts undrained.
+    ///
+    /// Example: mf ci drain --status
     Drain {
         #[arg(long, conflicts_with_all = ["status", "in_turn", "lease"])]
         off: bool,
@@ -895,21 +1148,23 @@ enum CiCmd {
         #[arg(long)]
         wait: Option<u64>,
         /// Not this run (`<repo>@<commit>`), a deploy job's own: --wait doesn't wait for it, and a
-        /// drain lets it through, jobs and all (mf-ivaz). In a CI job ($MF_SHA set) it defaults to
-        /// the job's own run.
+        /// drain lets it through, jobs and all. In a CI job ($MF_SHA set) it defaults to the job's
+        /// own run.
         #[arg(long, conflicts_with_all = ["off", "status"])]
         except: Option<String>,
         /// Keep the drain on for this many seconds unless renewed; when it runs out mf clears it
         /// and CI goes on (for a deploy that renews it while it waits).
         #[arg(long = "for", value_name = "SECONDS", conflicts_with_all = ["off", "status", "in_turn", "wait"])]
         lease: Option<u64>,
-        /// Why CI is drained, in a few words ("wicket deploy"): the queue page says it with who
-        /// and until when (mf-vkss). A renewal without it keeps the last one.
+        /// Why CI is drained, in a few words ("deploying"): the queue page says it with who and
+        /// until when. A renewal without it keeps the last one.
         #[arg(long, conflicts_with_all = ["off", "status", "in_turn"])]
         why: Option<String>,
     },
-    /// The GitHub box's program (mf-200p): push the request's commit to GitHub, wait for its
-    /// run, print its report, delete the branch, write the result. Run by mf in its own box.
+    /// Run a GitHub job in its own sandbox
+    ///
+    /// Pushes the request's commit to GitHub, waits for its run, prints its report, deletes the
+    /// branch and writes the result. Internal helper run by mf in its own sandbox.
     #[command(name = "github-box", hide = true)]
     GithubBox {
         #[arg(long)]
@@ -917,8 +1172,10 @@ enum CiCmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// mf's side of a GitHub job, by hand (a trial): the bundle and req.json for `mf ci
-    /// github-box`, from a bare repo's commit, or why it stays home.
+    /// Prepare a GitHub job request
+    ///
+    /// Builds the bundle and request file for a GitHub job from a bare repo's commit, or explains
+    /// why it stays local. Internal helper.
     #[command(name = "github-request", hide = true)]
     GithubRequest {
         #[arg(long)]
@@ -940,7 +1197,11 @@ enum CiCmd {
         #[arg(long, env = "MF_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// Print a run's log (every job's, or --job <workflow>/<job>).
+    /// Print a run's log
+    ///
+    /// Prints every job's log, or one job's with --job <workflow>/<job>.
+    ///
+    /// Example: mf ci log 1
     Log {
         run: u64,
         #[arg(long)]
@@ -948,7 +1209,11 @@ enum CiCmd {
         #[arg(long)]
         tail: Option<usize>,
     },
-    /// A run's artifacts ($MF_OUT/artifacts/, mf-pvx.5): listed, or one fetched by its path.
+    /// List or download a run's artifacts
+    ///
+    /// Lists every artifact in the run's $MF_OUT/artifacts/, or fetches one by its path.
+    ///
+    /// Example: mf ci artifact 1
     Artifact {
         run: u64,
         /// A path inside the job's artifacts/; without it, every artifact is listed.
@@ -960,19 +1225,35 @@ enum CiCmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// A branch's (or commit's) CI annotations ($MF_OUT/annotations.jsonl, mf-pvx.2), by job.
+    /// Show a branch's CI annotations
+    ///
+    /// Shows annotations from $MF_OUT/annotations.jsonl, grouped by job.
+    ///
+    /// Example: mf ci annotations agent/demo-1
     Annotations { branch: String },
-    /// A run's job summaries ($MF_OUT/summary.md, mf-pvx.3), as Markdown text: one job's with
-    /// --job <workflow>/<job>, else each job's under a header.
+    /// Show a run's job summaries
+    ///
+    /// Shows Markdown summaries from $MF_OUT/summary.md: one job's with --job <workflow>/<job>,
+    /// otherwise each job's under a header.
+    ///
+    /// Example: mf ci summary 1
     Summary {
         run: u64,
         #[arg(long)]
         job: Option<String>,
     },
-    /// Quarantined and flaky tests for the repo, with since-when (mf-wqy.1, mf-wqy.2).
+    /// List quarantined and flaky tests
+    ///
+    /// Shows the repo's quarantined and flaky tests and since when.
+    ///
+    /// Example: mf ci tests
     Tests,
-    /// Mark a test quarantined (owner, mf-wqy.2): it warns instead of failing main and batches
-    /// until it passes on main again.
+    /// Quarantine a test
+    ///
+    /// Marks a test quarantined (owner): it warns instead of failing main and batches until it
+    /// passes on main again.
+    ///
+    /// Example: mf ci quarantine sample_test -m "flaky on main"
     Quarantine {
         test: String,
         /// The test's JUnit classname (nextest's binary/crate), when it has one.
@@ -982,11 +1263,15 @@ enum CiCmd {
         file: Option<String>,
         #[arg(long)]
         line: Option<u64>,
-        /// Why it is quarantined (kept with it, and in its Beads issue).
+        /// Why it is quarantined (kept with it).
         #[arg(short, long)]
         message: Option<String>,
     },
-    /// Lift a test's quarantine (owner, mf-wqy.2).
+    /// Lift a test's quarantine
+    ///
+    /// Owners only.
+    ///
+    /// Example: mf ci unquarantine sample_test
     Unquarantine {
         test: String,
         /// The test's JUnit classname (nextest's binary/crate), when it has one.
@@ -997,28 +1282,34 @@ enum CiCmd {
 
 #[derive(Subcommand)]
 enum AuditCmd {
-    /// The repo's log from the server, and whether it verifies.
+    /// Show the repository's audit log
+    ///
+    /// Shows the log from the server and whether it verifies.
     Show {
         /// Only the last N lines.
         #[arg(long)]
         tail: Option<usize>,
     },
-    /// Check a log offline: a repo's refs/mf/audit in a local clone (a mirror,
-    /// or a bare repo), or a log file (the server's token log).
+    /// Verify an audit log offline
+    ///
+    /// Checks a repo's refs/mf/audit in a local clone or bare repo, or a log file such as the
+    /// server's token log.
     Verify {
         #[arg(long, conflicts_with = "file")]
         git_dir: Option<PathBuf>,
         #[arg(long)]
         file: Option<PathBuf>,
-        /// A head an earlier check printed: the log must still hold that
-        /// line, which also guards its last line against an edit.
+        /// A head an earlier check printed: the log must still hold that line, which also guards
+        /// its last line against an edit.
         #[arg(long)]
         expect: Option<String>,
     },
-    /// On the host, after a history rewrite (mf-eh3u.3): append the repo's history_rewrite line,
-    /// naming the commit map (an mf package of the repo) that readers translate old ids through.
-    /// Offline: it writes refs/mf/audit as every mf writer does and touches no mf.db, so it is
-    /// safe while mf serve runs; it belongs in the switch, with mf stopped.
+    /// Record a history rewrite in the audit log
+    ///
+    /// Runs on the server machine after a history rewrite: appends the repo's history_rewrite
+    /// line naming the commit map package that readers use to translate old ids. Writes
+    /// refs/mf/audit without touching mf.db, so it is safe while the server runs; run it with the
+    /// server stopped.
     HistoryRewrite {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
@@ -1050,11 +1341,17 @@ enum AuditCmd {
 
 #[derive(Subcommand)]
 enum TagCmd {
-    /// Every tag, in version order, with the commit it names.
+    /// List tags in version order
+    ///
+    /// Shows every tag with the commit it names.
     List,
-    /// Tag a commit on main (owner): `mf tag create v0.1.0 [<commit|main>] -m "..."`. With no
-    /// commit, the newest on main whose signed builds were published (its whole run passed).
-    /// A tag releases the commit's signed builds under its name (wicket-main -> wicket-release).
+    /// Tag a commit on main
+    ///
+    /// Needs the maintain role for an unprotected tag, not with a --no-merge or read-only token:
+    /// `mf tag create v0.1.0 [<commit|main>] -m "..."`. With no commit, an unprotected tag uses
+    /// main's head. A protected tag needs a person's own owner token (and admin on the repository
+    /// when grants exist), defaults to the newest commit on main whose signed builds were
+    /// published, and releases the commit's signed builds under its name.
     Create {
         name: String,
         rev: Option<String>,
@@ -1066,18 +1363,27 @@ enum TagCmd {
 
 #[derive(Subcommand)]
 enum PackageCmd {
-    /// The repo's packages, or one package's versions (newest first).
+    /// List packages or a package's versions
+    ///
+    /// Lists the repo's packages, or one package's versions newest first.
     List { package: Option<String> },
-    /// One version and its files (size, sha256).
+    /// Show one package version and its files
+    ///
+    /// Shows the version's files with size and sha256.
     Show { package: String, version: String },
-    /// Upload files to a version (owner). Files never change once uploaded.
+    /// Upload files to a package version
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token. Files never change once
+    /// uploaded.
     Upload {
         package: String,
         version: String,
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
-    /// Download a file (to -o, default its own name here), checked against its sha256.
+    /// Download a package file
+    ///
+    /// Checks the file against its sha256.
     Download {
         package: String,
         version: String,
@@ -1085,30 +1391,45 @@ enum PackageCmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Delete a whole version (owner), e.g. an upload cut short. A pinned one is refused until unpinned.
+    /// Delete a package version
+    ///
+    /// Needs the maintain role, not with a --no-merge or read-only token. A pinned version is
+    /// refused until unpinned.
     Delete { package: String, version: String },
-    /// Keep a version from [retention], e.g. the build an installation runs.
+    /// Keep a package version from retention
+    ///
+    /// For example, keep the build an installation runs.
     Pin { package: String, version: String },
-    /// Let retention expire a version again.
+    /// Let retention expire a package version again
     Unpin { package: String, version: String },
-    /// The repo's pinned versions.
+    /// List pinned package versions
     Pins,
 }
 
-/// An owner's pause of a repo's merge queue (mf-zy1d).
+/// An owner's pause of a repo's merge queue.
 #[derive(Subcommand)]
 enum QueueCmd {
-    /// Pause this repo's merge queue (owner): no new candidates, runs, drops or merges until it
-    /// is resumed. A run already going finishes; `mf merge --queue` still takes branches.
+    /// Pause the repository's merge queue
+    ///
+    /// Owners only: no new candidates, runs, drops or merges until resumed. A run already going
+    /// finishes; mf merge --queue still takes branches.
+    ///
+    /// Example: mf queue pause -m "maintenance"
     Pause {
         /// Why, shown in mf queue and on the queue page.
         #[arg(short = 'm', long)]
         message: String,
     },
-    /// Resume this repo's merge queue (owner).
+    /// Resume the repository's merge queue
+    ///
+    /// Owners only.
+    ///
+    /// Example: mf queue resume
     Resume,
-    /// End the queue's hold on a failed main by hand (owner): the held batch runs again, or with
-    /// --rerun main alone is run once more and decides. Recorded with who and why.
+    /// Release the queue's hold on a failed main
+    ///
+    /// Owners only: the held batch runs again, or with --rerun main alone runs once more and its
+    /// verdict decides. Recorded with who and why.
     Release {
         /// Why, kept in the audit and shown on the held branches.
         #[arg(short = 'm', long)]
@@ -1121,13 +1442,23 @@ enum QueueCmd {
 
 #[derive(Subcommand)]
 enum PasskeyCmd {
-    /// A one-time link (10 minutes) to make a passkey in your browser.
+    /// Make a one-time link to enrol a passkey
+    ///
+    /// Prints a link valid for 10 minutes to make a passkey in your browser. Needs a person's own
+    /// owner token.
     Enrol,
-    /// Your passkeys.
+    /// List your passkeys
+    ///
+    /// Example: mf passkey list
     List,
-    /// Remove one of your passkeys.
+    /// Remove one of your passkeys
+    ///
+    /// Needs a person's own owner token.
     Revoke { id: String },
-    /// Ask yourself to approve an action with a passkey; prints the link, and waits for it with --wait.
+    /// Ask yourself to approve an action with a passkey
+    ///
+    /// Prints the approval link for an action; with --wait, blocks for the approval and exits 0
+    /// only if approved. Needs a token that writes, not with a --no-merge or read-only token.
     Approve {
         action: String,
         /// Seconds to wait for the approval (exit 0 only if approved).
@@ -1138,12 +1469,108 @@ enum PasskeyCmd {
 
 #[derive(Subcommand)]
 enum HookCmd {
-    /// The whole push's checks: old history, blobs over the size limit (mf-eh3u.2).
+    /// Check a push before accepting it
+    ///
+    /// Checks old history and blobs over the size limit for the whole push.
     PreReceive,
+    /// Update a ref after the push checks
+    ///
+    /// Updates one branch ref after pre-receive checks pass.
     Update { refname: String, old: String, new: String },
+    /// Record a push and start CI
+    ///
+    /// Records the push and starts CI after the push is accepted.
     PostReceive,
-    /// (Re)install mf's hooks into a bare repo, e.g. after a restore.
+    /// Install mf's git hooks into a repository
+    ///
+    /// (Re)installs mf's hooks into a bare repository, for example after a restore.
     Install { path: PathBuf },
+}
+
+
+/// Top-level command groups in the order a stranger needs them.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    ("Start here", &["serve", "token", "repo", "setup", "whoami", "passkey", "git-credential", "help"]),
+    ("Daily work", &["status", "commit", "outcome", "prime", "ci", "queue", "wait", "watch"]),
+    ("Review and merge", &["review", "approve", "merge", "own"]),
+    ("Server", &["identity", "grant", "runner", "tag", "package"]),
+    ("On the server's machine", &["config", "backup", "mirror", "lfs", "db", "person"]),
+    ("Upkeep", &["update", "audit"]),
+    ("Rare and one-time", &["release", "orphans", "archive", "license"]),
+];
+
+/// Hide the values of environment defaults in help, so a machine's address does not leak into it.
+fn hide_env_values(cmd: clap::Command) -> clap::Command {
+    let mut cmd = cmd.mut_args(|a| if a.get_env().is_some() { a.hide_env_values(true) } else { a });
+    for name in cmd.get_subcommands().map(|c| c.get_name().to_string()).collect::<Vec<_>>() {
+        cmd = cmd.mut_subcommand(&name, hide_env_values);
+    }
+    cmd
+}
+
+/// Root help keeps the grouped command list between usage and the compact options.
+const ROOT_HELP_TEMPLATE: &str = "{before-help}{about-with-newline}\n{usage-heading} {usage}{after-help}\n\nOptions:\n{options}\n";
+/// A subcommand's help puts its details before usage and keeps each flag on one line.
+const SUB_HELP_TEMPLATE: &str = "{before-help}{about}{after-help}\n\n{usage-heading} {usage}\n\n{all-args}\n";
+
+/// The clap command with the root help list grouped as [`HELP_GROUPS`] says.
+fn cli_command() -> clap::Command {
+    let cmd = hide_env_values(Cli::command());
+    let grouped = grouped_help(&cmd);
+    let mut cmd = compact_help(cmd).after_help(grouped).help_template(ROOT_HELP_TEMPLATE);
+    cmd.build();
+    cmd
+}
+
+/// Move each subcommand's long text into its `after_help`, so clap's long-help layout (a blank
+/// line after every flag) is not triggered, and give it [`SUB_HELP_TEMPLATE`].
+fn compact_help(cmd: clap::Command) -> clap::Command {
+    let names: Vec<String> = cmd.get_subcommands().map(|c| c.get_name().to_string()).collect();
+    let mut cmd = cmd;
+    for name in names {
+        cmd = cmd.mut_subcommand(&name, |c| {
+            let mut after = c.get_after_help().map(|s| s.to_string()).unwrap_or_default();
+            if let Some(long) = c.get_long_about().map(|s| s.to_string()) {
+                let details = match long.split_once("\n\n") {
+                    Some((_, rest)) => rest.trim(),
+                    None => long.trim(),
+                };
+                if !details.is_empty() {
+                    after = if after.is_empty() { details.to_string() } else { format!("{details}\n\n{after}") };
+                }
+            }
+            let c = c.long_about(None::<&'static str>);
+            let c = if after.is_empty() { c } else { c.after_help(after) };
+            compact_help(c.next_line_help(false).term_width(120).help_template(SUB_HELP_TEMPLATE))
+        });
+    }
+    cmd
+}
+
+/// The hand-written grouped command list, using each command's one-line description from clap.
+fn grouped_help(cmd: &clap::Command) -> String {
+    let width = HELP_GROUPS.iter().flat_map(|(_, names)| names.iter()).map(|n| n.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (i, (heading, names)) in HELP_GROUPS.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(heading);
+        out.push_str(":\n");
+        for name in *names {
+            let about = if *name == "help" {
+                "Show help for a command".to_string()
+            } else {
+                cmd.get_subcommands()
+                    .find(|c| c.get_name() == *name)
+                    .and_then(|c| c.get_about())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default()
+            };
+            out.push_str(&format!("  {name:<width$}  {about}\n"));
+        }
+    }
+    out.trim_end_matches('\n').to_string()
 }
 
 /// The repos in the data root, by name.
@@ -1161,7 +1588,7 @@ fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
 }
 
 fn main() {
-    let matches = Cli::command().get_matches();
+    let matches = cli_command().get_matches();
     let repo_from_cli = matches.value_source("repo") == Some(ValueSource::CommandLine);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let code = match run(cli, repo_from_cli) {
@@ -1587,7 +2014,16 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 }
             }
         }
-        Cmd::Token { cmd: TokenCmd::Add { user, agent, repos, read_repos, expires, read_only, push, no_merge, root: None, .. } } => {
+        Cmd::Token { cmd: TokenCmd::Add { user, role, agent, repos, read_repos, expires, read_only, push, no_merge, new_person, root: None } } => {
+            if role.as_str() != "agent" {
+                if role.as_str() == "reader" {
+                    bail!("--role reader needs --root (on the server's machine); over the API use --read-only");
+                }
+                bail!("--role {role} needs --root (on the server's machine); over the API a token is an agent's");
+            }
+            if *new_person {
+                bail!("--new-person needs --root (on the server's machine)");
+            }
             let agent = agent.as_deref().context("over the API a token is an agent's: give --agent <name>")?;
             client()?.token_add(user.as_deref(), agent, repos, read_repos, expires.as_deref().unwrap_or("30d"), *read_only, push, *no_merge)?;
         }
@@ -1947,4 +2383,85 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn walk_help(cmd: &clap::Command, path: &str, out: &mut Vec<(String, String)>) {
+        let mut c = cmd.clone();
+        out.push((path.to_string(), c.render_long_help().to_string()));
+        for sub in cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            let name = if path.is_empty() { sub.get_name().to_string() } else { format!("{path} {}", sub.get_name()) };
+            walk_help(sub, &name, out);
+        }
+    }
+
+    #[test]
+    fn help_groups_list_every_visible_command_once() {
+        let mut cmd = cli_command();
+        cmd.build();
+        let mut listed: Vec<String> = HELP_GROUPS.iter().flat_map(|(_, names)| names.iter().map(|n| n.to_string())).collect();
+        let total = listed.len();
+        listed.sort();
+        listed.dedup();
+        assert_eq!(listed.len(), total, "a command is listed in two groups");
+        let mut visible: Vec<String> = cmd.get_subcommands().filter(|c| !c.is_hide_set()).map(|c| c.get_name().to_string()).collect();
+        visible.sort();
+        assert_eq!(listed, visible, "HELP_GROUPS must list every visible command, and only those");
+    }
+
+    #[test]
+    fn every_help_text_is_plain_and_has_no_private_names() {
+        let cmd = cli_command();
+        let mut helps = vec![];
+        walk_help(&cmd, "", &mut helps);
+        // Every command and subcommand has a one-line description, except clap's own help command.
+        fn check_abouts(cmd: &clap::Command, path: &str) {
+            if !path.is_empty() && cmd.get_name() != "help" {
+                let about = cmd.get_about().map(|s| s.to_string()).unwrap_or_default();
+                assert!(!about.is_empty(), "{path} has no description");
+                assert!(!about.contains('\n'), "{path}'s description is not one line");
+            }
+            for sub in cmd.get_subcommands() {
+                if sub.get_name() == "help" {
+                    continue;
+                }
+                let p = if path.is_empty() { sub.get_name().to_string() } else { format!("{path} {}", sub.get_name()) };
+                check_abouts(sub, &p);
+            }
+        }
+        check_abouts(&cmd, "");
+        let forbidden = ["wicket", "spiffe", "beads", "bead", "home1", "dev1", "fpdev1", "alex", "claude", "ovh", "mf-", "egress"];
+        // A command that is only about a word may say it, and only that command.
+        let allowed: &[(&str, &[&str])] = &[("config example", &["wicket"]), ("update", &["mf-main", "mf-ci"]), ("release keygen", &["mf-ci"])];
+        for (path, help) in &helps {
+            let mut lower = help.to_lowercase();
+            for word in allowed.iter().filter(|(p, _)| p == path).flat_map(|(_, words)| words.iter()) {
+                lower = lower.replace(word, "");
+            }
+            for word in forbidden {
+                assert!(!lower.contains(word), "{path} --help mentions {word:?}:\n{help}");
+            }
+        }
+        // Daily commands and their subcommands show one runnable example.
+        let daily_top = ["status", "commit", "outcome", "prime", "ci", "queue", "wait", "watch", "review", "approve", "merge", "own"];
+        let with_children = ["ci", "queue", "review"];
+        let mut daily: Vec<String> = daily_top.iter().map(|s| s.to_string()).collect();
+        for parent in with_children {
+            for sub in cmd.get_subcommands().find(|c| c.get_name() == parent).unwrap().get_subcommands() {
+                if !sub.is_hide_set() && sub.get_name() != "help" && !(parent == "queue" && sub.get_name() == "release") {
+                    daily.push(format!("{parent} {}", sub.get_name()));
+                }
+            }
+        }
+        for path in daily {
+            let (_, help) = helps.iter().find(|(p, _)| p == &path).unwrap_or_else(|| panic!("missing help for {path}"));
+            assert!(help.contains("Example: mf "), "{path} --help has no example:\n{help}");
+        }
+    }
 }
