@@ -13,7 +13,7 @@
 //! A request given up may still be applied by the store, late. What that does: an LFS chunk or
 //! manifest is the same bytes under the same key, so a late PUT only adds (at worst an orphan the
 //! sweep takes). A backup's tarballs, manifests, kits and hashed tools have names that are unique
-//! or content-addressed. Its `RESTORE.md`, `restore*.sh`, `tools/mf` and `logs/<rel>.zst` change
+//! or content-addressed, as a CI log's is. Its `RESTORE.md`, `restore*.sh` and `tools/mf` change
 //! between runs: an old PUT applied after the next run's would leave an old copy there.
 //! `packages/<rel>` and `tools/mf-<sha>` can be used again after a delete: a DELETE applied after
 //! the next run has put the file back would leave that run's manifest naming a missing file. Both

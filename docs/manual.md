@@ -126,7 +126,8 @@ interface (`package_store.rs`, mf-chb.6): the local directory is its only implem
 so an object store or a replica can serve the same files later. With `[retention]` in mf.toml
 (`log_days`, `versions`), mf serve removes CI logs older than `log_days` and every version of a
 package but the newest `versions` and the pinned ones, auditing each (`package_expire`); the
-next backup removes their files' copies from the store. Without it nothing is removed.
+next backup removes their package files' copies from the store; the copies of CI logs stay there
+(see Backup). Without it nothing is removed.
 
 ## Issues (Beads)
 
@@ -1190,12 +1191,17 @@ Retention keeps the newest `keep` tarballs plus every ancestor in a kept backup'
 never drops the full a kept daily needs; if a kept backup's manifest cannot be read or verified,
 pruning deletes nothing and fails loudly. mf also compresses the tarballs it makes with zstd
 in-process (`...tar.zst`, since a box has no zstd(1)) and keeps CI logs out of them: each finished
-log (settled for half an hour) goes up once as a zstd object under `logs/<repo>/<log>.zst`, and
-every manifest lists each current log object's size and sha256. A log deleted locally leaves the
-store only after a seven-day grace, only while other logs remain in that same data root, at most
-10% of the tracked logs in one backup (a larger batch is refused and logged), and only once no
-kept backup manifest still lists it, so older kept backups stay restorable; the first backup
-uploads any existing finished logs (up to 5000 per run, so a large backlog spreads over later
+log (settled for half an hour) goes up once as a zstd object,
+`logs/<repo>/<log>.~<sha256>.zst` (the object's own sha256, so a name used again with other
+content, as run numbers are after a restore, never overwrites; an older mf wrote
+`logs/<repo>/<log>.zst`, and those stay). The backup never deletes an object under `logs/`: the
+store keeps CI logs and test reports without limit. A manifest lists the size and sha256 of the
+logs the host still has (without the `.~<sha256>`, `fetch` writes them under their own names),
+not of those gone from it; a log gone, or replaced, moves from `.backup-logs` in the backup
+directory to `.backup-logs-gone` there, one JSON line with its name, key, size and sha256, only
+ever appended to. While `logs/` is missing or empty, the manifest lists what `.backup-logs` knows
+and the store still holds; a restored host with neither lists no log. The first backup uploads any
+existing finished logs (up to 5000 per run, so a large backlog spreads over later
 backups). Unsafe/unreadable logs are skipped with a warning, and an S3 error stops the log pass
 without failing the backup or its manifest (warnings are in the run summary and `mf backup
 status`). `mf backup fetch` downloads the chain's manifests and signatures, then its tarballs, then the

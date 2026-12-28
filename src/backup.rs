@@ -393,7 +393,8 @@ fn verify_logs(backup_dir: &Path, logs: &[(String, &ManifestFile)]) -> Result<(u
         let plain_rel = rel.strip_suffix(".zst").unwrap_or(rel);
         let plain = backup_dir.join(plain_rel);
         if compressed.exists() {
-            check_file(&compressed, f)?;
+            // The key has a sha256 in its name that the file here hasn't: name the file too.
+            check_file(&compressed, f).with_context(|| compressed.display().to_string())?;
             if plain.exists() {
                 verify_decompressed_matches(&compressed, &plain)?;
                 log_n += 1;
@@ -450,6 +451,7 @@ pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&s
         bail!("{}: this manifest is for {}, not {b}", manifest_path.display(), m.backup);
     }
     let prefix = manifest_prefix(&m)?;
+    let shared = shared_names(&m.files, &prefix);
     let mut n = 0;
     let mut logs = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -459,7 +461,7 @@ pub fn verify_files(manifest_path: &Path, dir: &Path, key_fingerprint: Option<&s
         }
         let rel = relative_key(&f.key, &prefix)?;
         if rel.starts_with("logs/") && rel.ends_with(".zst") {
-            logs.push((rel.to_string(), f));
+            logs.push((fetched_path(rel, &shared), f));
             continue;
         }
         check_file(&dir.join(rel), f)?;
@@ -511,6 +513,7 @@ pub fn verify_restore(
     let mut seen = std::collections::HashSet::new();
     let mut packages = vec![];
     let mut logs = vec![];
+    let shared = shared_names(&m.files, &prefix);
     for f in &m.files {
         if !seen.insert(f.key.as_str()) {
             bail!("manifest lists {} twice", f.key);
@@ -522,7 +525,7 @@ pub fn verify_restore(
         if let Some(p) = rel.strip_prefix("packages/") {
             packages.push((p.to_string(), f));
         } else if rel.starts_with("logs/") && rel.ends_with(".zst") {
-            logs.push((rel.to_string(), f));
+            logs.push((fetched_path(rel, &shared), f));
         }
     }
     // Every backup in the chain has its own tarball beside the newest one, checked against its manifest.
@@ -750,13 +753,15 @@ const CHAIN_STATE: &str = ".backup-state";
 const REFS_DIR: &str = ".backup-refs";
 /// What CI logs mf has uploaded once and their compressed size/sha256 (mf-o1a).
 const LOGS_STATE: &str = ".backup-logs";
+/// Records that left LOGS_STATE, one JSON line each, only ever appended to (mf-qfhu): logs gone
+/// locally, and names used again with other content. Their objects stay in the store. A log that
+/// comes back (a restore) is recorded or uploaded again, so a line here may name a log that is
+/// present.
+const LOGS_GONE: &str = ".backup-logs-gone";
 /// The last log pass's warnings, shown by `mf backup status` (mf-o1a review).
 const LOGS_STATUS: &str = ".backup-logs-status";
 /// A log still changing (its job running) waits for a later backup before going up.
 const LOG_SETTLED: Duration = Duration::from_secs(30 * 60);
-/// A log missing from its data root this long (while other logs remain) may be deleted from the
-/// store: seven days of daily backups, so a temporarily empty/unmounted logs/ never deletes it.
-const LOG_DELETE_AFTER_SECS: i64 = 7 * 24 * 3600;
 /// At most this many new log objects in one backup; the first run after this feature lands
 /// spreads a large backlog over later backups instead of uploading everything at once.
 const LOG_UPLOAD_CAP: usize = 5000;
@@ -767,15 +772,22 @@ struct LogRecord {
     local_size: u64,
     #[serde(default)]
     local_mtime: u64,
-    /// Its object key in the store (`logs/<rel>.zst` under the prefix).
+    /// Its object key in the store: [`log_key`], or `logs/<rel>.zst` under the prefix if older.
     key: String,
     /// The zstd object's size and sha256 (the manifest lists these).
     size: u64,
     sha256: String,
-    /// When (unix seconds) this log was first seen missing while the data root still had logs;
-    /// deletions wait LOG_DELETE_AFTER_SECS from this and are cleared if the log reappears.
-    #[serde(default)]
-    missing_since: Option<i64>,
+}
+
+/// A line of LOGS_GONE.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct GoneLog {
+    rel: String,
+    key: String,
+    size: u64,
+    sha256: String,
+    /// Unix seconds when a backup first saw the log gone, or its content replaced.
+    noticed: i64,
 }
 
 fn mtime_nanos(meta: &std::fs::Metadata) -> u64 {
@@ -789,7 +801,7 @@ fn mtime_nanos(meta: &std::fs::Metadata) -> u64 {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct LogIndex {
     /// The data root these log records belong to: a different/empty root sharing the backup
-    /// directory never mirrors deletions of logs it knows nothing about.
+    /// directory never takes logs it knows nothing about for gone.
     #[serde(default)]
     root: Option<String>,
     #[serde(default)]
@@ -804,6 +816,35 @@ fn save_log_index(c: &BackupConfig, idx: &LogIndex) -> Result<()> {
     let tmp = c.dir.join(format!(".backup-logs-{}", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(idx)?)?;
     std::fs::rename(&tmp, c.dir.join(LOGS_STATE))?;
+    Ok(())
+}
+
+/// Appends to LOGS_GONE, synced, the records it doesn't hold yet by name and key. Call it before
+/// saving an index without them: a process that dies between the two appends nothing twice the
+/// next time, and a line it left half written is closed off and written again.
+fn record_gone(c: &BackupConfig, records: &[(&str, &LogRecord)], noticed: i64) -> Result<()> {
+    use std::io::{Read, Write};
+    if records.is_empty() {
+        return Ok(());
+    }
+    let path = c.dir.join(LOGS_GONE);
+    let mut file = std::fs::OpenOptions::new().read(true).append(true).create(true).open(&path).with_context(|| format!("opening {}", path.display()))?;
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    let have: std::collections::HashSet<(String, String)> = old.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<GoneLog>(l).ok()).map(|g| (g.rel, g.key)).collect();
+    let mut new = Vec::new();
+    if old.last().is_some_and(|b| *b != b'\n') {
+        new.push(b'\n');
+    }
+    for (rel, r) in records {
+        if have.contains(&(rel.to_string(), r.key.clone())) {
+            continue;
+        }
+        serde_json::to_writer(&mut new, &GoneLog { rel: rel.to_string(), key: r.key.clone(), size: r.size, sha256: r.sha256.clone(), noticed })?;
+        new.push(b'\n');
+    }
+    file.write_all(&new)?;
+    file.sync_data()?;
     Ok(())
 }
 
@@ -825,9 +866,8 @@ fn safe_log_rel(rel: &str) -> bool {
 }
 
 /// Every file key listed by any manifest currently in the store (the store keeps manifests only
-/// while their tarball is kept; a deleted log is not removed while an older kept manifest lists
-/// it, so that backup still fetches and verifies). A read/verify error is returned as an error so
-/// the caller skips deletions loudly rather than deleting a log an old manifest needs.
+/// while their tarball is kept). A read/verify error is returned as an error so the caller skips
+/// deletions loudly rather than deleting a file an old manifest needs.
 fn keys_in_existing_manifests(c: &BackupConfig, s3: &Client) -> Result<std::collections::HashSet<String>> {
     let expected = expected_public_key(c)?;
     let mut keys = std::collections::HashSet::new();
@@ -854,11 +894,10 @@ fn whole(key: &str, got: u64, listed: Option<u64>) -> Result<()> {
 }
 
 /// What a log pass did and any warnings (unsafe/unreadable logs skipped, a stopped log pass on an
-/// S3 error, a refused mass deletion). Warnings go in the backup summary and `.backup-logs-status`.
+/// S3 error, a missing logs/). Warnings go in the backup summary and `.backup-logs-status`.
 #[derive(Debug, Clone, Default)]
 struct LogSync {
     sent: usize,
-    removed: usize,
     files: Vec<ManifestFile>,
     warnings: Vec<String>,
 }
@@ -872,22 +911,55 @@ fn sync_logs(root: &Root, c: &BackupConfig, s3: &Client) -> Result<LogSync> {
     sync_logs_at(root, c, s3, chrono::Utc::now())
 }
 
-/// Uploads each finished CI log under `root/logs` once, zstd-compressed, to `logs/<rel>.zst`;
-/// mirrors deletions safely; and returns the manifest entries for every current log object in the
-/// store (so a fetch can restore them all). A log whose mtime is within LOG_SETTLED is still
-/// being written and waits for a later backup. Deletion is only mirrored for the data root that
-/// uploaded the logs, never while logs/ is missing or empty, only after the log has been missing
-/// for LOG_DELETE_AFTER_SECS, at most 10% of the index per run (refusing any larger batch), and
-/// only when no kept manifest still lists the object. Unsafe/unreadable files are skipped with a
-/// warning; an S3 error stops the log pass, keeps what went up, and still lets the backup write
-/// its manifest (listing the log objects that exist).
+/// The object for this content of `logs/<rel>`: the sha256 is in the name, so a name used again
+/// with other content (run numbers repeat after a restore) never overwrites an older object. It
+/// comes last, so that listing `logs/<repo>/<run>-` still finds a run.
+fn log_key(s3: &Client, rel: &str, sha256: &str) -> String {
+    s3.key(&format!("logs/{rel}.~{sha256}.zst"))
+}
+
+/// Where a manifest's log object goes beside the tarball: `logs/<rel>.zst`, without the
+/// `.~<sha256>` of [`log_key`]. Objects named before that have none and go as they are.
+fn stripped_path(rel: &str) -> String {
+    if let Some(stem) = rel.strip_suffix(".zst")
+        && let Some((log, sha)) = stem.rsplit_once(".~")
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return format!("{log}.zst");
+    }
+    rel.to_string()
+}
+
+/// The stripped names that more than one of a manifest's objects would take. mf itself lists one
+/// object per log; an older mf, run after a rollback, lists `<rel>.zst` beside `<rel>.~<sha256>.zst`.
+fn shared_names(files: &[ManifestFile], prefix: &str) -> std::collections::HashSet<String> {
+    let mut once = std::collections::HashSet::new();
+    let logs = files.iter().filter_map(|f| f.key.strip_prefix(prefix)).filter(|rel| rel.starts_with("logs/"));
+    logs.map(stripped_path).filter(|p| !once.insert(p.clone())).collect()
+}
+
+/// Where the log object `rel` is fetched to: [`stripped_path`], or its full name where that one is
+/// shared, so that no two objects are written to the same file.
+fn fetched_path(rel: &str, shared: &std::collections::HashSet<String>) -> String {
+    let p = stripped_path(rel);
+    if shared.contains(&p) { rel.to_string() } else { p }
+}
+
+/// Uploads each finished CI log under `root/logs` once, zstd-compressed, to [`log_key`], and
+/// returns the manifest entries for what the index holds and the listing confirms. A log whose
+/// mtime is within LOG_SETTLED is still being written and waits for a later backup. No object
+/// under logs/ is ever deleted (mf-qfhu) or fetched. A log gone locally, or replaced, moves from
+/// the index to LOGS_GONE; a gone one only for the data root that uploaded it, and never while
+/// logs/ is missing or empty, so that such a backup still lists what was there. Unsafe/unreadable
+/// files are skipped with a warning; an S3 error stops the log pass, keeps what went up, and still
+/// lets the backup write its manifest.
 fn sync_logs_at(root: &Root, c: &BackupConfig, s3: &Client, now: chrono::DateTime<chrono::Utc>) -> Result<LogSync> {
     let mut out = LogSync::default();
     let log_root = root.dir.join("logs");
-    let local = package_files(&log_root)?;
     let mut safe_local: Vec<(String, PathBuf)> = Vec::new();
     let mut local_set = std::collections::HashSet::new();
-    for (rel, path) in local {
+    for (rel, path) in package_files(&log_root)? {
         if !safe_log_rel(&rel) {
             log_warn(&mut out.warnings, format!("skipping CI log with an unsafe path {rel:?}"));
             continue;
@@ -895,180 +967,101 @@ fn sync_logs_at(root: &Root, c: &BackupConfig, s3: &Client, now: chrono::DateTim
         local_set.insert(rel.clone());
         safe_local.push((rel, path));
     }
-    let log_prefix = s3.key("logs/");
     let mut index = read_log_index(c);
-    let mut existing: std::collections::HashSet<String> = match s3.list(&log_prefix) {
-        Ok(v) => v.into_iter().collect(),
-        Err(e) => {
-            log_warn(&mut out.warnings, format!("stopped the CI log pass: listing logs/ failed: {e:#}"));
-            for rec in index.logs.values() {
-                out.files.push(ManifestFile { key: rec.key.clone(), size: rec.size, sha256: rec.sha256.clone() });
-            }
-            out.files.sort_by(|a, b| a.key.cmp(&b.key));
-            save_logs_status(c, &out.warnings)?;
-            return Ok(out);
-        }
-    };
     let root_key = std::fs::canonicalize(&root.dir).unwrap_or_else(|_| root.dir.clone()).to_string_lossy().to_string();
     let same_root = index.root.as_deref() == Some(root_key.as_str());
-    let tmp = c.dir.join(format!(".backup-log-{}.zst", std::process::id()));
-    // Present logs clear any pending-missing stamp before upload/deletion decisions.
-    for (rel, _) in &safe_local {
-        if let Some(rec) = index.logs.get_mut(rel) {
-            rec.missing_since = None;
-        }
+    if safe_local.is_empty() {
+        log_warn(&mut out.warnings, match index.logs.len() {
+            0 => "logs/ is missing or empty and no CI log was uploaded from this backup directory: this backup's manifest lists none".to_string(),
+            n => format!("logs/ is missing or empty, though {n} CI logs were uploaded: this backup's manifest lists those"),
+        });
     }
-    let mut log_error = false;
-    for (rel, path) in &safe_local {
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
-            Err(e) => {
-                log_warn(&mut out.warnings, format!("skipping unreadable CI log {rel}: {e:#}"));
-                continue;
-            }
-        };
-        let mtime = mtime_nanos(&meta);
-        let key = s3.key(&format!("logs/{rel}.zst"));
-        if let Some(rec) = index.logs.get(rel)
-            && rec.local_size == meta.len()
-            && rec.local_mtime == mtime
-            && rec.key == key
-            && existing.contains(&rec.key)
-        {
-            continue;
+    // What the store holds, with sizes; an object of another size than its record's counts as not
+    // there. Without the listing nothing is uploaded, and the manifest lists the index's records.
+    let mut stored: Option<std::collections::HashMap<String, u64>> = match s3.objects(&s3.key("logs/")) {
+        Ok(v) => Some(v.into_iter().map(|o| (o.key, o.size)).collect()),
+        Err(e) => {
+            log_warn(&mut out.warnings, format!("stopped the CI log pass: listing logs/ failed: {e:#}"));
+            None
         }
-        let settled = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= LOG_SETTLED);
-        if !settled {
-            continue;
-        }
-        if out.sent >= LOG_UPLOAD_CAP {
-            log_warn(&mut out.warnings, format!("uploaded {LOG_UPLOAD_CAP} CI logs this run: leaving the rest for later backups"));
-            break;
-        }
-        if let Err(e) = zstd_compress_file(path, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            log_warn(&mut out.warnings, format!("skipping unreadable CI log {rel}: {e:#}"));
-            continue;
-        }
-        let digest = match digest_file(&tmp) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                log_warn(&mut out.warnings, format!("skipping CI log {rel}: {e:#}"));
-                continue;
-            }
-        };
-        let put = s3.put_file(&key, &tmp);
-        let _ = std::fs::remove_file(&tmp);
-        match put {
-            Ok(()) => {
-                let (size, sha256) = digest;
-                index.logs.insert(rel.clone(), LogRecord { local_size: meta.len(), local_mtime: mtime, key: key.clone(), size, sha256, missing_since: None });
-                existing.insert(key);
-                out.sent += 1;
-                save_log_index(c, &index)?;
-            }
-            Err(e) => {
-                log_warn(&mut out.warnings, format!("stopped the CI log pass at {rel}: uploading {} failed: {e:#}", key));
-                log_error = true;
-                break;
-            }
-        }
-    }
-    // Deletions: guards first, then grace, then the 10% cap, then protection by kept manifests.
-    let guard = !log_root.is_dir() || (safe_local.is_empty() && !index.logs.is_empty());
-    if !log_error && same_root && !guard {
-        let absent: Vec<String> = index.logs.keys().filter(|rel| !local_set.contains(*rel)).cloned().collect();
-        let now_s = now.timestamp();
-        for rel in &absent {
-            if let Some(rec) = index.logs.get_mut(rel)
-                && rec.missing_since.is_none()
-            {
-                rec.missing_since = Some(now_s);
-            }
-        }
-        let eligible: Vec<String> = absent
-            .iter()
-            .filter(|rel| {
-                index.logs.get(*rel).and_then(|r| r.missing_since).is_some_and(|since| now_s - since >= LOG_DELETE_AFTER_SECS)
-            })
-            .cloned()
-            .collect();
-        if !eligible.is_empty() {
-            let cap = (index.logs.len() / 10).max(1);
-            if eligible.len() > cap {
-                log_warn(
-                    &mut out.warnings,
-                    format!(
-                        "refusing to delete {} missing CI logs in one backup (cap is 10% of the {} tracked logs, at least 1); keeping them and retrying later",
-                        eligible.len(),
-                        index.logs.len()
-                    ),
-                );
-            } else {
-                match keys_in_existing_manifests(c, s3) {
-                    Err(e) => {
-                        log_warn(&mut out.warnings, format!("not deleting missing CI logs this backup: could not read kept manifests: {e:#}"));
-                    }
-                    Ok(protected) => {
-                        for rel in eligible {
-                            let Some(rec) = index.logs.get(&rel).cloned() else { continue };
-                            if protected.contains(&rec.key) {
-                                continue; // an older kept backup still lists it; retry once pruned
-                            }
-                            match s3.delete(&rec.key) {
-                                Ok(()) => {
-                                    index.logs.remove(&rel);
-                                    existing.remove(&rec.key);
-                                    out.removed += 1;
-                                    save_log_index(c, &index)?;
-                                }
-                                Err(e) => {
-                                    log_warn(&mut out.warnings, format!("stopped deleting CI logs at {rel}: {e:#}"));
-                                    break;
-                                }
-                            }
-                        }
-                    }
+    };
+    if let Some(stored) = &mut stored {
+        let tmp = c.dir.join(format!(".backup-log-{}.zst", std::process::id()));
+        let mut capped = false;
+        for (rel, path) in &safe_local {
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    log_warn(&mut out.warnings, format!("skipping unreadable CI log {rel}: {e:#}"));
+                    continue;
                 }
+            };
+            let mtime = mtime_nanos(&meta);
+            let old = index.logs.get(rel).cloned();
+            if let Some(rec) = &old
+                && rec.local_size == meta.len()
+                && rec.local_mtime == mtime
+                && stored.get(&rec.key) == Some(&rec.size)
+            {
+                continue;
             }
+            let settled = meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age >= LOG_SETTLED);
+            if !settled {
+                continue;
+            }
+            let digest = zstd_compress_file(path, &tmp).and_then(|()| digest_file(&tmp));
+            let (size, sha256) = match digest {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    log_warn(&mut out.warnings, format!("skipping unreadable CI log {rel}: {e:#}"));
+                    continue;
+                }
+            };
+            // The same content as before keeps its object, whatever its name.
+            let key = match &old {
+                Some(rec) if rec.sha256 == sha256 && stored.get(&rec.key) == Some(&size) => rec.key.clone(),
+                _ => log_key(s3, rel, &sha256),
+            };
+            if stored.get(&key) != Some(&size) {
+                if out.sent >= LOG_UPLOAD_CAP {
+                    if !capped {
+                        log_warn(&mut out.warnings, format!("uploaded {LOG_UPLOAD_CAP} CI logs this run: leaving the rest for later backups"));
+                        capped = true;
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+                if let Err(e) = s3.put_file(&key, &tmp) {
+                    let _ = std::fs::remove_file(&tmp);
+                    log_warn(&mut out.warnings, format!("stopped the CI log pass at {rel}: uploading {key} failed: {e:#}"));
+                    break;
+                }
+                stored.insert(key.clone(), size);
+                out.sent += 1;
+            }
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(rec) = old.filter(|r| r.key != key) {
+                record_gone(c, &[(rel, &rec)], now.timestamp())?;
+            }
+            index.logs.insert(rel.clone(), LogRecord { local_size: meta.len(), local_mtime: mtime, key, size, sha256 });
+            save_log_index(c, &index)?;
         }
+    }
+    if same_root && !safe_local.is_empty() {
+        let gone: Vec<(&str, &LogRecord)> = index.logs.iter().filter(|(rel, _)| !local_set.contains(*rel)).map(|(rel, r)| (rel.as_str(), r)).collect();
+        record_gone(c, &gone, now.timestamp())?;
+        index.logs.retain(|rel, _| local_set.contains(rel));
     }
     if same_root || !safe_local.is_empty() {
         index.root = Some(root_key);
     }
     save_log_index(c, &index)?;
-    // The manifest lists every log object still in the store, except ones whose local file is
-    // gone (a pending deletion is kept in the store only for older manifests, not this new one).
-    // With each object's size, where the listing says it.
-    let store_keys: Vec<(String, Option<u64>)> = match s3.objects(&log_prefix) {
-        Ok(v) => v.into_iter().map(|o| (o.key, Some(o.size))).collect(),
-        Err(e) => {
-            log_warn(&mut out.warnings, format!("listing CI logs for the manifest failed: {e:#}; listing known ones"));
-            existing.iter().map(|k| (k.clone(), None)).collect()
+    // Every record left is a log that is here, or one this run can't tell is gone.
+    for rec in index.logs.values() {
+        if stored.as_ref().is_none_or(|s| s.get(&rec.key) == Some(&rec.size)) {
+            out.files.push(ManifestFile { key: rec.key.clone(), size: rec.size, sha256: rec.sha256.clone() });
         }
-    };
-    let deletion_active = same_root && !guard && !log_error;
-    let pending_gone: std::collections::HashSet<String> = if deletion_active {
-        index.logs.iter().filter(|(rel, _)| !local_set.contains(*rel)).map(|(_, r)| r.key.clone()).collect()
-    } else {
-        std::collections::HashSet::new()
-    };
-    for (key, listed) in store_keys {
-        if pending_gone.contains(&key) {
-            continue;
-        }
-        let (size, sha256) = match index.logs.values().find(|r| r.key == key) {
-            Some(rec) => (rec.size, rec.sha256.clone()),
-            None => match s3.get_digest(&key).and_then(|(size, sha256)| whole(&key, size, listed).map(|()| (size, sha256))) {
-                Ok(d) => d,
-                Err(e) => {
-                    log_warn(&mut out.warnings, format!("skipping unreadable CI log object {key} from the manifest: {e:#}"));
-                    continue;
-                }
-            },
-        };
-        out.files.push(ManifestFile { key, size, sha256 });
     }
     out.files.sort_by(|a, b| a.key.cmp(&b.key));
     save_logs_status(c, &out.warnings)?;
@@ -1366,7 +1359,6 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
 
     let log_sync = sync_logs(root, c, &s3)?;
     let logs_sent = log_sync.sent;
-    let logs_removed = log_sync.removed;
     let signing = match signing {
         Ok(s) => s,
         Err(e) => {
@@ -1437,7 +1429,7 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
     let kind = if plan.full { "full".to_string() } else { format!("incremental on {}", plan.base.as_deref().unwrap_or("?")) };
     let log_warn_note = if log_sync.warnings.is_empty() { String::new() } else { format!("; CI log warning(s): {}", log_sync.warnings.join("; ")) };
     Ok(format!(
-        "{name} uploaded ({kind}); {sent} package file(s) uploaded, {removed} removed; {logs_sent} log(s) uploaded, {logs_removed} removed; {gone} old tarball(s) removed from the store; {orphans} orphan kit/tool file(s) removed; {tools}; manifest {name}.manifest signed by {}{log_warn_note}",
+        "{name} uploaded ({kind}); {sent} package file(s) uploaded, {removed} removed; {logs_sent} log(s) uploaded; {gone} old tarball(s) removed from the store; {orphans} orphan kit/tool file(s) removed; {tools}; manifest {name}.manifest signed by {}{log_warn_note}",
         signing.id
     ))
 }
@@ -1874,6 +1866,7 @@ where
     let mut packages_jobs: Vec<FetchJob> = Vec::new();
     let mut logs_jobs: Vec<FetchJob> = Vec::new();
     let mut log_total_bytes = 0u64;
+    let shared = shared_names(&newest_m.files, newest_prefix);
     for f in &newest_m.files {
         if !seen.insert(f.key.clone()) {
             continue;
@@ -1888,7 +1881,7 @@ where
                 bail!("{}: a CI log object must be zstd-compressed", f.key);
             }
             log_total_bytes += f.size;
-            logs_jobs.push(FetchJob { file: f.clone(), rel: rel.to_string(), kind: FetchKind::Log });
+            logs_jobs.push(FetchJob { file: f.clone(), rel: fetched_path(rel, &shared), kind: FetchKind::Log });
         } else {
             kits.push(FetchJob { file: f.clone(), rel: rel.to_string(), kind: FetchKind::Kit });
         }
@@ -1970,7 +1963,7 @@ fn fetch_one(s3: &Client, into: &Path, job: &FetchJob, backup_file: &str) -> Res
             bail!("{}: {} exists and is not a file", job.file.key, dest.display());
         }
         check_file(&dest, &job.file).with_context(|| {
-            format!("checking existing {} for {backup_file}: delete it and run the same command again", job.file.key)
+            format!("checking existing {} ({}) for {backup_file}: delete it and run the same command again", dest.display(), job.file.key)
         })?;
         false
     } else {
@@ -2179,6 +2172,9 @@ mod tests {
     /// LastModified is now, every other object's is long ago (mf-92ie).
     static FRESH: Mutex<BTreeMap<String, std::collections::BTreeSet<String>>> = Mutex::new(BTreeMap::new());
 
+    /// The keys each fake of `fake_s3_counted` (by its url) was sent a DELETE for.
+    static DELETED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
     fn last_modified(base: &str, key: &str) -> &'static str {
         let fresh = FRESH.lock().unwrap().get(base).is_some_and(|s| s.contains(key));
         if fresh { "2999-01-01T00:00:00.000Z" } else { "2020-01-01T00:00:00.000Z" }
@@ -2278,6 +2274,7 @@ mod tests {
                         tiny_http::Response::from_string("")
                     }
                     tiny_http::Method::Delete => {
+                        DELETED.lock().unwrap().entry(base.clone()).or_default().push(key.clone());
                         m.remove(&key);
                         tiny_http::Response::from_string("").with_status_code(204)
                     }
@@ -3536,217 +3533,275 @@ mod tests {
         assert!(objects.lock().unwrap().contains_key(&d2_manifest));
     }
 
+    /// A finished log (or `$MF_OUT` file) under `root/logs`.
+    fn old_log(root: &Root, rel: &str, text: &str) {
+        let p = root.dir.join("logs").join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
+    }
+
+    fn zst(text: &str) -> (Vec<u8>, String) {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a"), text).unwrap();
+        zstd_compress_file(&d.path().join("a"), &d.path().join("b")).unwrap();
+        let b = std::fs::read(d.path().join("b")).unwrap();
+        let sha = sha256_hex(&b);
+        (b, sha)
+    }
+
     #[test]
-    fn a_log_object_shorter_than_the_store_lists_is_left_out_of_the_manifest() {
-        // mf-c1nm: an answer cut short can pass for a whole one, and its hash would be signed.
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
-        std::thread::spawn(move || {
-            for req in server.incoming_requests() {
-                let body = if req.url().contains("list-type=2") { "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>mf/logs/a.zst</Key><Size>10</Size></Contents></ListBucketResult>" } else { "four" };
-                let _ = req.respond(tiny_http::Response::from_string(body));
+    fn a_manifest_naming_one_log_in_both_forms_fetches_and_verifies_both() {
+        // An older mf, run after a rollback, lists its own <rel>.zst beside the hashed objects.
+        stand_in_mf();
+        let d = tempfile::tempdir().unwrap();
+        let (root, c, _, objects, _, _) = log_fixture(d.path());
+        old_log(&root, "r/3.log", "first run 3\n");
+        old_log(&root, "r/4.log", "run 4\n");
+        run_once(&root, &c).unwrap();
+        let fp = test_key_fingerprint(&c);
+        let name = "mf-backup-20261130T000000Z.tar.gz";
+        let manifest_key = format!("mf/{name}.manifest");
+        let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
+        let text = String::from_utf8(objects.lock().unwrap()[&manifest_key].clone()).unwrap();
+        let written = verify_manifest(&text, &pk).unwrap();
+        let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
+        // What the older mf adds: its overwrite under the old name, and another replaced object.
+        let added = [("mf/logs/r/3.log.zst".to_string(), "second run 3\n"), (content_key("r/3.log", "a third\n"), "a third\n")];
+        for old_form_first in [true, false] {
+            let mut m = written.clone();
+            for (k, text) in &added {
+                let (body, sha256) = zst(text);
+                m.files.push(ManifestFile { key: k.clone(), size: body.len() as u64, sha256 });
+                objects.lock().unwrap().insert(k.clone(), body);
             }
-        });
-        let d = tempfile::tempdir().unwrap();
-        let root = Root::new(d.path().join("root"));
+            m.files.sort_by(|a, b| a.key.cmp(&b.key));
+            if !old_form_first {
+                m.files.reverse();
+            }
+            objects.lock().unwrap().insert(manifest_key.clone(), sign_manifest(&key, &m).unwrap().into_bytes());
+            let into = d.path().join(format!("into-{old_form_first}"));
+            fetch(&c, None, &into, Some(&fp), true, None, None).unwrap();
+            let full = |text: &str| content_key("r/3.log", text)["mf/".len()..].strip_suffix(".zst").unwrap().to_string();
+            for (file, text) in [("logs/r/3.log".to_string(), "second run 3\n"), (full("first run 3\n"), "first run 3\n"), (full("a third\n"), "a third\n"), ("logs/r/4.log".to_string(), "run 4\n")] {
+                assert_eq!(std::fs::read_to_string(into.join(&file)).unwrap(), text, "{file}");
+            }
+            let manifest = into.join(format!("{name}.manifest"));
+            for said in [verify_files(&manifest, &into, Some(&fp), None).unwrap(), verify_restore(&manifest, &into, Some(&fp), None, None).unwrap()] {
+                assert!(said.contains(", 4 log(s) match") && !said.contains("missing"), "{said}");
+            }
+        }
+    }
+
+    fn content_key(rel: &str, text: &str) -> String {
+        format!("mf/logs/{rel}.~{}.zst", zst(text).1)
+    }
+
+    fn keys_of(files: &[ManifestFile]) -> Vec<String> {
+        files.iter().map(|f| f.key.clone()).collect()
+    }
+
+    fn gone_records(c: &BackupConfig) -> Vec<GoneLog> {
+        let text = std::fs::read_to_string(c.dir.join(LOGS_GONE)).unwrap_or_default();
+        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    /// A data root, a config, its client and the fake store with its record of GETs.
+    fn log_fixture(d: &Path) -> (Root, BackupConfig, Client, FakeObjects, FakeFetched, String) {
+        let root = Root::new(d.join("root"));
         root.ensure().unwrap();
-        let c = a_config(d.path(), url);
+        let (endpoint, objects, fetched) = fake_s3_counted();
+        let c = a_config(d, endpoint.clone());
         std::fs::create_dir_all(&c.dir).unwrap();
         let s3 = Client::new(c.s3.clone()).unwrap();
-        let out = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
-        assert!(out.files.is_empty(), "{:?}", out.files);
-        assert!(out.warnings.iter().any(|w| w.contains("got 4 bytes, but the store lists 10")), "{:?}", out.warnings);
+        (root, c, s3, objects, fetched, endpoint)
     }
 
     #[test]
-    fn logs_upload_once_as_zstd_objects_mirror_deletions_and_are_listed() {
+    fn logs_upload_once_and_one_gone_for_a_year_stays_in_the_store() {
         let d = tempfile::tempdir().unwrap();
-        let root = Root::new(d.path().join("root"));
-        root.ensure().unwrap();
-        let (endpoint, objects) = fake_s3();
-        let c = a_config(d.path(), endpoint);
-        std::fs::create_dir_all(&c.dir).unwrap();
-        let s3 = Client::new(c.s3.clone()).unwrap();
-        let logs = root.dir.join("logs");
-        std::fs::create_dir_all(logs.join("r")).unwrap();
-        let drill = logs.join("drill.log");
-        let job = logs.join("r/1-ci.test.log");
-        std::fs::write(&drill, "the drill's log\n".repeat(50)).unwrap();
-        std::fs::write(&job, "the job's log\n").unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
-        std::fs::File::open(&drill).unwrap().set_modified(old).unwrap();
-        std::fs::File::open(&job).unwrap().set_modified(old).unwrap();
+        let (root, c, s3, objects, fetched, endpoint) = log_fixture(d.path());
+        old_log(&root, "r/1-ci.test.log", "the job's log\n");
+        old_log(&root, "r/1-ci.test.out/report.xml", "<report/>\n");
+        old_log(&root, "drill.log", "the drill's log\n");
         let t0 = chrono::Utc::now();
-        let after_grace = t0 + chrono::Duration::seconds(LOG_DELETE_AFTER_SECS + 1);
-
         let first = sync_logs_at(&root, &c, &s3, t0).unwrap();
-        assert_eq!((first.sent, first.removed), (2, 0), "both finished logs upload the first time: {:?}", first.warnings);
-        let keys: Vec<&str> = first.files.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["mf/logs/drill.log.zst", "mf/logs/r/1-ci.test.log.zst"], "{keys:?}");
-        {
-            let o = objects.lock().unwrap();
-            let zst = &o["mf/logs/drill.log.zst"];
-            assert_eq!(&zst[..4], &[0x28, 0xb5, 0x2f, 0xfd], "a zstd object");
-            assert_eq!(zstd::stream::decode_all(&zst[..]).unwrap(), b"the drill's log\n".repeat(50));
-            let f = first.files.iter().find(|f| f.key == "mf/logs/drill.log.zst").unwrap();
-            assert_eq!((f.size, f.sha256.as_str()), (zst.len() as u64, sha256_hex(zst).as_str()));
-        }
-        // Unchanged logs are not uploaded again; the manifest still lists them with the same digest.
+        assert_eq!(first.sent, 3, "{:?}", first.warnings);
+        let job = content_key("r/1-ci.test.log", "the job's log\n");
+        let report = content_key("r/1-ci.test.out/report.xml", "<report/>\n");
+        let drill = content_key("drill.log", "the drill's log\n");
+        let mut all = vec![job.clone(), report.clone(), drill.clone()];
+        all.sort();
+        assert_eq!(keys_of(&first.files), all);
+        assert_eq!(objects.lock().unwrap()[&job], zst("the job's log\n").0, "a zstd object");
+        // Unchanged, or only touched: nothing goes up again.
+        std::fs::File::open(root.dir.join("logs/drill.log")).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
         let again = sync_logs_at(&root, &c, &s3, t0).unwrap();
-        assert_eq!((again.sent, again.removed), (0, 0));
-        assert_eq!(again.files, first.files);
+        assert_eq!((again.sent, &again.files), (0, &first.files));
+        assert!(gone_records(&c).is_empty());
 
-        // A deleted log is not removed from the store at once: its missing_since starts the
-        // grace period, and while it is pending the new manifest no longer lists it. A new
-        // finished log still goes up once.
-        std::fs::remove_file(&job).unwrap();
-        let extra = logs.join("extra.log");
-        std::fs::write(&extra, "an extra log\n").unwrap();
-        std::fs::File::open(&extra).unwrap().set_modified(old).unwrap();
-        let pending = sync_logs_at(&root, &c, &s3, t0).unwrap();
-        assert_eq!((pending.sent, pending.removed), (1, 0));
-        let keys: Vec<&str> = pending.files.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["mf/logs/drill.log.zst", "mf/logs/extra.log.zst"], "{keys:?}");
-        assert!(objects.lock().unwrap().contains_key("mf/logs/r/1-ci.test.log.zst"), "the missing log stays during the grace period");
-        // Seven days later, with another log still present, the deletion is mirrored.
-        let after = sync_logs_at(&root, &c, &s3, after_grace).unwrap();
-        assert_eq!((after.sent, after.removed), (0, 1), "warnings: {:?}", after.warnings);
-        let keys: Vec<&str> = after.files.iter().map(|f| f.key.as_str()).collect();
-        assert_eq!(keys, ["mf/logs/drill.log.zst", "mf/logs/extra.log.zst"], "{keys:?}");
-        assert!(!objects.lock().unwrap().contains_key("mf/logs/r/1-ci.test.log.zst"), "deleted log removed after the grace period");
-
-        // A log still being written (fresh mtime) waits for a later backup.
-        let active = logs.join("active.log");
-        std::fs::write(&active, "still writing\n").unwrap();
-        let waiting = sync_logs_at(&root, &c, &s3, after_grace).unwrap();
-        assert_eq!((waiting.sent, waiting.removed), (0, 0));
-        assert_eq!(waiting.files.len(), 2, "{:?}", waiting.files);
-        std::fs::File::open(&active).unwrap().set_modified(old).unwrap();
-        let uploaded = sync_logs_at(&root, &c, &s3, after_grace).unwrap();
-        assert_eq!(uploaded.sent, 1);
-        assert_eq!(uploaded.files.len(), 3);
-
-        // A fresh/empty data root sharing the backup directory knows none of those logs and
-        // deletes none of them.
-        let empty = Root::new(d.path().join("empty-root"));
-        empty.ensure().unwrap();
-        let other = sync_logs_at(&empty, &c, &s3, after_grace).unwrap();
-        assert_eq!((other.sent, other.removed), (0, 0));
-        assert_eq!(other.files.len(), 3, "a different root deletes none: {:?}", other.files);
-
-        // The same root with its logs directory missing, or empty, while the index has logs:
-        // never delete anything (an unmounted logs/ must not wipe the offsite logs).
-        std::fs::remove_dir_all(&logs).unwrap();
-        let missing = sync_logs_at(&root, &c, &s3, after_grace).unwrap();
-        assert_eq!((missing.sent, missing.removed), (0, 0));
-        assert_eq!(missing.files.len(), 3, "a missing logs dir deletes none: {:?}", missing.warnings);
-        assert!(objects.lock().unwrap().keys().any(|k| k.starts_with("mf/logs/")));
-        std::fs::create_dir_all(&logs).unwrap();
-        let empty_dir = sync_logs_at(&root, &c, &s3, after_grace).unwrap();
-        assert_eq!((empty_dir.sent, empty_dir.removed), (0, 0));
-        assert_eq!(empty_dir.files.len(), 3, "an empty logs dir deletes none: {:?}", empty_dir.warnings);
-        assert!(objects.lock().unwrap().keys().filter(|k| k.starts_with("mf/logs/")).count() == 3);
-    }
-
-    #[test]
-    fn log_deletion_cap_refuses_more_than_a_tenth_of_the_index_in_one_backup() {
-        let d = tempfile::tempdir().unwrap();
-        let root = Root::new(d.path().join("root"));
-        root.ensure().unwrap();
-        let (endpoint, objects) = fake_s3();
-        let c = a_config(d.path(), endpoint);
-        std::fs::create_dir_all(&c.dir).unwrap();
-        let s3 = Client::new(c.s3.clone()).unwrap();
-        let logs = root.dir.join("logs/r");
-        std::fs::create_dir_all(&logs).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
-        for i in 0..20 {
-            let p = logs.join(format!("{i:02}.log"));
-            std::fs::write(&p, format!("log {i}\n")).unwrap();
-            std::fs::File::open(&p).unwrap().set_modified(old).unwrap();
+        std::fs::remove_file(root.dir.join("logs/r/1-ci.test.log")).unwrap();
+        std::fs::remove_dir_all(root.dir.join("logs/r/1-ci.test.out")).unwrap();
+        for after in [0, 365] {
+            let out = sync_logs_at(&root, &c, &s3, t0 + chrono::Duration::days(after)).unwrap();
+            assert_eq!((out.sent, keys_of(&out.files)), (0, vec![drill.clone()]), "{:?}", out.warnings);
         }
-        let t0 = chrono::Utc::now();
-        let first = sync_logs_at(&root, &c, &s3, t0).unwrap();
-        assert_eq!((first.sent, first.removed), (20, 0));
-        // Delete 3 of 20 (over the 10% cap of 2) while 17 remain, then let grace pass.
-        for i in 0..3 {
-            std::fs::remove_file(logs.join(format!("{i:02}.log"))).unwrap();
-        }
-        let seen = sync_logs_at(&root, &c, &s3, t0).unwrap();
-        assert_eq!((seen.sent, seen.removed), (0, 0));
-        assert_eq!(seen.files.len(), 17, "pending deletions leave the new manifest");
-        let later = t0 + chrono::Duration::seconds(LOG_DELETE_AFTER_SECS + 1);
-        let refused = sync_logs_at(&root, &c, &s3, later).unwrap();
-        assert_eq!(refused.removed, 0, "the whole over-cap batch is refused");
-        assert!(refused.warnings.iter().any(|w| w.contains("refusing to delete 3") && w.contains("cap")), "{:?}", refused.warnings);
-        assert_eq!(objects.lock().unwrap().keys().filter(|k| k.starts_with("mf/logs/")).count(), 20);
-        // Restore one missing log locally: two missing remain, within the cap, and both delete.
-        let back = logs.join("02.log");
-        std::fs::write(&back, "log 2\n").unwrap();
-        std::fs::File::open(&back).unwrap().set_modified(old).unwrap();
-        let within = sync_logs_at(&root, &c, &s3, later + chrono::Duration::seconds(1)).unwrap();
-        assert_eq!(within.removed, 2, "warnings: {:?}", within.warnings);
         let o = objects.lock().unwrap();
-        assert!(!o.contains_key("mf/logs/r/00.log.zst") && !o.contains_key("mf/logs/r/01.log.zst"));
-        assert!(o.contains_key("mf/logs/r/02.log.zst"), "the restored log's object stays");
-        assert_eq!(within.files.len(), 18, "{:?}", within.files.iter().map(|f| &f.key).collect::<Vec<_>>());
+        assert!(o.contains_key(&job) && o.contains_key(&report));
+        assert_eq!(DELETED.lock().unwrap().get(&endpoint), None, "no DELETE is sent");
+        assert!(fetched.lock().unwrap().is_empty(), "no log object is fetched");
+        // Their records left the index for the file that is only appended to, once each.
+        assert_eq!(read_log_index(&c).logs.keys().collect::<Vec<_>>(), ["drill.log"]);
+        let mut gone: Vec<(String, String, i64)> = gone_records(&c).into_iter().map(|g| (g.rel, g.key, g.noticed)).collect();
+        gone.sort();
+        assert_eq!(gone, [("r/1-ci.test.log".to_string(), job.clone(), t0.timestamp()), ("r/1-ci.test.out/report.xml".to_string(), report.clone(), t0.timestamp())]);
     }
 
     #[test]
-    fn a_deleted_log_stays_while_an_older_kept_manifest_lists_it() {
+    fn a_log_name_used_again_leaves_the_old_object() {
         let d = tempfile::tempdir().unwrap();
-        let root = Root::new(d.path().join("root"));
-        root.ensure().unwrap();
-        let (endpoint, objects) = fake_s3();
-        let c = a_config(d.path(), endpoint);
-        std::fs::create_dir_all(&c.dir).unwrap();
-        let s3 = Client::new(c.s3.clone()).unwrap();
+        let (root, c, s3, objects, _fetched, _) = log_fixture(d.path());
+        // An index and object from before the content was in the key.
+        old_log(&root, "r/7-ci.test.log", "the first run 7\n");
+        let (bytes, sha256) = zst("the first run 7\n");
+        let legacy = "mf/logs/r/7-ci.test.log.zst".to_string();
+        objects.lock().unwrap().insert(legacy.clone(), bytes.clone());
+        let meta = std::fs::metadata(root.dir.join("logs/r/7-ci.test.log")).unwrap();
+        let mut index = LogIndex::default();
+        index.logs.insert("r/7-ci.test.log".into(), LogRecord { local_size: meta.len(), local_mtime: mtime_nanos(&meta), key: legacy.clone(), size: bytes.len() as u64, sha256 });
+        save_log_index(&c, &index).unwrap();
+        let kept = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        assert_eq!((kept.sent, keys_of(&kept.files)), (0, vec![legacy.clone()]), "unchanged: its object stays as it is");
+
+        old_log(&root, "r/7-ci.test.log", "another run 7, after a restore\n");
+        let new = content_key("r/7-ci.test.log", "another run 7, after a restore\n");
+        let out = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        assert_eq!((out.sent, keys_of(&out.files)), (1, vec![new.clone()]), "{:?}", out.warnings);
+        assert_eq!(objects.lock().unwrap()[&legacy], bytes, "the old object is as it was");
+        assert!(objects.lock().unwrap().contains_key(&new));
+        assert_eq!(gone_records(&c).iter().map(|g| g.key.clone()).collect::<Vec<_>>(), [legacy]);
+    }
+
+    #[test]
+    fn a_lost_index_fetches_nothing_and_lists_only_logs_that_are_here() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, c, s3, objects, fetched, endpoint) = log_fixture(d.path());
+        old_log(&root, "r/1.log", "one\n");
+        old_log(&root, "r/2.log", "two\n");
+        let first = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        // Objects whose logs are long gone: a legacy key and a content key.
+        objects.lock().unwrap().insert("mf/logs/r/0.log.zst".into(), zst("zero\n").0);
+        objects.lock().unwrap().insert(content_key("r/old.log", "old\n"), zst("old\n").0);
+        std::fs::remove_file(c.dir.join(LOGS_STATE)).unwrap();
+        let out = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        assert_eq!((out.sent, &out.files), (0, &first.files), "what is here is there already: {:?}", out.warnings);
+        assert!(fetched.lock().unwrap().is_empty(), "{:?}", fetched.lock().unwrap());
+        assert_eq!(objects.lock().unwrap().len(), 4);
+        assert_eq!(DELETED.lock().unwrap().get(&endpoint), None);
+    }
+
+    #[test]
+    fn a_missing_or_empty_logs_dir_or_another_root_lists_what_the_index_knows() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, c, s3, objects, fetched, _) = log_fixture(d.path());
+        old_log(&root, "a.log", "a\n");
+        old_log(&root, "b.log", "b\n");
+        let first = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
         let logs = root.dir.join("logs");
-        std::fs::create_dir_all(&logs).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
-        std::fs::write(logs.join("old.log"), "the old log\n").unwrap();
-        std::fs::write(logs.join("keep.log"), "a kept log\n").unwrap();
-        for n in ["old.log", "keep.log"] {
-            std::fs::File::open(logs.join(n)).unwrap().set_modified(old).unwrap();
+        let away = d.path().join("away");
+        std::fs::rename(&logs, &away).unwrap();
+        // A fresh data root sharing the backup directory, then this root with logs/ gone and empty.
+        let other = Root::new(d.path().join("empty-root"));
+        other.ensure().unwrap();
+        for (r, make) in [(&other, false), (&root, false), (&root, true)] {
+            if make {
+                std::fs::create_dir_all(&logs).unwrap();
+            }
+            let out = sync_logs_at(r, &c, &s3, chrono::Utc::now()).unwrap();
+            assert_eq!(out.files, first.files, "{:?}", out.warnings);
+            assert!(out.warnings.iter().any(|w| w.contains("missing or empty")), "{:?}", out.warnings);
+            assert_eq!(read_log_index(&c).logs.len(), 2, "the records stay");
+            assert!(gone_records(&c).is_empty());
         }
-        let t0 = chrono::Utc::now();
-        let first = sync_logs_at(&root, &c, &s3, t0).unwrap();
-        assert_eq!(first.sent, 2);
-        let old_log_entry = first.files.iter().find(|f| f.key == "mf/logs/old.log.zst").unwrap().clone();
-        // An older, kept backup's signed manifest also lists that log object.
+        // Only what the store confirms, by size.
+        let b = content_key("b.log", "b\n");
+        objects.lock().unwrap().insert(b.clone(), b"cut".to_vec());
+        let out = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        assert_eq!(keys_of(&out.files), [content_key("a.log", "a\n")]);
+        // And with its log back, that one goes up again.
+        std::fs::remove_dir(&logs).unwrap();
+        std::fs::rename(&away, &logs).unwrap();
+        let back = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+        assert_eq!((back.sent, &back.files), (1, &first.files), "{:?}", back.warnings);
+        assert_eq!(objects.lock().unwrap()[&b], zst("b\n").0);
+        assert!(fetched.lock().unwrap().is_empty());
+        // A host with no index and no logs lists none, and says so.
+        std::fs::remove_file(c.dir.join(LOGS_STATE)).unwrap();
+        let none = sync_logs_at(&other, &c, &s3, chrono::Utc::now()).unwrap();
+        assert!(none.files.is_empty());
+        assert!(none.warnings.iter().any(|w| w.contains("lists none")), "{:?}", none.warnings);
+    }
+
+    #[test]
+    fn a_gone_record_is_written_once_and_a_half_written_line_is_closed_off() {
+        let d = tempfile::tempdir().unwrap();
+        let c = a_config(d.path(), "http://127.0.0.1:9".into());
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let rec = |key: &str| LogRecord { local_size: 1, local_mtime: 1, key: key.into(), size: 1, sha256: "s".into() };
+        let (a, b) = (rec("k1"), rec("k2"));
+        record_gone(&c, &[("a", &a)], 1).unwrap();
+        // A process that died part way through writing b's line.
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(c.dir.join(LOGS_GONE)).unwrap().write_all(b"{\"rel\":\"b\",\"ke").unwrap();
+        record_gone(&c, &[("a", &a), ("b", &b)], 2).unwrap();
+        record_gone(&c, &[("a", &a), ("b", &b)], 3).unwrap();
+        let got: Vec<(String, i64)> = gone_records(&c).into_iter().map(|g| (g.rel, g.noticed)).collect();
+        assert_eq!(got, [("a".to_string(), 1), ("b".to_string(), 2)]);
+    }
+
+    #[test]
+    fn an_older_backup_and_a_new_one_fetch_a_log_under_its_own_name() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, c, s3, objects, _fetched, _) = log_fixture(d.path());
+        old_log(&root, "old.log", "the old log\n");
+        old_log(&root, "keep.log", "a kept log\n");
+        let first = sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
         let key = crate::release::load_key(c.signing_key_file.as_ref().unwrap()).unwrap();
         let name = "mf-backup-20261201T000000Z.tar.gz";
         let tarball = b"an older backup tarball".to_vec();
-        let tf = ManifestFile { key: format!("mf/{name}"), size: tarball.len() as u64, sha256: sha256_hex(&tarball) };
-        let m = Manifest {
-            v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-01T00:00:00Z".into(), base: None,
-            files: vec![tf, old_log_entry.clone()],
-        };
+        let mut files = first.files.clone();
+        // One object named as before the content was in the name.
+        let (legacy, sha256) = zst("a legacy log\n");
+        files.push(ManifestFile { key: "mf/logs/r/3.log.zst".into(), size: legacy.len() as u64, sha256 });
+        objects.lock().unwrap().insert("mf/logs/r/3.log.zst".into(), legacy);
+        files.push(ManifestFile { key: format!("mf/{name}"), size: tarball.len() as u64, sha256: sha256_hex(&tarball) });
+        files.sort_by(|a, b| a.key.cmp(&b.key));
+        let m = Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-01T00:00:00Z".into(), base: None, files };
         objects.lock().unwrap().insert(format!("mf/{name}"), tarball);
         objects.lock().unwrap().insert(format!("mf/{name}.manifest"), sign_manifest(&key, &m).unwrap().into_bytes());
-        // Delete old.log locally and let the grace period pass.
-        std::fs::remove_file(logs.join("old.log")).unwrap();
-        sync_logs_at(&root, &c, &s3, t0).unwrap();
-        let later = t0 + chrono::Duration::seconds(LOG_DELETE_AFTER_SECS + 1);
-        let protected = sync_logs_at(&root, &c, &s3, later).unwrap();
-        assert_eq!(protected.removed, 0, "kept manifest still lists the deleted log: {:?}", protected.warnings);
-        assert!(objects.lock().unwrap().contains_key("mf/logs/old.log.zst"), "the object is kept for the older backup");
-        assert!(protected.files.iter().all(|f| f.key != "mf/logs/old.log.zst"), "the new manifest does not list the deleted log");
-        // The older kept backup still fetches and verifies.
+        // old.log goes, and comes to mean something else.
+        old_log(&root, "old.log", "another log of that name\n");
+        sync_logs_at(&root, &c, &s3, chrono::Utc::now()).unwrap();
+
         let fp = test_key_fingerprint(&c);
-        let into = d.path().join("fetched-old");
+        let into = d.path().join("fetched");
         let said = fetch(&c, Some(name), &into, Some(&fp), true, None, None).unwrap();
-        assert!(said.contains("1 log(s)"), "{said}");
+        assert!(said.contains("3 log(s)"), "{said}");
+        assert_eq!(std::fs::read_to_string(into.join("logs/r/3.log")).unwrap(), "a legacy log\n");
         assert_eq!(std::fs::read_to_string(into.join("logs/old.log")).unwrap(), "the old log\n");
-        let old_manifest = into.join(format!("{name}.manifest"));
-        let v = verify_files(&old_manifest, &into, Some(&fp), Some(name)).unwrap();
-        assert!(v.contains("1 file(s)") && v.contains("1 log(s)"), "{v}");
-        // Once no manifest listing the log remains (the older backup was pruned), the next
-        // backup mirrors the deletion.
-        objects.lock().unwrap().remove(&format!("mf/{name}.manifest"));
-        let gone = sync_logs_at(&root, &c, &s3, later + chrono::Duration::seconds(1)).unwrap();
-        assert_eq!(gone.removed, 1);
-        assert!(!objects.lock().unwrap().contains_key("mf/logs/old.log.zst"));
+        assert!(into.join("logs/old.log.zst").is_file(), "where restore.sh looks for it");
+        let manifest = into.join(format!("{name}.manifest"));
+        let v = verify_files(&manifest, &into, Some(&fp), Some(name)).unwrap();
+        assert!(v.contains("1 file(s)") && v.contains("3 log(s)"), "{v}");
+        let v = verify_restore(&manifest, &into, Some(&fp), Some(name), None).unwrap();
+        assert!(v.contains("3 log(s)") && !v.contains("missing"), "{v}");
+        // A bad object is named by the file it is in here, which its key no longer spells.
+        std::fs::write(into.join("logs/keep.log.zst"), b"bad").unwrap();
+        for e in [verify_files(&manifest, &into, Some(&fp), Some(name)), fetch(&c, Some(name), &into, Some(&fp), true, None, None)] {
+            let e = format!("{:#}", e.unwrap_err());
+            assert!(e.contains("logs/keep.log.zst") && e.contains("sha256"), "{e}");
+        }
     }
 
     #[test]
@@ -3755,7 +3810,7 @@ mod tests {
         let root = Root::new(d.path().join("root"));
         root.ensure().unwrap();
         stand_in_mf();
-        let (endpoint, objects) = fake_s3_failing_put("zbad.log.zst");
+        let (endpoint, objects) = fake_s3_failing_put("zbad.log");
         let c = a_config(d.path(), endpoint);
         let logs = root.dir.join("logs/r");
         std::fs::create_dir_all(&logs).unwrap();
@@ -3771,7 +3826,7 @@ mod tests {
         let said = run_once(&root, &c).unwrap();
         assert!(said.contains("CI log warning(s)"), "{said}");
         assert!(said.contains("unsafe path") && said.contains("unreadable CI log"), "{said}");
-        assert!(said.contains("stopped the CI log pass at r/zbad.log") && said.contains("zbad.log.zst"), "{said}");
+        assert!(said.contains("stopped the CI log pass at r/zbad.log") && said.contains("logs/r/zbad.log.~"), "{said}");
         let status_text = std::fs::read_to_string(c.dir.join(LOGS_STATUS)).unwrap();
         assert!(status_text.contains("stopped the CI log pass at r/zbad.log") && status_text.contains("unsafe path"), "{status_text}");
         let st = crate::scrub::status(&root, &c).unwrap();
@@ -3779,14 +3834,14 @@ mod tests {
         // What went up stays, what was not reached did not go up, and the backup still signed
         // a manifest listing the log objects that exist.
         let o = objects.lock().unwrap();
-        assert!(o.contains_key("mf/logs/r/good.log.zst"));
-        assert!(!o.contains_key("mf/logs/r/zbad.log.zst") && !o.contains_key("mf/logs/r/zzgood.log.zst"));
+        let good = content_key("r/good.log", "good.log contents\n");
+        assert_eq!(o.keys().filter(|k| k.starts_with("mf/logs/")).collect::<Vec<_>>(), [&good]);
         let manifest_key = "mf/mf-backup-20261130T000000Z.tar.gz.manifest";
         let mtext = String::from_utf8(o[manifest_key].clone()).unwrap();
         let pk = parse_public_key(&std::fs::read_to_string(c.signing_public_key_file.as_ref().unwrap()).unwrap()).unwrap();
         let m = verify_manifest(&mtext, &pk).unwrap();
         let logs_listed: Vec<&str> = m.files.iter().filter(|f| f.key.starts_with("mf/logs/")).map(|f| f.key.as_str()).collect();
-        assert_eq!(logs_listed, ["mf/logs/r/good.log.zst"], "{logs_listed:?}");
+        assert_eq!(logs_listed, [good.as_str()], "{logs_listed:?}");
     }
 
     #[test]

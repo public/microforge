@@ -6842,9 +6842,9 @@ fn backups_go_to_s3_and_restore() {
         assert!(said.contains(if i == 0 { "1 package file(s) uploaded" } else { "0 package file(s) uploaded" }), "{said}");
         assert!(said.contains(if i == 0 { "(full)" } else { "(incremental on " }), "{said}");
         let log_summary = match i {
-            0 => "2 log(s) uploaded, 0 removed",
-            1 => "1 log(s) uploaded, 0 removed",
-            _ => "0 log(s) uploaded, 0 removed",
+            0 => "2 log(s) uploaded;",
+            1 => "1 log(s) uploaded;",
+            _ => "0 log(s) uploaded;",
         };
         assert!(said.contains(log_summary), "{said}");
         if i == 0 {
@@ -6853,7 +6853,7 @@ fn backups_go_to_s3_and_restore() {
             let d = Command::new("git").arg("--git-dir").arg(root.join("repos/bk.git")).args(["update-ref", "-d", "refs/heads/agent/gone"]).output().unwrap();
             assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
             final_move = commit("agent/move", Some("main"), "moved");
-            // One log leaves the data root and its store object goes; another finished log arrives.
+            // One log leaves the data root (its store object stays); another finished log arrives.
             std::fs::remove_file(root.join("logs/bk/old.log")).unwrap();
             std::fs::write(root.join("logs/extra.log"), "an extra log\n").unwrap();
             let o = Command::new("touch").args(["-d", "2 hours ago"]).arg(root.join("logs/extra.log")).output().unwrap();
@@ -6873,10 +6873,12 @@ fn backups_go_to_s3_and_restore() {
     assert!(manifests.iter().all(|m| keys.contains(&m.trim_end_matches(".manifest").to_string())), "every manifest names a kept tarball: {keys:?}");
     assert!(tarballs.iter().all(|t| t.ends_with(".tar.zst")), "mf compresses tarballs with zstd itself: {tarballs:?}");
     assert!(keys.contains(&"mf/packages/bk/builds/v1/app.tar.gz".to_string()), "{keys:?}");
-    assert!(keys.contains(&"mf/logs/drill.log.zst".to_string()) && keys.contains(&"mf/logs/extra.log.zst".to_string()), "{keys:?}");
-    // The deleted log's object is retained while the older backup's manifest still lists it;
-    // the new manifest no longer lists it, so a newest-backup fetch/restore leaves it out.
-    assert!(keys.contains(&"mf/logs/bk/old.log.zst".to_string()), "kept for the older backup that still lists it: {keys:?}");
+    // A log's object is logs/<rel>.~<sha256>.zst.
+    let has_log = |rel: &str| keys.iter().any(|k| k.strip_prefix(&format!("mf/logs/{rel}.~")).and_then(|r| r.strip_suffix(".zst")).is_some_and(|sha| sha.len() == 64));
+    assert!(has_log("drill.log") && has_log("extra.log"), "{keys:?}");
+    // The deleted log's object stays for good; the new manifest no longer lists it, so a
+    // newest-backup fetch/restore leaves it out.
+    assert!(has_log("bk/old.log"), "the backup deletes no log: {keys:?}");
     let listed = Command::new(MF).args(["backup", "list", "--root"]).arg(&root).output().unwrap();
     assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
     let listed = String::from_utf8_lossy(&listed.stdout).to_string();
