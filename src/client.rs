@@ -223,13 +223,123 @@ impl SetAuth for ureq::Request {
     }
 }
 
-/// Whether `url`'s host is this machine: never through a proxy (ureq 2 has no NO_PROXY).
+/// A URL's lower-case host and effective port (80/443 when omitted).
+fn url_host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        let (h, tail) = after.split_once(']')?;
+        let p = match tail {
+            "" => None,
+            tail => Some(tail.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        (h, p)
+    } else if authority.matches(':').count() == 1 {
+        let (h, p) = authority.split_once(':')?;
+        (h, Some(p.parse::<u16>().ok()?))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        Some(p) => p,
+        None => match scheme.to_ascii_lowercase().as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        },
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// Split one `NO_PROXY` entry into its host part and optional port. Bracketed IPv6 may carry a
+/// port; an unbracketed IPv6 literal has none.
+fn no_proxy_entry(entry: &str) -> Option<(String, Option<u16>)> {
+    let entry = entry.trim();
+    if let Some(after) = entry.strip_prefix('[') {
+        let (host, tail) = after.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = match tail {
+            "" => None,
+            tail => Some(tail.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        return Some((host.to_string(), port));
+    }
+    match entry.matches(':').count() {
+        0 if !entry.is_empty() => Some((entry.to_string(), None)),
+        1 => {
+            let (host, port) = entry.rsplit_once(':')?;
+            if host.is_empty() {
+                return None;
+            }
+            Some((host.to_string(), Some(port.parse::<u16>().ok()?)))
+        }
+        0 => None,
+        _ => Some((entry.to_string(), None)),
+    }
+}
+
+/// Whether a `NO_PROXY`/`no_proxy` value names `host` (and `port` when the entry has one).
+/// Entries are comma-separated; blanks and case are ignored. A domain matches the host and
+/// everything below it (a leading dot means the same), an IP matches only itself, a port limits
+/// the entry to that port, and `*` matches every host.
+fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    for raw in no_proxy.split(',') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        if raw == "*" {
+            return true;
+        }
+        let Some((entry_host, entry_port)) = no_proxy_entry(raw) else { continue };
+        if let Some(p) = entry_port
+            && p != port
+        {
+            continue;
+        }
+        let base = entry_host.trim_matches('.').to_ascii_lowercase();
+        if base.is_empty() {
+            continue;
+        }
+        if base == "*" {
+            return true;
+        }
+        if host == base {
+            return true;
+        }
+        if base.parse::<std::net::IpAddr>().is_err() && host.ends_with(&format!(".{base}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `no_proxy` wins over `NO_PROXY`, as in curl.
+fn no_proxy_from(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    var("no_proxy").or_else(|| var("NO_PROXY"))
+}
+
+fn no_proxy_env() -> Option<String> {
+    no_proxy_from(|k| std::env::var(k).ok())
+}
+
+/// Whether `url`'s host is this machine: never through a proxy.
 fn is_loopback(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = if let Some(h) = host.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    let Some((host, _)) = url_host_port(url) else { return false };
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
+/// Whether the environment's `NO_PROXY`/`no_proxy` names this URL's server.
+fn no_proxy_bypasses(url: &str) -> bool {
+    let Some((host, port)) = url_host_port(url) else { return false };
+    no_proxy_env().is_some_and(|v| no_proxy_matches(&v, &host, port))
 }
 
 /// The HTTP agent every client command uses. With `MF_CA_FILE` set (a PEM
@@ -239,9 +349,10 @@ pub(crate) fn agent(url: &str) -> &'static ureq::Agent {
     static PROXIED: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     static DIRECT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     // Through the proxy the environment names (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY), as a wicket
-    // box reaches mf only through its egress proxy (mf-7b2.2); never for a server on this
-    // machine's loopback. A process talks to one server, so one agent will do.
-    let direct = is_loopback(url);
+    // box reaches mf only through its egress proxy (mf-7b2.2); direct for a server on this
+    // machine's loopback or named by NO_PROXY/no_proxy. A process talks to one server, so one
+    // agent will do; both keep MF_CA_FILE.
+    let direct = is_loopback(url) || no_proxy_bypasses(url);
     let cell = if direct { &DIRECT } else { &PROXIED };
     cell.get_or_init(|| {
         let b = ureq::AgentBuilder::new().try_proxy_from_env(!direct);
@@ -344,6 +455,54 @@ mod loopback_tests {
         for u in ["https://home1.local:20000", "http://mf.invalid:8470", "https://192.168.68.62:20000"] {
             assert!(!super::is_loopback(u), "{u}");
         }
+    }
+
+    #[test]
+    fn no_proxy_matches_hosts_domains_ips_ports_blanks_and_case() {
+        for (np, host, port) in [
+            ("wicket.internal", "wicket.internal", 80),
+            ("wicket.internal", "forge.mf.wicket.internal", 80),
+            (".wicket.internal", "forge.mf.wicket.internal", 80),
+            ("WICKET.INTERNAL", "FORGE.MF.WICKET.INTERNAL", 443),
+            ("evil.test, wicket.internal , bad", "forge.mf.wicket.internal", 80),
+            ("10.0.0.7", "10.0.0.7", 80),
+            ("[::1]:8080", "::1", 8080),
+            ("10.0.0.7:8080", "10.0.0.7", 8080),
+            ("example.com:443", "example.com", 443),
+            ("*", "anything.invalid", 1234),
+            ("*:8080", "anything.invalid", 8080),
+            (" .Example.COM. ", "sub.example.com", 80),
+        ] {
+            assert!(super::no_proxy_matches(np, host, port), "{np:?} should match {host}:{port}");
+        }
+        for (np, host, port) in [
+            ("wicket.internal", "evilwicket.internal", 80),
+            (".wicket.internal", "evilwicket.internal", 80),
+            ("wicket.internal", "wicket.internal.evil", 80),
+            ("10.0.0.7", "1.10.0.0.7", 80),
+            ("10.0.0.7:8080", "10.0.0.7", 80),
+            ("10.0.0.7:8080", "10.0.0.7", 443),
+            ("[::1]:8080", "::1", 80),
+            ("", "example.com", 80),
+            (", ,", "example.com", 80),
+            ("example.com:notaport", "example.com", 80),
+            ("*:8080", "anything.invalid", 80),
+        ] {
+            assert!(!super::no_proxy_matches(np, host, port), "{np:?} should not match {host}:{port}");
+        }
+        assert_eq!(super::url_host_port("https://u:p@Example.COM/x"), Some(("example.com".into(), 443)));
+        assert_eq!(super::url_host_port("http://[::1]:8470/x"), Some(("::1".into(), 8470)));
+        assert_eq!(super::url_host_port("http://0.0.0.0/x"), Some(("0.0.0.0".into(), 80)));
+        let pick = |lower: Option<&str>, upper: Option<&str>| {
+            super::no_proxy_from(|k| match k {
+                "no_proxy" => lower.map(str::to_string),
+                "NO_PROXY" => upper.map(str::to_string),
+                _ => None,
+            })
+        };
+        assert_eq!(pick(Some("lower.test"), Some("upper.test")).as_deref(), Some("lower.test"));
+        assert_eq!(pick(Some(""), Some("upper.test")).as_deref(), Some(""), "lower-case wins even blank");
+        assert_eq!(pick(None, Some("upper.test")).as_deref(), Some("upper.test"));
     }
 }
 

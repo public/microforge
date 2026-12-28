@@ -258,6 +258,62 @@ fn a_test_server_never_takes_another_servers_health_for_its_own() {
     assert!(got.is_err(), "the test server reported a foreign health check as its own");
 }
 
+#[test]
+fn a_server_named_by_no_proxy_is_called_directly_and_another_still_uses_the_proxy() {
+    fn whoami_with(url: &str, envs: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(MF);
+        cmd.args(["whoami"])
+            .env("MF_URL", url)
+            .env("MF_TOKEN", "tok")
+            .env_remove("MF_REPO")
+            .env_remove("MF_TOKEN_INJECTED")
+            .env_remove("MF_CA_FILE");
+        for k in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+            cmd.env_remove(k);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.current_dir(outside_any_checkout()).output().unwrap()
+    }
+    let serve = |server: tiny_http::Server, seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                seen.lock().unwrap().push(req.url().to_string());
+                let reply = tiny_http::Response::from_string(r#"{"user":"proxy-test","role":"owner"}"#)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+                let _ = req.respond(reply);
+            }
+        });
+    };
+    // A server not on loopback, named by NO_PROXY: called directly, though the proxy port refuses.
+    let direct = tiny_http::Server::http("0.0.0.0:0").unwrap();
+    let direct_port = direct.server_addr().to_ip().unwrap().port();
+    let direct_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    serve(direct, direct_seen.clone());
+    let dead_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dead_proxy = format!("http://127.0.0.1:{dead_port}");
+    let direct_url = format!("http://0.0.0.0:{direct_port}");
+    let out = whoami_with(&direct_url, &[("HTTP_PROXY", &dead_proxy), ("http_proxy", &dead_proxy), ("NO_PROXY", "0.0.0.0")]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("proxy-test"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(direct_seen.lock().unwrap().iter().any(|u| u.contains("/api/whoami")), "direct server saw {:?}", direct_seen.lock().unwrap());
+
+    // A server not named still goes through the proxy (a dead target is only reachable via it).
+    let proxy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let proxy_port = proxy.server_addr().to_ip().unwrap().port();
+    let proxy_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    serve(proxy, proxy_seen.clone());
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let out = whoami_with("http://0.0.0.0:9", &[("HTTP_PROXY", &proxy_url), ("http_proxy", &proxy_url), ("NO_PROXY", "other.invalid")]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("proxy-test"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(proxy_seen.lock().unwrap().iter().any(|u| u.contains("/api/whoami")), "proxy saw {:?}", proxy_seen.lock().unwrap());
+}
+
 fn mf(s: &Server, tok: &str, args: &[&str]) -> Output {
     Command::new(MF).args(args).env("MF_URL", &s.url).env("MF_TOKEN", tok).env_remove("MF_REPO").current_dir(outside_any_checkout()).output().unwrap()
 }

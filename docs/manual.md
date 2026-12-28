@@ -623,7 +623,10 @@ git config --global credential.https://home1.local:20000.helper \
   started the job box; an older note without the split still shows its one duration.
 - `mf serve --tls-listen 0.0.0.0:443 --tls-cert C --tls-key K` also serves HTTPS, beside
   plain HTTP on `--listen` (then keep that on loopback). A client trusts a self-signed certificate with
-  `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`.
+  `MF_CA_FILE=<cert.pem>`; git with `http.sslCAInfo`. The mf client goes direct when
+  `NO_PROXY`/`no_proxy` names the server (exact host, a domain and its subdomains, an IP, an
+  optional port, or `*`; blanks and case ignored, and lower-case `no_proxy` wins), as it does
+  for loopback, and otherwise uses the environment's proxy; `MF_CA_FILE` applies either way.
 - A repo's own settings are `.mf/config.toml` on `main` (never a branch's copy):
   `ignore_branches = ["__dolt_*"]` gives the branches it matches no CI and leaves them out of the
   queue; `reviewers = ["..."]` names who hears of every review request (as `main_watchers` do of a
