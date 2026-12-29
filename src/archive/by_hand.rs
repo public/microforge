@@ -157,6 +157,7 @@ fn pending_cleanup_table(c: &rusqlite::Connection) -> Result<()> {
         ("spool_max_id", "INTEGER NOT NULL DEFAULT 0"),
         ("old_callers", "TEXT NOT NULL DEFAULT '[]'"),
         ("failure", "TEXT NOT NULL DEFAULT ''"),
+        ("operation_id", "TEXT NOT NULL DEFAULT ''"),
     ] {
         crate::store::add_column(c, "archive_cleanup_pending", col, ty)?;
     }
@@ -174,6 +175,7 @@ struct PendingCleanup {
     queue_max_id: i64,
     spool_max_id: i64,
     old_callers: String,
+    operation_id: String,
 }
 
 fn table_exists(c: &rusqlite::Connection, table: &str) -> rusqlite::Result<bool> {
@@ -219,16 +221,17 @@ fn mark_cleanup_pending(forge: &Forge, repo: &str, git_ref: &str, sha: &str, why
         queue_max_id: max_id_if_table(&c, "merge_queue")?,
         spool_max_id: max_id_if_table(&c, "spool")?,
         old_callers: old_callers(&c, repo, git_ref)?,
+        operation_id: c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?,
     };
     c.execute(
         "INSERT INTO archive_cleanup_pending
-           (repo, git_ref, sha, why, actor, at, queue_max_id, spool_max_id, old_callers, failure)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '')
+           (repo, git_ref, sha, why, actor, at, queue_max_id, spool_max_id, old_callers, failure, operation_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10)
          ON CONFLICT(repo, git_ref) DO UPDATE SET
            sha = excluded.sha, why = excluded.why, actor = excluded.actor, at = excluded.at,
            queue_max_id = excluded.queue_max_id, spool_max_id = excluded.spool_max_id,
-           old_callers = excluded.old_callers, failure = ''",
-        rusqlite::params![row.repo, row.git_ref, row.sha, row.why, row.actor, row.at, row.queue_max_id, row.spool_max_id, row.old_callers],
+           old_callers = excluded.old_callers, failure = '', operation_id = excluded.operation_id",
+        rusqlite::params![row.repo, row.git_ref, row.sha, row.why, row.actor, row.at, row.queue_max_id, row.spool_max_id, row.old_callers, row.operation_id],
     )?;
     Ok(row)
 }
@@ -244,6 +247,7 @@ fn pending_cleanup_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingCl
         queue_max_id: r.get(6)?,
         spool_max_id: r.get(7)?,
         old_callers: r.get(8)?,
+        operation_id: r.get(9)?,
     })
 }
 
@@ -253,7 +257,7 @@ fn pending_cleanup_rows(forge: &Forge, repo: &str, git_ref: &str) -> Result<Vec<
         return Ok(vec![]);
     }
     pending_cleanup_table(&c)?;
-    let mut st = c.prepare("SELECT repo, git_ref, sha, why, actor, at, queue_max_id, spool_max_id, old_callers FROM archive_cleanup_pending WHERE repo = ?1 AND git_ref = ?2")?;
+    let mut st = c.prepare("SELECT repo, git_ref, sha, why, actor, at, queue_max_id, spool_max_id, old_callers, operation_id FROM archive_cleanup_pending WHERE repo = ?1 AND git_ref = ?2")?;
     let rows = st.query_map(rusqlite::params![repo, git_ref], pending_cleanup_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -284,11 +288,25 @@ fn record_cleanup_failure(forge: &Forge, repo: &str, git_ref: &str, failures: &[
     Ok(())
 }
 
+/// Keep the uncertainty visible both to this caller and to anyone blocked by the pending row.
+fn unreadable_archive_failure(forge: &Forge, repo: &str, full: &str, error: &anyhow::Error) -> Error {
+    let mut reason = format!("{error:#}; the archive and pending cleanup were kept so neither is lost, retry the archive or wait for the queue pass");
+    if let Err(e) = record_cleanup_failure(forge, repo, full, std::slice::from_ref(&reason)) {
+        eprintln!("mf: {repo}: recording pending cleanup failure for {full}: {e:#}");
+        reason.push_str(&format!("; recording the pending failure also failed: {e:#}"));
+    }
+    Error::Refused(json!({ "error": reason }))
+}
+
 /// Before finishing a pending cleanup whose branch really moved, make sure the audit log has its
 /// `branch_archived` line: a stop between the move and the audit, or a branch unreadable after a
 /// failed delete, leaves the pending row without one. The line uses the pending row's actor, time
 /// and reason, and is never written twice for the same archive.
 fn ensure_archive_audit(repo: &Path, row: &PendingCleanup) -> Result<Option<serde_json::Value>> {
+    ensure_archive_audit_on_pass(repo, row, false)
+}
+
+fn ensure_archive_audit_on_pass(repo: &Path, row: &PendingCleanup, queue_pass: bool) -> Result<Option<serde_json::Value>> {
     let Some(archive_ref) = archived_ref(&row.git_ref, &row.sha) else { return Ok(None) };
     if git::resolve(repo, &archive_ref)? != Some(row.sha.clone()) {
         return Ok(None);
@@ -303,7 +321,8 @@ fn ensure_archive_audit(repo: &Path, row: &PendingCleanup) -> Result<Option<serd
             Some("branch_archived")
                 if v["ref"].as_str() == Some(row.git_ref.as_str())
                     && v["sha"].as_str() == Some(row.sha.as_str())
-                    && v["archived"].as_str() == Some(archive_ref.as_str()) =>
+                    && v["archived"].as_str() == Some(archive_ref.as_str())
+                    && (row.operation_id.is_empty() || v["operation_id"].as_str() == Some(row.operation_id.as_str())) =>
             {
                 present = true;
             }
@@ -319,8 +338,14 @@ fn ensure_archive_audit(repo: &Path, row: &PendingCleanup) -> Result<Option<serd
     if present {
         return Ok(None);
     }
-    let details = json!({ "ref": row.git_ref, "sha": row.sha, "archived": archive_ref, "why": row.why });
-    Ok(Some(crate::audit::append_as(repo, &row.actor, &row.at, "branch_archived", details)?))
+    let details = json!({ "ref": row.git_ref, "sha": row.sha, "archived": archive_ref, "why": row.why, "operation_id": row.operation_id });
+    let line = if queue_pass {
+        // The global queue lock is held: let a later pass retry rather than keep other repos waiting.
+        crate::audit::append_as_with_tries(repo, &row.actor, &row.at, "branch_archived", details, 3)?
+    } else {
+        crate::audit::append_as(repo, &row.actor, &row.at, "branch_archived", details)?
+    };
+    Ok(Some(line))
 }
 
 /// Whether a push of `git_ref` must wait for an unfinished archive cleanup. A read only: names
@@ -492,7 +517,7 @@ fn cleanup_archived(forge: &Forge, repo_name: &str, repo: &Path, row: &PendingCl
 
 /// Finish pending rows for one branch (FILE held by the caller, no Forge.write held). Rows whose
 /// branch still stands at the archived commit mean nothing moved and are dropped without cleanup.
-fn finish_rows_locked(forge: &Forge, repo_name: &str, repo: &Path, full: &str, rows: &[PendingCleanup]) -> Result<()> {
+fn finish_rows_locked(forge: &Forge, repo_name: &str, repo: &Path, full: &str, rows: &[PendingCleanup], queue_pass: bool) -> Result<()> {
     let mut failures = vec![];
     for row in rows {
         let live = match git::resolve(repo, full) {
@@ -510,7 +535,7 @@ fn finish_rows_locked(forge: &Forge, repo_name: &str, repo: &Path, full: &str, r
             clear_cleanup_pending(forge, repo_name, full)?;
             continue;
         }
-        if let Err(e) = ensure_archive_audit(repo, row) {
+        if let Err(e) = ensure_archive_audit_on_pass(repo, row, queue_pass) {
             let f = format!("recording the archive audit: {e:#}");
             if let Err(rec) = record_cleanup_failure(forge, repo_name, full, std::slice::from_ref(&f)) {
                 eprintln!("mf: {repo_name}: recording pending cleanup failure for {full}: {rec:#}");
@@ -543,7 +568,7 @@ pub(crate) fn finish_pending_cleanup_for_locked(forge: &Forge, repo_name: &str, 
         return Ok(());
     }
     let repo = forge.repo(repo_name).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    finish_rows_locked(forge, repo_name, &repo, full, &rows)
+    finish_rows_locked(forge, repo_name, &repo, full, &rows, false)
 }
 
 /// Finish a pending cleanup for `full` before a new push's review, queue entry or restore, taking
@@ -565,7 +590,7 @@ pub(crate) fn finish_pending_cleanups(forge: &Forge) -> Result<()> {
     }
     pending_cleanup_table(&c)?;
     let rows: Vec<PendingCleanup> = {
-        let mut st = c.prepare("SELECT repo, git_ref, sha, why, actor, at, queue_max_id, spool_max_id, old_callers FROM archive_cleanup_pending")?;
+        let mut st = c.prepare("SELECT repo, git_ref, sha, why, actor, at, queue_max_id, spool_max_id, old_callers, operation_id FROM archive_cleanup_pending")?;
         st.query_map([], pending_cleanup_from_row)?.collect::<rusqlite::Result<_>>()?
     };
     drop(c);
@@ -577,7 +602,7 @@ pub(crate) fn finish_pending_cleanups(forge: &Forge) -> Result<()> {
                 continue;
             }
         };
-        if let Err(e) = finish_rows_locked(forge, &row.repo, &repo, &row.git_ref, std::slice::from_ref(&row)) {
+        if let Err(e) = finish_rows_locked(forge, &row.repo, &repo, &row.git_ref, std::slice::from_ref(&row), true) {
             eprintln!("mf archive: finishing cleanup of {} {}: {e:#}", row.repo, row.git_ref);
         }
     }
@@ -642,6 +667,7 @@ pub fn archive_manual_at(forge: &Forge, p: &Principal, repo_name: &str, branch: 
                         return Err(Error::Forbidden(format!("you may not archive {branch}: it needs a maintainer, admin or owner who may push it, or its owner within its push scope")));
                     }
                     let pend = pend.clone();
+                    let pending_ref = archived_ref(&pend.git_ref, &pend.sha).ok_or_else(|| Error::Internal(anyhow::anyhow!("invalid pending archive ref")))?;
                     drop(_w);
                     let audit = match ensure_archive_audit(&repo, &pend) {
                         Ok(Some(line)) => line["seq"].clone(),
@@ -652,8 +678,7 @@ pub fn archive_manual_at(forge: &Forge, p: &Principal, repo_name: &str, branch: 
                             if let Err(rec) = record_cleanup_failure(forge, repo_name, &full, std::slice::from_ref(&failure)) {
                                 eprintln!("mf: {repo_name}: recording pending cleanup failure for {full}: {rec:#}");
                             }
-                            let c = &a.current;
-                            return Ok(archive_manual_result(repo_name, &full, &c.sha, &c.archive_ref, &pend.why, 0, vec![failure], serde_json::Value::Null, true));
+                            return Ok(archive_manual_result(repo_name, &full, &pend.sha, &pending_ref, &pend.why, 0, vec![failure], serde_json::Value::Null, true));
                         }
                     };
                     let live = git::resolve(&repo, &full).map_err(Error::Internal)?;
@@ -664,8 +689,7 @@ pub fn archive_manual_at(forge: &Forge, p: &Principal, repo_name: &str, branch: 
                     } else if let Err(rec) = record_cleanup_failure(forge, repo_name, &full, &failures) {
                         eprintln!("mf: {repo_name}: recording pending cleanup failure for {full}: {rec:#}");
                     }
-                    let c = &a.current;
-                    return Ok(archive_manual_result(repo_name, &full, &c.sha, &c.archive_ref, &pend.why, cancelled, failures, audit, true));
+                    return Ok(archive_manual_result(repo_name, &full, &pend.sha, &pending_ref, &pend.why, cancelled, failures, audit, true));
                 }
                 let short = &a.current.sha[..12.min(a.current.sha.len())];
                 let manual: Vec<&ArchivedVersion> = a.versions.iter().filter(|v| v.manual).collect();
@@ -702,7 +726,17 @@ pub fn archive_manual_at(forge: &Forge, p: &Principal, repo_name: &str, branch: 
     // Remember the cleanup before the move: a kill after the branch moved still leaves a row.
     let pending = mark_cleanup_pending(forge, repo_name, &full, &sha, &why, &p.actor()).map_err(Error::Internal)?;
     stop_archive("before-move")?;
-    let archived = match archive_branch_detailed(&BareRefs::new(&repo), &full, &sha) {
+    let moved = archive_branch_detailed(&BareRefs::new(&repo), &full, &sha);
+    // Simulate a delete that succeeded but whose subsequent read failed: keep the real moved
+    // refs, then exercise the same handling as the actual uncertain outcome.
+    #[cfg(test)]
+    let moved = if stop_archive("unreadable-after-move").is_err() {
+        assert!(matches!(moved, Ok(super::MoveOutcome::Moved(_))));
+        Ok(super::MoveOutcome::BranchUnreadable(anyhow::anyhow!("injected: reading the branch failed after deletion")))
+    } else {
+        moved
+    };
+    let archived = match moved {
         Ok(super::MoveOutcome::Moved(a)) => a,
         Ok(super::MoveOutcome::NotMoved) => {
             if let Err(e) = clear_cleanup_pending(forge, repo_name, &full) {
@@ -718,7 +752,7 @@ pub fn archive_manual_at(forge: &Forge, p: &Principal, repo_name: &str, branch: 
             return Err(e.into());
         }
         Ok(super::MoveOutcome::BranchUnreadable(e)) => {
-            return Err(Error::Internal(anyhow::anyhow!("{e:#}; the archive and pending cleanup were kept so neither is lost, retry the archive or wait for the queue pass")));
+            return Err(unreadable_archive_failure(forge, repo_name, &full, &e));
         }
         Err(e) => {
             if let Err(e) = clear_cleanup_pending(forge, repo_name, &full) {
@@ -729,7 +763,7 @@ pub fn archive_manual_at(forge: &Forge, p: &Principal, repo_name: &str, branch: 
     };
     stop_archive("before-audit")?;
     // The audit line always comes right after the move, before any cleanup step can fail.
-    let mut details = json!({ "ref": full, "sha": sha, "archived": archived, "why": why });
+    let mut details = json!({ "ref": full, "sha": sha, "archived": archived, "why": why, "operation_id": pending.operation_id });
     caller_fields(&mut details);
     let audit = match crate::audit::append(&repo, p, "branch_archived", details) {
         Ok(line) => line["seq"].clone(),
@@ -2797,7 +2831,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "one audit line for the archive: {lines:?}");
         assert_eq!((lines[0]["actor"].as_str(), lines[0]["at"].as_str(), lines[0]["why"].as_str()), (Some("alex"), Some(row_at.as_str()), Some("old work")), "{:?}", lines[0]);
         // Finishing again never writes a second line for the same archive.
-        let row = PendingCleanup { repo: "r".into(), git_ref: full.into(), sha: sha.clone(), why: "old work".into(), actor: "alex".into(), at: row_at.clone(), queue_max_id: 0, spool_max_id: 0, old_callers: "[]".into() };
+        let row = PendingCleanup { repo: "r".into(), git_ref: full.into(), sha: sha.clone(), why: "old work".into(), actor: "alex".into(), at: row_at.clone(), queue_max_id: 0, spool_max_id: 0, old_callers: "[]".into(), operation_id: String::new() };
         assert!(ensure_archive_audit(&f.bare, &row).unwrap().is_none(), "already audited");
         let (_, _, closed) = crate::review::of_branch(&f.bare, full).unwrap().unwrap();
         assert_eq!(closed.closed.as_deref(), Some("archived"), "{closed:?}");
@@ -2827,6 +2861,86 @@ mod tests {
         assert!(ensure_archive_audit(&f.bare, &row).unwrap().is_none());
         let (log2, _) = crate::audit::read(&f.bare).unwrap();
         assert_eq!(log2.lines().count(), log.lines().count(), "no second line for the same archive");
+    }
+
+    #[test]
+    fn unreadable_branch_failure_is_recorded_and_returned_to_the_caller() {
+        let _serial = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/unreadable", Some("main"), "work");
+        let full = "refs/heads/agent/unreadable";
+        *STOP_ARCHIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some("unreadable-after-move");
+        let failure = archive_manual(&f.forge, &f.owner, "r", "agent/unreadable", "reason").unwrap_err();
+        let Error::Refused(body) = failure else { panic!("expected a visible refusal") };
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("reading the branch failed") && message.contains("retry the archive"), "{message}");
+        let blocked = pending_cleanup_blocking_push(&f.forge.root.dir, "r", full).unwrap();
+        assert!(blocked.contains("reading the branch failed"), "{blocked}");
+        let result = archive_manual(&f.forge, &f.owner, "r", "agent/unreadable", "retry").unwrap();
+        assert_eq!(result["sha"], sha);
+        assert!(pending_cleanup(&f.forge, "r", full).unwrap().is_none());
+        let (log, _) = crate::audit::read(&f.bare).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("branch_archived") && l.contains("agent/unreadable")).count(), 1);
+    }
+
+    #[test]
+    fn queue_pass_limits_audit_retries_and_later_finishes_the_cleanup() {
+        let _serial = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = crate::testfx::fx();
+        f.commit("agent/locked-audit", Some("main"), "work");
+        let full = "refs/heads/agent/locked-audit";
+        *STOP_ARCHIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some("before-audit");
+        assert!(archive_manual(&f.forge, &f.owner, "r", "agent/locked-audit", "reason").is_err());
+        let lock = f.bare.join("refs/mf/audit.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"locked").unwrap();
+        crate::merge_queue::step(&f.forge).unwrap();
+        let failure = pending_cleanup_blocking_push(&f.forge.root.dir, "r", full).unwrap();
+        assert!(failure.contains("3 tries"), "{failure}");
+        std::fs::remove_file(lock).unwrap();
+        crate::merge_queue::step(&f.forge).unwrap();
+        assert!(pending_cleanup(&f.forge, "r", full).unwrap().is_none());
+        let (log, _) = crate::audit::read(&f.bare).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains("branch_archived") && l.contains("agent/locked-audit")).count(), 1);
+    }
+
+    #[test]
+    fn retry_reports_the_pending_archive_not_an_older_audited_version() {
+        let _serial = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = crate::testfx::fx();
+        let old = f.commit("agent/retry", Some("main"), "old");
+        archive_manual(&f.forge, &f.owner, "r", "agent/retry", "old reason").unwrap();
+        let new = f.commit("agent/retry", Some("main"), "new");
+        assert_ne!(old, new);
+        *STOP_ARCHIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some("before-audit");
+        assert!(archive_manual(&f.forge, &f.owner, "r", "agent/retry", "new reason").is_err());
+        let result = archive_manual(&f.forge, &f.owner, "r", "agent/retry", "retry").unwrap();
+        assert_eq!(result["sha"], new);
+        assert_eq!(result["archived"], archived_ref("refs/heads/agent/retry", &new).unwrap());
+        assert_eq!(result["why"], "new reason");
+    }
+
+    #[test]
+    fn missing_restore_audit_does_not_hide_the_next_archive_at_the_same_commit() {
+        let _serial = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let f = crate::testfx::fx();
+        let sha = f.commit("agent/missing-restore", Some("main"), "same");
+        let full = "refs/heads/agent/missing-restore";
+        archive_manual(&f.forge, &f.owner, "r", "agent/missing-restore", "first").unwrap();
+        let audit_head = git::resolve(&f.bare, crate::audit::AUDIT_REF).unwrap().unwrap();
+        let bad_audit = bare_commit(&f, "4b825dc642cb6eb9a060e54bf8d69288fbee4904", None, "bad audit", None);
+        bare_ref(&f, crate::audit::AUDIT_REF, &bad_audit);
+        restore_manual(&f.forge, &f.owner, "r", "agent/missing-restore").unwrap();
+        bare_ref(&f, crate::audit::AUDIT_REF, &audit_head);
+        *STOP_ARCHIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some("before-audit");
+        assert!(archive_manual(&f.forge, &f.owner, "r", "agent/missing-restore", "second").is_err());
+        finish_pending_cleanup_for(&f.forge, "r", full).unwrap();
+        let info = archived_info(&f.bare, full).unwrap().unwrap();
+        assert_eq!(info.current.sha, sha);
+        assert_eq!(info.current.why.as_deref(), Some("second"));
+        let (log, _) = crate::audit::read(&f.bare).unwrap();
+        let lines: Vec<_> = log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["ref"] == full && v["event"] == "branch_archived").collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 
     #[test]

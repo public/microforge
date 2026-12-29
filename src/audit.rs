@@ -87,20 +87,25 @@ pub fn read(repo: &Path) -> Result<(String, Option<String>)> {
 /// Append one event to the repo's log. Safe without the forge's write lock: a writer that
 /// appended first is chained onto (compare-and-swap on the audit ref).
 pub fn append(repo: &Path, p: &Principal, event: &str, details: Value) -> Result<Value> {
-    append_with(repo, event, who(p), details, None)
+    append_with(repo, event, who(p), details, None, git::CAS_TRIES)
 }
 
 /// Append one event with an explicit actor and time, used when finishing an interrupted archive
 /// writes the line its pending row remembered (the original principal's role is not kept).
 pub fn append_as(repo: &Path, actor: &str, at: &str, event: &str, details: Value) -> Result<Value> {
-    let mut who = Map::new();
-    who.insert("actor".into(), json!(actor));
-    append_with(repo, event, who, details, Some(at))
+    append_as_with_tries(repo, actor, at, event, details, git::CAS_TRIES)
 }
 
-fn append_with(repo: &Path, event: &str, who: Map<String, Value>, details: Value, at: Option<&str>) -> Result<Value> {
+/// Bound retries for callers holding a shared lock; later passes can retry the operation.
+pub(crate) fn append_as_with_tries(repo: &Path, actor: &str, at: &str, event: &str, details: Value, tries: usize) -> Result<Value> {
+    let mut who = Map::new();
+    who.insert("actor".into(), json!(actor));
+    append_with(repo, event, who, details, Some(at), tries)
+}
+
+fn append_with(repo: &Path, event: &str, who: Map<String, Value>, details: Value, at: Option<&str>, tries: usize) -> Result<Value> {
     // Compare-and-swap (mf-chb.2): if another writer appended first, chain onto theirs.
-    for _ in 0..git::CAS_TRIES {
+    for _ in 0..tries {
         let (text, head) = read(repo)?;
         let line = next_line_at(text.lines().last(), event, who.clone(), details.clone(), at)?;
         let body = format!("{text}{line}\n");
@@ -112,7 +117,7 @@ fn append_with(repo: &Path, event: &str, who: Map<String, Value>, details: Value
         }
         git::cas_backoff();
     }
-    anyhow::bail!("{AUDIT_REF}: another writer kept moving it ({} tries)", git::CAS_TRIES)
+    anyhow::bail!("{AUDIT_REF}: another writer kept moving it ({tries} tries)")
 }
 
 /// Append one event to a log file (the server's token log).
