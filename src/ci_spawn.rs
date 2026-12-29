@@ -837,6 +837,7 @@ pub struct BoxJob {
     pub git_ref: String,
     pub sha: String,
     pub run: u64,
+    pub attempt: Option<u32>,
     pub job: String,
 }
 
@@ -845,8 +846,9 @@ thread_local! {
 }
 
 /// Runs `f` with a spawned box's record saying whose job it is.
-pub fn with_box_job<T>(root: &Path, repo: &str, git_ref: &str, sha: &str, run: u64, job: &str, f: impl FnOnce() -> T) -> T {
-    BOX_JOB.with(|c| *c.borrow_mut() = Some(BoxJob { root: root.to_path_buf(), repo: repo.into(), git_ref: git_ref.into(), sha: sha.into(), run, job: job.into() }));
+#[allow(clippy::too_many_arguments)]
+pub fn with_box_job<T>(root: &Path, repo: &str, git_ref: &str, sha: &str, run: u64, attempt: u32, job: &str, f: impl FnOnce() -> T) -> T {
+    BOX_JOB.with(|c| *c.borrow_mut() = Some(BoxJob { root: root.to_path_buf(), repo: repo.into(), git_ref: git_ref.into(), sha: sha.into(), run, attempt: Some(attempt), job: job.into() }));
     let out = f();
     BOX_JOB.with(|c| *c.borrow_mut() = None);
     out
@@ -5134,6 +5136,7 @@ fn record_attempt(record: Option<&BoxRecord>, w: &Watch, t: &Try, node: Option<S
         repo: rec.job.repo.clone(),
         run: rec.job.run as i64,
         job: rec.job.job.clone(),
+        attempt: rec.job.attempt.map(|a| a as i64),
         seq: 0,
         box_run: w.run.clone(),
         node: node.or_else(|| field("node")),
@@ -5182,6 +5185,7 @@ fn record_spawn_attempt(record: Option<&BoxRecord>, came_to: &str, why: &str) {
         repo: rec.job.repo.clone(),
         run: rec.job.run as i64,
         job: rec.job.job.clone(),
+        attempt: rec.job.attempt.map(|a| a as i64),
         seq: 0,
         box_run: None,
         node: None,
@@ -5751,7 +5755,7 @@ fn parse_children(said: &str) -> HashMap<String, bool> {
 /// watches a box this process started (mf-8o9.3.3): no thread waits for it. `done` gets its end
 /// once its record is forgotten. `stop`: its run's stop flag, as a box this process started has
 /// (mf-mwwx): set, the box's `alive` is answered 410 and it stops, so cancelling its run stops it.
-pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option<Arc<std::sync::atomic::AtomicBool>>, done: BoxDone) {
+pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, attempt: Option<u32>, stop: Option<Arc<std::sync::atomic::AtomicBool>>, done: BoxDone) {
     let log = match adopt_slot(feed, b, root, stop) {
         Ok(log) => log,
         Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
@@ -5760,7 +5764,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
     let limit = timeout + grace(&r.gateway);
     let deadline = adopted_deadline(b.started, limit, chrono::Utc::now().timestamp(), Instant::now());
     let record = BoxRecord {
-        job: BoxJob { root: root.to_path_buf(), repo: b.repo.clone(), git_ref: b.git_ref.clone(), sha: b.sha.clone(), run: b.run.max(0) as u64, job: b.job.clone() },
+        job: BoxJob { root: root.to_path_buf(), repo: b.repo.clone(), git_ref: b.git_ref.clone(), sha: b.sha.clone(), run: b.run.max(0) as u64, attempt, job: b.job.clone() },
         job_box: b.job_box,
         boxdir: std::path::PathBuf::from(&b.dir),
         log: std::path::PathBuf::from(&b.log),

@@ -96,6 +96,18 @@ pub(crate) fn workers_now(forge: &Forge) -> Result<(Vec<String>, Vec<String>)> {
     Ok((alive, gone))
 }
 
+/// The live workers (this one included), for the evidence resync's `owner_gone`: same rule as
+/// recovery, never a second guess.
+pub(crate) fn alive_workers(c: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut alive: Vec<String> = vec![me().to_string()];
+    for w in crate::store::workers(c)? {
+        if worker_alive(&w) && w.id != me() {
+            alive.push(w.id);
+        }
+    }
+    Ok(alive)
+}
+
 /// A run whose boxes a restart can adopt: the note the old server left, and the boxes to wait for.
 pub(crate) struct BoxAdoption {
     pub(crate) repo: String,
@@ -1073,6 +1085,9 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
         } else {
             eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; its spool row waits already", &sha[..12.min(sha.len())], note.run);
         }
+        // The old run is cut off whether or not its spool row was already waiting: the next run
+        // gets a new number, so the old row must not stay unfinished.
+        crate::ci_evidence::mark_interrupted(&forge.root.dir, &name, &sha, note.run);
         return Ok(None);
     }
     if again && !capped {
@@ -1083,6 +1098,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
         note.status = "queued".into();
         note.summary = Some(REQUEUED.into());
         crate::forge::InProcess::new(forge).post_result(&name, &note)?;
+        crate::ci_evidence::mark_interrupted(&forge.root.dir, &name, &sha, note.run);
         if !waiting.contains(&(name.clone(), sha.clone())) {
             let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
             // In the row it had, so it keeps its place in the spool and the line (mf-8o9.3.3);

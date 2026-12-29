@@ -17,6 +17,7 @@ mod ci_publish;
 mod ci_workers;
 mod ci_attempts;
 mod ci_drain;
+mod ci_evidence;
 mod ci_github;
 mod ci_results;
 mod ci_settings;
@@ -1762,6 +1763,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 None => eprintln!("mf serve: no [retention]: nothing is expired, so logs and packages grow"),
             }
             ci_workers::spawn_worker(forge.clone(), ci.jobs);
+            crate::ci_evidence::spawn_backfill(forge.clone());
             ci::spawn_scheduler(forge.clone());
             watch::spawn(forge.clone());
             issues::spawn_outbox(forge.root.clone());

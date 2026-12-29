@@ -891,6 +891,7 @@ impl Forge {
         git::note_write(repo, CI_NOTES, &note.sha, &serde_json::to_string(note).unwrap())?;
         if let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")) {
             mark_queue_dirty(&self.root.dir, name);
+            crate::ci_evidence::note_written(&self.root.dir, name, repo, note);
         }
         Ok(())
     }
@@ -900,7 +901,7 @@ impl Forge {
     pub fn outcome(&self, repo_name: &str, target: Option<&str>, since: Option<&str>) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let queue = crate::merge_queue::load(self).unwrap_or_default();
-        crate::outcome::of(&repo, repo_name, queue, target, since)
+        crate::outcome::of(&self.root.dir, &repo, repo_name, queue, target, since)
     }
 
     /// Everything the gate looks at for a branch, and whether it would pass.

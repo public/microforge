@@ -6992,7 +6992,7 @@ exit 55
         let h = std::thread::spawn(move || {
             let r = SpawnRunner { gateway: gw, feed_port, start_timeout: Duration::from_secs(60), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
             let c = ci_spawn::Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: ci_spawn::Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
-            ci_spawn::with_box_job(&root, "r", &git_ref, &sha, run, "ci/test", || {
+            ci_spawn::with_box_job(&root, "r", &git_ref, &sha, run, 1, "ci/test", || {
                 let _ = ci_spawn::run(&r, feed, &c, &boxdir, &log, Duration::from_secs(60), None, None);
             });
         });

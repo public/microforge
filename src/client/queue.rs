@@ -1240,7 +1240,12 @@ pub fn queue_by_issue(v: &Value) -> String {
 }
 
 fn outcome_text(v: &Value) -> String {
-    let warned: Vec<String> = v["audit_warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("warning: {w}")).collect();
+    let warned: Vec<String> = ["audit_warnings", "evidence_warnings"]
+        .iter()
+        .flat_map(|k| v[*k].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(|w| format!("warning: {w}"))
+        .collect();
     let branches = v["branches"].as_array().cloned().unwrap_or_default();
     if branches.is_empty() {
         return warned.into_iter().chain(["no branches in this history".to_string()]).collect::<Vec<_>>().join("\n");
@@ -1487,6 +1492,14 @@ mod tests {
         let s = super::outcome_text(&v);
         assert!(s.contains("ran 1m11s after waiting 9m34s"), "{s}");
         assert!(!s.contains("645"), "one combined total isn't shown: {s}");
+    }
+
+    #[test]
+    fn an_outcome_warns_when_the_run_history_table_cannot_be_read() {
+        let v = json!({"evidence_warnings": ["CI run history in mf.db could not be read: boom; only the latest runs in CI notes are shown"], "branches": []});
+        let s = outcome_text(&v);
+        assert!(s.contains("warning: CI run history in mf.db could not be read: boom; only the latest runs in CI notes are shown"), "{s}");
+        assert!(s.contains("no branches in this history"), "{s}");
     }
 
     #[test]

@@ -307,7 +307,7 @@ fn run_job(gw: &str, feed: &Feed, root: &Path, start_timeout: Duration) -> (Resu
     let dir = job_dir();
     let log = root.join("job.log");
     let t = Instant::now();
-    let end = with_box_job(root, "r", "refs/heads/agent/x", "abc", 7, "ci/test", || run_retrying(&r, feed, &c, dir.path(), &log, Duration::from_secs(120), None, None, root, |e, _| job_infrastructure(e)));
+    let end = with_box_job(root, "r", "refs/heads/agent/x", "abc", 7, 1, "ci/test", || run_retrying(&r, feed, &c, dir.path(), &log, Duration::from_secs(120), None, None, root, |e, _| job_infrastructure(e)));
     (end, t.elapsed(), std::fs::read_to_string(&log).unwrap_or_default())
 }
 
@@ -575,7 +575,7 @@ fn a_box_refused_for_room_at_the_no_run_deadline_keeps_its_place_and_is_not_aske
     let root = tempfile::tempdir().unwrap();
     let r = SpawnRunner { gateway: gw.clone(), feed_port: feed.port, start_timeout: Duration::from_secs(600), fetch: None, git: Default::default(), local_node: None, github_boxes: 0 };
     feed.offer_to_children(&gw).unwrap();
-    let job = with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, "ci/test", || park_job_on(&r, feed, root.path(), "ci/test", "mf-ci-deadline", "true"));
+    let job = with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, 1, "ci/test", || park_job_on(&r, feed, root.path(), "ci/test", "mf-ci-deadline", "true"));
     // The wait for room counts from parking: set it only once this attempt has asked for its first
     // box, or on a loaded machine the 1 ms wait is over before the first turn and no box is asked
     // for at all (mf-hg1.2 review round 5). The fake refuses only after the wait is set too, so
@@ -971,7 +971,7 @@ fn a_run_learned_after_its_spawn_is_recorded_under_its_boxs_secret() {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
     let now = Instant::now();
-    let job = BoxJob { root: root.path().to_path_buf(), repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: "sha1".into(), run: 7, job: "ci/test".into() };
+    let job = BoxJob { root: root.path().to_path_buf(), repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: "sha1".into(), run: 7, attempt: Some(1), job: "ci/test".into() };
     let rec = BoxRecord { job, job_box: true, boxdir: dir.path().to_path_buf(), log: dir.path().join("l"), timeout: Duration::from_secs(60), result: None, out: None, recorded: Arc::default() };
     let watch = |secret: &str, box_secret: &str, name: Option<&str>, queued: Option<&str>, log: Arc<Mutex<File>>| Watch {
         secret: secret.into(), box_secret: box_secret.into(), record: Some(rec.clone()), run: None,
@@ -1040,7 +1040,7 @@ fn a_zone_box_spawn_naming_no_run_is_asked_again_at_its_deadline() {
     let dir = job_dir();
     let log_path = root.path().join("job.log");
     let t = Instant::now();
-    let end = with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, "ci/test", || {
+    let end = with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, 1, "ci/test", || {
         run_retrying(&r, &feed, &child, dir.path(), &log_path, Duration::from_secs(120), None, None, root.path(), |e, _| job_infrastructure(e))
     });
     let took = t.elapsed();
@@ -1114,7 +1114,7 @@ fn a_box_that_fetches_before_its_run_is_learned_is_recorded_and_kept_for_a_resta
     let (tx, rx) = mpsc::channel();
     let child = Child { name: "mf-ci-fetched", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
     set_current_job("r", 7, "ci/test");
-    with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, "ci/test", || {
+    with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, 1, "ci/test", || {
         run_parked(&r, feed, &child, dir.path(), &log, Duration::from_secs(60), None, None, root.path(), Box::new(move |end, slot| {
             drop(slot);
             tx.send(end).ok();

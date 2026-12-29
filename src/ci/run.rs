@@ -809,9 +809,9 @@ impl Run {
                 None => profile.timeout,
             },
         };
-        let (old_started, attempt) = {
+        let (old_started, attempt, note_attempt) = {
             let st = self.st.lock().unwrap();
-            (st.note.jobs[i].started.clone(), st.note.jobs[i].attempt.unwrap_or(1))
+            (st.note.jobs[i].started.clone(), st.note.jobs[i].attempt.unwrap_or(1), st.note.jobs[i].attempt)
         };
         if adopted.is_none() && !was_granted {
             let mut st = self.st.lock().unwrap();
@@ -875,7 +875,7 @@ impl Run {
             // The same stop a box this process starts has (mf-mwwx).
             let stop = Some(Arc::clone(self.box_stop(i)));
             match ci_spawn::Feed::shared(r.feed_port) {
-                Ok(feed) => ci_spawn::adopt_parked(r, feed, b, &forge.root.dir, stop, done),
+                Ok(feed) => ci_spawn::adopt_parked(r, feed, b, &forge.root.dir, note_attempt, stop, done),
                 Err(e) => done(Err(e), Some(thread_slot)),
             }
             return;
@@ -903,7 +903,7 @@ impl Run {
             // A spawn sandbox's adopted box went to the ticker above.
             (Some(_), _) => Err(anyhow::anyhow!("a spawned box was recorded for a server no longer using sandbox = \"spawn\"")),
             (None, Some(_)) => execute_remote(&ctx, pj, &log, &pj.runs_on, profile, timeout).map(|o| (o, None)),
-            (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, &pj.id, || {
+            (None, None) => ci_spawn::with_box_job(&forge.root.dir, &job.repo, &job.git_ref, &job.sha, run, attempt, &pj.id, || {
                 // On a spawn sandbox its checkout is made once it is among the line's first jobs, so
                 // a flood of waiting runs holds nothing on disk (mf-8o9.3).
                 if let Sandbox::Spawn(r) = &settings.sandbox

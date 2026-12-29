@@ -2128,7 +2128,7 @@
         let dir = job_dir("true");
         let log = root.join("job.log");
         let t = Instant::now();
-        let end = with_box_job(root, "r", "refs/heads/agent/x", "abc", 7, "ci/test", || run_retrying(&r, feed, &c, dir.path(), &log, Duration::from_secs(600), None, None, root, |e, _| job_infrastructure(e)));
+        let end = with_box_job(root, "r", "refs/heads/agent/x", "abc", 7, 1, "ci/test", || run_retrying(&r, feed, &c, dir.path(), &log, Duration::from_secs(600), None, None, root, |e, _| job_infrastructure(e)));
         (end, t.elapsed())
     }
 

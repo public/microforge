@@ -67,7 +67,7 @@ mf queue                                   # this clone's repo: the merge queue 
 mf queue --by-state                        # the old view: grouped by what each branch waits on (review requests oldest first, the merge queue, merge, CI, the agent)
 mf queue --needs-review                    # a reviewer's sweep: green heads with no verdict and unanswered review requests, oldest first (drafts, queued and merged left out; cached board, up to 30 s stale)
 mf status agent/mf-1-fix-thing             # what the gate says, and why
-mf outcome agent/mf-1-fix-thing            # its whole history: every head and CI run, reviews, queue drops, the merge, a red main it broke (and the fix), later reverts (still there after the branch is deleted)
+mf outcome agent/mf-1-fix-thing            # its whole history: every head and every CI run, reviews, queue drops, the merge, a red main it broke (and the fix), later reverts (still there after the branch is deleted)
 mf outcome mf-7b2 --since 2026-12-01       # every bead branch merged since then (--json for footprint's mining)
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
@@ -370,6 +370,18 @@ Backups bundle every ref, including `refs/mf/archived/`, and restore them; LFS c
 objects never go to an external remote (for example GitHub); `refs/mf/merged/` is unchanged.
 Archived refs and the new audit events are ignored by older mf readers after a rollback rather
 than making them fail.
+
+## CI run history
+
+`mf outcome` lists every CI run of a head, oldest first, not only the run the commit's CI note
+holds now. Each run keeps its run number, start and end, waiting and running time, result,
+failed jobs, mf's cause and each job's attempts, and each job says where it ran: a node's
+name, a runner's name, `github`, or null when mf does not know. A rerun of the same head, a
+branch deleted after its run, an expired log or a restored backup does not erase these rows.
+
+mf keeps this history in its own database for good, filled as runs happen and from the CI notes'
+git history for older runs. Merging, the queue and `mf ci status` do not use it: they still judge
+only the notes.
 
 ## The merge queue
 

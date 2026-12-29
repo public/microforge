@@ -193,6 +193,7 @@ pub fn open(root: &Path) -> Result<Connection> {
             repo     TEXT NOT NULL,
             run      INTEGER NOT NULL,
             job      TEXT NOT NULL,
+            attempt  INTEGER,
             seq      INTEGER NOT NULL,
             box_run  TEXT,
             node     TEXT,
@@ -284,6 +285,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "requeues", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // A start attempt's wicket fields (mf-pg06.17), on a table mf-pxkb made without them.
     retry_busy(|| add_column(&c, "start_attempts", "fields", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    // The job attempt of the note this box's attempt belongs to (mf-ediz): boxes of an earlier
+    // job attempt must not lend it their node. NULL for rows recorded before it.
+    retry_busy(|| add_column(&c, "start_attempts", "attempt", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     // How many times the row's run ended in an error mf caused and was put back (mf-my3c).
     retry_busy(|| add_column(&c, "spool", "failures", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // When a put-back row may be taken again, unix seconds (mf-61nw); NULL: at once.
@@ -377,6 +381,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| crate::people::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     crate::people::migrate(&c, root).with_context(|| format!("migrating people in {}", path.display()))?;
     crate::grants::type_principals(&c, root).with_context(|| format!("typing the grants' principals in {}", path.display()))?;
+    retry_busy(|| crate::ci_evidence::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     import_spool_files(&c, root)?;
     SET_UP.lock().unwrap().get_or_insert_with(Default::default).insert(path);
     Ok(c)
@@ -2137,6 +2142,9 @@ pub struct StartAttempt {
     pub repo: String,
     pub run: i64,
     pub job: String,
+    /// The job attempt (`JobResult::attempt`) this box was for, when mf knew it: NULL for rows
+    /// recorded before mf kept it.
+    pub attempt: Option<i64>,
     /// 1 for the job's first box, counting every start (a no-room refusal, a retry) of it.
     pub seq: i64,
     /// wicket's run of the box, when its spawn named one.
@@ -2165,8 +2173,8 @@ pub struct StartAttempt {
 pub fn start_attempt_add(c: &Connection, a: &StartAttempt) -> Result<i64> {
     let seq: i64 = c.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM start_attempts WHERE repo = ?1 AND run = ?2 AND job = ?3", params![a.repo, a.run, a.job], |r| r.get(0))?;
     c.execute(
-        "INSERT INTO start_attempts (repo, run, job, seq, box_run, node, at, fetched, came_to, learned, status, cause, fields) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![a.repo, a.run, a.job, seq, a.box_run, a.node, a.at, a.fetched, a.came_to, a.learned, a.status, a.cause, a.fields],
+        "INSERT INTO start_attempts (repo, run, job, attempt, seq, box_run, node, at, fetched, came_to, learned, status, cause, fields) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![a.repo, a.run, a.job, a.attempt, seq, a.box_run, a.node, a.at, a.fetched, a.came_to, a.learned, a.status, a.cause, a.fields],
     )?;
     Ok(seq)
 }
@@ -2174,10 +2182,10 @@ pub fn start_attempt_add(c: &Connection, a: &StartAttempt) -> Result<i64> {
 /// A job's start attempts, in order (mf-pxkb): `mf ci status`, `mf ci log` and the run page show
 /// them (mf-pg06.17).
 pub fn start_attempts(c: &Connection, repo: &str, run: i64, job: &str) -> Result<Vec<StartAttempt>> {
-    let mut st = c.prepare("SELECT repo, run, job, seq, box_run, node, at, fetched, came_to, learned, status, cause, fields FROM start_attempts WHERE repo = ?1 AND run = ?2 AND job = ?3 ORDER BY seq")?;
+    let mut st = c.prepare("SELECT repo, run, job, attempt, seq, box_run, node, at, fetched, came_to, learned, status, cause, fields FROM start_attempts WHERE repo = ?1 AND run = ?2 AND job = ?3 ORDER BY seq")?;
     let v = st
         .query_map(params![repo, run, job], |r| {
-            Ok(StartAttempt { repo: r.get(0)?, run: r.get(1)?, job: r.get(2)?, seq: r.get(3)?, box_run: r.get(4)?, node: r.get(5)?, at: r.get(6)?, fetched: r.get(7)?, came_to: r.get(8)?, learned: r.get(9)?, status: r.get(10)?, cause: r.get(11)?, fields: r.get(12)? })
+            Ok(StartAttempt { repo: r.get(0)?, run: r.get(1)?, job: r.get(2)?, attempt: r.get(3)?, seq: r.get(4)?, box_run: r.get(5)?, node: r.get(6)?, at: r.get(7)?, fetched: r.get(8)?, came_to: r.get(9)?, learned: r.get(10)?, status: r.get(11)?, cause: r.get(12)?, fields: r.get(13)? })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(v)

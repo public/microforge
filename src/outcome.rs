@@ -8,8 +8,9 @@
 //! This reads them; it writes nothing, and it can still answer after the branch is gone.
 //!
 //! Three records are not complete history, and the answer does not pretend they are:
-//! - `refs/notes/ci` keeps only a commit's latest run. A rerun of the same head replaces the
-//!   earlier run's verdict (its log file remains, but nothing ties that run to the commit).
+//! - `refs/notes/ci` keeps only a commit's latest run; earlier runs come from mf.db's CI evidence
+//!   tables (`ci_runs`, `ci_job_attempts`, filled as runs happen and from note history). Before
+//!   those tables existed, only the latest run of each head is in the answer.
 //! - a `main_failed` alert was only ever a message: mf.db's `main-red`/`main-green` meta holds the
 //!   current red streak, not every past one. What broke main is decided when main is green again,
 //!   by the revert that undid it or the fix that followed, and recorded from mf-7ki in the audit
@@ -53,7 +54,7 @@ impl Hist {
 }
 
 /// The branch's (or bead's) outcome, read from refs, mf.db and main.
-pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, target: Option<&str>, since: Option<&str>) -> Result<Value> {
+pub fn of(root: &Path, repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, target: Option<&str>, since: Option<&str>) -> Result<Value> {
     let since_at = since.map(parse_since).transpose()?;
     if target.is_none() && since_at.is_none() {
         return Err(Error::BadRequest("give a branch or bead, or --since <date> for every bead branch merged since then".into()));
@@ -65,9 +66,18 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
     let ci = ci_notes(repo)?;
     let all_reviews = crate::review::if_migrated(repo)?;
     let current = git::branches(repo)?;
+    let mut evidence_warnings: Vec<String> = vec![];
+    let table_branches = match crate::ci_evidence::history_branches(root, repo_name) {
+        Ok(b) => b,
+        Err(e) => {
+            evidence_warnings.push(format!("CI run history in mf.db could not be read: {e:#}; only the latest runs in CI notes are shown"));
+            vec![]
+        }
+    };
+    let evidence_ok = evidence_warnings.is_empty();
 
     // Every branch any record names: a branch deleted after its push is still here, in its CI
-    // note, review, queue row or merge audit line.
+    // note, review, queue row, saved run history or merge audit line.
     let mut branches: BTreeSet<String> = BTreeSet::new();
     let branch_ref = |r: &str| r.starts_with("refs/heads/") && r != MAIN;
     for (r, _) in &current {
@@ -78,6 +88,11 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
     for n in &ci {
         if branch_ref(&n.git_ref) {
             branches.insert(n.git_ref.clone());
+        }
+    }
+    for r in &table_branches {
+        if branch_ref(r) {
+            branches.insert(r.clone());
         }
     }
     for e in &queue {
@@ -262,7 +277,7 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
         h.reviews.sort_by_key(at_key);
         for head in h.heads.values_mut() {
             head.reviews.sort_by_key(at_key);
-            head.runs.sort_by(|a, b| at_key(a).cmp(&at_key(b)).then(a["run"].as_u64().cmp(&b["run"].as_u64())));
+            sort_runs(&mut head.runs);
         }
         h.queue.sort_by_key(at_key);
         h.merges.sort_by(|a, b| at_key(a).cmp(&at_key(b)).then(a["seq"].as_u64().cmp(&b["seq"].as_u64())));
@@ -325,6 +340,23 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
         Some(s) => wanted.into_iter().filter(|b| hists[b].merges.iter().any(|m| at_after(m["at"].as_str(), s))).collect(),
         None => wanted,
     };
+    if evidence_ok {
+        match crate::ci_evidence::history_for_branches(root, repo_name, &wanted) {
+            Ok(history) => {
+                for tr in history {
+                    attach_history(&mut hists, tr);
+                }
+                for b in &wanted {
+                    if let Some(h) = hists.get_mut(b) {
+                        for head in h.heads.values_mut() {
+                            sort_runs(&mut head.runs);
+                        }
+                    }
+                }
+            }
+            Err(e) => evidence_warnings.push(format!("CI run history in mf.db could not be read: {e:#}; only the latest runs in CI notes are shown")),
+        }
+    }
 
     let branches: Vec<Value> = wanted
         .iter()
@@ -374,6 +406,9 @@ pub fn of(repo: &Path, repo_name: &str, queue: Vec<crate::merge_queue::Entry>, t
     if !audit_warnings.is_empty() {
         out["audit_warnings"] = json!(audit_warnings);
     }
+    if !evidence_warnings.is_empty() {
+        out["evidence_warnings"] = json!(evidence_warnings);
+    }
     Ok(out)
 }
 
@@ -396,8 +431,9 @@ fn run_json(n: &CiNote) -> Value {
         .jobs
         .iter()
         .filter(|j| !matches!(j.status.as_str(), "pass" | "skipped"))
-        .map(|j| json!({ "job": j.job, "status": j.status, "summary": j.summary, "run": j.run, "waited_s": j.waited_s, "ran_s": j.ran_s, "duration_s": j.duration_s }))
+        .map(note_job_json)
         .collect();
+    let jobs: Vec<Value> = n.jobs.iter().map(note_job_json).collect();
     let warnings: Vec<Value> = n
         .jobs
         .iter()
@@ -407,9 +443,164 @@ fn run_json(n: &CiNote) -> Value {
     json!({
         "run": n.run, "status": n.status, "started": n.started, "duration_s": n.duration_s,
         "waited_s": n.waited_s, "ran_s": n.ran_s,
-        "summary": n.summary, "log": n.log, "failed_jobs": failed, "cause": n.cause,
+        "summary": n.summary, "log": n.log, "failed_jobs": failed, "jobs": jobs, "cause": n.cause,
         "warning_count": n.warning_count(), "warnings": warnings,
     })
+}
+
+fn note_job_json(j: &crate::base::JobResult) -> Value {
+    json!({
+        "job": j.job, "attempt": j.attempt, "status": j.status, "summary": j.summary,
+        "run": j.run, "from_run": j.run, "exit_code": crate::ci_evidence::parse_exit(j.summary.as_deref()),
+        "cause": j.cause, "queued_at": j.started, "started_at": j.box_started, "ended_at": null,
+        "waited_s": j.waited_s, "ran_s": j.ran_s, "duration_s": j.duration_s,
+        "node": j.node.as_deref().filter(|s| !s.is_empty()), "link": null,
+    })
+}
+
+fn history_job_json(j: &crate::ci_evidence::HistoryJob) -> Value {
+    json!({
+        "job": j.job, "attempt": j.attempt, "status": j.status, "summary": j.summary,
+        "run": j.from_run, "from_run": j.from_run,
+        "exit_code": j.exit_code, "cause": j.cause,
+        "queued_at": j.queued_at, "started_at": j.started_at, "ended_at": j.ended_at,
+        "waited_s": j.waited_s, "ran_s": j.ran_s, "duration_s": j.duration_s,
+        "node": j.place, "link": j.link,
+    })
+}
+
+fn table_run_json(r: &crate::ci_evidence::HistoryRun) -> Value {
+    let jobs: Vec<Value> = r.jobs.iter().map(history_job_json).collect();
+    let failed: Vec<Value> = r.jobs.iter().filter(|j| !matches!(j.status.as_str(), "pass" | "skipped")).map(history_job_json).collect();
+    let warnings: Vec<Value> = r.warnings.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    let workflows: Option<Vec<String>> = r.workflows.as_deref().and_then(|s| serde_json::from_str(s).ok());
+    let cause = r.cause.as_ref().map(|c| {
+        let mut o = json!({ "cause": c });
+        if let Some(k) = r.cause_kind.as_deref() {
+            o["kind"] = json!(k);
+        }
+        if let Some(res) = r.cause_resource.as_deref() {
+            o["resource"] = json!(res);
+        }
+        o
+    });
+    json!({
+        "run": r.run, "status": r.status, "queued_at": r.queued_at, "started": r.started_at, "ended_at": r.ended_at,
+        "duration_s": r.duration_s, "waited_s": r.waited_s, "ran_s": r.ran_s,
+        "summary": r.summary, "log": r.log, "failed_jobs": failed, "jobs": jobs, "cause": cause,
+        "warning_count": warnings.len(), "warnings": warnings,
+        "workflows": workflows, "trigger": r.trigger, "source": r.source, "link": r.link,
+    })
+}
+
+fn norm_time(s: Option<&str>) -> Option<&str> {
+    s.filter(|s| !s.is_empty())
+}
+
+fn same_started(a: Option<&str>, b: Option<&str>) -> bool {
+    norm_time(a) == norm_time(b)
+}
+
+fn note_job_matches(item: &Value, j: &crate::ci_evidence::HistoryJob, note_run: Option<u64>) -> bool {
+    let Some(name) = item["job"].as_str() else { return false };
+    let attempt = item["attempt"].as_u64().unwrap_or(1) as u32;
+    let want_run = item["run"].as_u64();
+    let actual = j.from_run.or(Some(j.run));
+    j.job == name
+        && j.attempt == attempt
+        && match want_run {
+            Some(r) => actual == Some(r),
+            None => j.from_run.is_none() || Some(j.run) == note_run,
+        }
+}
+
+fn find_table_job<'a>(jobs: &'a [crate::ci_evidence::HistoryJob], item: &Value, note_run: Option<u64>) -> Option<(usize, &'a crate::ci_evidence::HistoryJob)> {
+    jobs.iter().enumerate().find(|(_, j)| note_job_matches(item, j, note_run))
+}
+
+/// Adds what the evidence table knows to a note job without replacing the note's own words: the
+/// learned place/node and link win over a note's copy of wicket's first choice, and missing fields
+/// are filled from the table.
+fn enrich_note_job(item: &mut Value, tj: &crate::ci_evidence::HistoryJob) {
+    item["node"] = json!(tj.place);
+    item["link"] = json!(tj.link);
+    let missing = |v: &Value, k: &str| v.get(k).is_none_or(Value::is_null);
+    if missing(item, "from_run") {
+        item["from_run"] = json!(tj.from_run);
+    }
+    for (k, val) in [
+        ("queued_at", json!(tj.queued_at)),
+        ("started_at", json!(tj.started_at)),
+        ("ended_at", json!(tj.ended_at)),
+        ("exit_code", json!(tj.exit_code)),
+        ("cause", json!(tj.cause)),
+        ("summary", json!(tj.summary)),
+    ] {
+        if missing(item, k) && !val.is_null() {
+            item[k] = val;
+        }
+    }
+}
+
+/// Adds one history-table run to its head. For a run the note also has, the note wins (the gate's
+/// answer and words); the table only adds missing fields, earlier job attempts, and the learned
+/// node/link (place) of each attempt, and earlier runs are added as their own entries.
+fn attach_history(hists: &mut BTreeMap<String, Hist>, tr: crate::ci_evidence::HistoryRun) {
+    let Some(branch) = tr.git_ref.as_deref() else { return };
+    let Some(h) = hists.get_mut(branch) else { return };
+    let started = tr.started_at.clone();
+    let head = h.head(&tr.commit);
+    if head.at.is_none() {
+        head.at = started;
+    }
+    let matched = tr.run.and_then(|run| {
+        head.runs.iter().position(|r| r["run"].as_u64() == Some(run) && same_started(r["started"].as_str(), tr.started_at.as_deref()))
+    });
+    if let Some(i) = matched {
+        let note_run = &mut head.runs[i];
+        let table_run = table_run_json(&tr);
+        if let Some(jobs) = note_run.get_mut("jobs").and_then(Value::as_array_mut) {
+            let mut from_note = std::mem::take(jobs);
+            let mut merged = Vec::with_capacity(from_note.len().max(tr.jobs.len()));
+            // Table order is job, attempt, id: earlier attempts come before later ones.
+            for tj in &tr.jobs {
+                if let Some(pos) = from_note.iter().position(|item| note_job_matches(item, tj, tr.run)) {
+                    let mut item = from_note.remove(pos);
+                    enrich_note_job(&mut item, tj);
+                    merged.push(item);
+                } else {
+                    merged.push(history_job_json(tj));
+                }
+            }
+            // A note job the table has no row for (a hole) still stays.
+            merged.append(&mut from_note);
+            *jobs = merged;
+        }
+        if let Some(failed) = note_run.get_mut("failed_jobs").and_then(Value::as_array_mut) {
+            for item in failed.iter_mut() {
+                if let Some((_, tj)) = find_table_job(&tr.jobs, item, tr.run) {
+                    enrich_note_job(item, tj);
+                }
+            }
+        }
+        for key in ["run", "status", "started", "duration_s", "waited_s", "ran_s", "summary", "log", "cause", "queued_at", "ended_at", "trigger", "workflows", "source", "link"] {
+            let missing = note_run.get(key).is_none_or(Value::is_null);
+            if missing && let Some(v) = table_run.get(key).cloned() {
+                note_run[key] = v;
+            }
+        }
+    } else {
+        head.runs.push(table_run_json(&tr));
+    }
+}
+
+fn sort_runs(runs: &mut [Value]) {
+    runs.sort_by(|a, b| match (a["started"].as_str().filter(|s| !s.is_empty()), b["started"].as_str().filter(|s| !s.is_empty())) {
+        (Some(x), Some(y)) => x.cmp(y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }.then(a["run"].as_u64().cmp(&b["run"].as_u64())));
 }
 
 fn review_json(r: &Review) -> Value {
