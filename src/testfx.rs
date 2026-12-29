@@ -106,6 +106,11 @@ pub struct FakeS3 {
     /// A `METHOD /bucket/key` prefix whose requests are never answered: a connection gone silent
     /// (mf-c1nm).
     pub mute: Arc<Mutex<Option<String>>>,
+    /// GETs of keys starting with a prefix fail once with the status, then are removed from this
+    /// list (mf-757z: an LFS GC manifest read that fails once and passes on a retry).
+    pub fail_get_once: Arc<Mutex<Vec<(String, u16)>>>,
+    /// GETs of keys starting with the prefix fail for ever with the status (mf-757z).
+    pub fail_get: Arc<Mutex<Option<(String, u16)>>>,
 }
 
 /// One answer the fake store writes back. Every arm builds this type.
@@ -120,7 +125,10 @@ pub fn fake_s3() -> FakeS3 {
     let fail_delete: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let requests: Arc<Mutex<Vec<String>>> = Arc::default();
     let mute: Arc<Mutex<Option<String>>> = Arc::default();
+    let fail_get_once: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
+    let fail_get: Arc<Mutex<Option<(String, u16)>>> = Arc::default();
     let (o, n, fail, fail_del, log, silent) = (objects.clone(), puts.clone(), fail_puts.clone(), fail_delete.clone(), requests.clone(), mute.clone());
+    let (fgo, fg) = (fail_get_once.clone(), fail_get.clone());
     std::thread::spawn(move || {
         // Kept unanswered: a dropped request is answered 500.
         let mut held = vec![];
@@ -131,15 +139,23 @@ pub fn fake_s3() -> FakeS3 {
                 held.push(req);
                 continue;
             }
-            let resp = answer(&mut req, &o, &n, &fail, &fail_del);
+            let resp = answer(&mut req, &o, &n, &fail, &fail_del, &fgo, &fg);
             let _ = req.respond(resp);
         }
     });
-    FakeS3 { url, objects, puts, fail_puts, fail_delete, requests, mute }
+    FakeS3 { url, objects, puts, fail_puts, fail_delete, requests, mute, fail_get_once, fail_get }
 }
 
 /// The fake store's answer to one request.
-fn answer(req: &mut tiny_http::Request, o: &Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>, n: &Arc<AtomicUsize>, fail: &Arc<AtomicBool>, fail_del: &Arc<Mutex<Option<String>>>) -> FakeResp {
+fn answer(
+    req: &mut tiny_http::Request,
+    o: &Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    n: &Arc<AtomicUsize>,
+    fail: &Arc<AtomicBool>,
+    fail_del: &Arc<Mutex<Option<String>>>,
+    fail_get_once: &Arc<Mutex<Vec<(String, u16)>>>,
+    fail_get: &Arc<Mutex<Option<(String, u16)>>>,
+) -> FakeResp {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let key = path.trim_start_matches('/').split_once('/').map(|(_, k)| crate::server::percent_decode(k)).unwrap_or_default();
@@ -160,10 +176,22 @@ fn answer(req: &mut tiny_http::Request, o: &Arc<Mutex<std::collections::BTreeMap
             let next = if truncated { format!("<NextContinuationToken>{}</NextContinuationToken>", page.last().unwrap().0) } else { String::new() };
             tiny_http::Response::from_string(format!("<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next}{items}</ListBucketResult>"))
         }
-        tiny_http::Method::Get => match m.get(&key) {
-            Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
-            None => tiny_http::Response::from_string("").with_status_code(404),
-        },
+        tiny_http::Method::Get => {
+            if let Some((p, code)) = fail_get.lock().unwrap().clone()
+                && key.starts_with(&p)
+            {
+                return tiny_http::Response::from_string("<Error><Code>ServiceUnavailable</Code><Message>the store is busy</Message></Error>").with_status_code(code);
+            }
+            let once = fail_get_once.lock().unwrap().iter().position(|(p, _)| key.starts_with(p));
+            if let Some(i) = once {
+                let (_, code) = fail_get_once.lock().unwrap().remove(i);
+                return tiny_http::Response::from_string("<Error><Code>ServiceUnavailable</Code><Message>the store is busy</Message></Error>").with_status_code(code);
+            }
+            match m.get(&key) {
+                Some(v) => tiny_http::Response::from_data(v.clone()).with_status_code(200),
+                None => tiny_http::Response::from_string("").with_status_code(404),
+            }
+        }
         tiny_http::Method::Put => {
             let mut b = vec![];
             req.as_reader().read_to_end(&mut b).unwrap();

@@ -17,7 +17,8 @@
 //! between runs: an old PUT applied after the next run's would leave an old copy there.
 //! `packages/<rel>` and `tools/mf-<sha>` can be used again after a delete: a DELETE applied after
 //! the next run has put the file back would leave that run's manifest naming a missing file. Both
-//! need a store hours late. The LFS clean-up never repeats a request: see [`OneTry`].
+//! need a store hours late. The LFS clean-up repeats its reads and listings (mf-757z) but never a
+//! DELETE: see [`OneTry`].
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -121,11 +122,11 @@ pub struct Client {
     once: ureq::Agent,
 }
 
-/// The store for the LFS clean-up: each request is sent **once**, under one overall limit
-/// (mf-c1nm: `Limits::one_try`). Its reads and listings are not repeated so that no pass finishes that would not have
-/// (mf-757z is on hold); its deletes are never repeated, because `lfs::guard` holds writers off a
-/// key until its one DELETE is answered, and a second send of one that was given up could be
-/// answered while the first is still on its way.
+/// The store for the LFS clean-up's DELETEs (mf-c1nm): each is sent **once**, under one overall
+/// limit (`Limits::one_try`), because `lfs::guard` holds writers off a key until its one DELETE is
+/// answered, and a second send of one that was given up could be answered while the first is
+/// still on its way. The clean-up's reads and listings use the normal client, whose retries
+/// (mf-757z) let a pass get through a store that fails one read.
 pub struct OneTry<'a>(&'a Client);
 
 /// Why one try failed, and whether another may do better.
@@ -492,18 +493,17 @@ impl Client {
 }
 
 impl OneTry<'_> {
-    pub fn key(&self, name: &str) -> String {
-        self.0.key(name)
-    }
-
+    #[cfg(test)]
     pub fn list(&self, prefix: &str) -> Result<Vec<String>> {
         Ok(self.objects(prefix)?.into_iter().map(|o| o.key).collect())
     }
 
+    #[cfg(test)]
     pub fn objects(&self, prefix: &str) -> Result<Vec<Object>> {
         self.0.objects_by(&self.0.once, 1, prefix)
     }
 
+    #[cfg(test)]
     pub fn get_file(&self, key: &str, dest: &Path) -> Result<u64> {
         self.0.get_file_by(&self.0.once, 1, key, dest)
     }

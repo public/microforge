@@ -1545,6 +1545,7 @@ The server's side is configured in mf.toml:
 cache_gb = 20         # whole objects kept on the data root's volume; the least recently used go first
 max_object_mb = 500   # one object's cap
 gc_grace_days = 14    # how long an object no ref reaches stays before mf lfs gc removes it
+gc = "list"           # "delete" (default) removes what gc finds; "list" only writes what it would remove
 inline_max_kb = 64    # off by default (0): an object up to this many KiB is one PUT, in its manifest
 [lfs.s3]
 endpoint = "https://s3.us-west-004.backblazeb2.com"
@@ -1619,8 +1620,9 @@ file.
 
 `mf lfs gc` removes an object whose manifest no ref of any repo holding it reaches, once
 `gc_grace_days` has passed since it was uploaded or a pass last saw a ref reach it; `--dry-run`
-lists what would go and why. Every repo's refs count (`refs/heads`, tags, `refs/mf/*` such as
-reviews and the queue, and `refs/notes/*`), and a repo that no longer exists drops its claims.
+lists what would go and why, deleting nothing and recording nothing. Every repo's refs count
+(`refs/heads`, tags, `refs/mf/*` such as reviews and the queue, and `refs/notes/*`), and a repo
+that no longer exists drops its claims.
 Each object's record goes first, in one transaction with a last look: a push that brought the
 object back meanwhile (its batch or upload found it held, and marked it seen) keeps it. Then its
 manifest, then every chunk no remaining manifest names (so a chunk shared by another object
@@ -1628,6 +1630,49 @@ stays), then the cache copy. A pass that stops between steps leaves only a manif
 nothing names: kept or removed later, never an object a ref needs. mf serve runs the
 same pass with its `[maintenance]` schedule, beside git gc; without `[maintenance]` run it from
 a timer.
+
+`[lfs] gc = "list"` makes the pass a listing only: it deletes nothing (no record, claim, manifest,
+chunk or cache copy), marks referenced objects seen so the grace is not lost, writes the full list
+to `MF_ROOT/lfs/gc-list.txt` -- one `would drop claim`, `would delete object` or `would delete
+chunk` line each, with its reason -- and records the pass in `mf lfs status`. The file's header
+says `# complete: true` when the whole pass finished; a pass removes the old list and any old
+check result first, then writes `# complete: false` (and status records it unfinished), so one mf
+stopped, killed part way, or unable to write the list leaves no old complete list standing, and
+such a list is no ground for deleting anything.
+
+After a list pass that finished completely, mf serve (and `mf lfs gc-check`) runs a second-way
+check itself and writes the result beside the list as `MF_ROOT/lfs/gc-check.txt`; `mf lfs status`
+shows its result, naming the list it belongs to (the list file and its started and finished
+times), and the log gets one line. It needs no git-lfs: using git only, independently of the
+pass's scan, with replacement objects disabled and git grep's line-number, column and color
+output turned off, it reads every ref of every repository (branches, tags, `refs/mf/*` and
+`refs/notes/*`, including a ref that points at a tree or a blob) and searches the pointers in the
+trees of every commit each ref reaches, not only the tip. It lists `repos/` itself and fails on
+any error, treats a warning such as a broken ref as a failure, greps only blobs up to 64 KiB
+(larger ones are sized and skipped, and failing to size one fails the check), reads the manifests
+of those referenced objects and compares them and the listed objects and chunks with the list.
+The result names its own and the list's started and finished times, repositories, refs and
+commits searched, objects found, referenced objects without a manifest (by name), the overlap
+(by name), and as its last line `result: clean` or `result: NOT clean: <why>`. An unfinished or
+malformed list, a list whose lines do not match its own `# would remove` counts, no repository
+found, or a failed git or store call is never clean. The check re-reads every referenced object's
+manifest from the store, so a list pass costs about two manifest reads. The result switches nothing on; switching `gc` back to
+`"delete"` is its own later change, made only after an operator has read the list and the result.
+`mf lfs gc-check` refuses a saved list that does not check clean (failing with the result line).
+
+Rollback warning: an older mf does not know `gc` in `[lfs]` (`deny_unknown_fields`), so with this
+commit's `mf.toml` it refuses the LFS configuration: LFS answers errors and every branch push is
+refused by the LFS hook check; it deletes nothing. But deploy.sh rolls back the previous `mf.toml`
+too, which has no `gc`, so after a rollback the older mf's DELETING pass runs again. After a
+rollback and forward, an older mf's upsert of the `lfs_gc` row leaves the newer columns as they
+were, so `mf lfs status` may call a deleting pass "list only" until a new pass runs.
+
+A pass reads manifests with a small fixed number of workers (8), and its reads and listings use the
+S3 client's retries (a connection failure, 408, 429 or 5xx is tried a few times with a short wait);
+its DELETEs are still sent once (see below). If a manifest still cannot be read, no chunk is
+deleted; the pass is recorded unfinished with the reason, `mf lfs status` says so (`did not
+finish: ...`), and a `gc = "list"` pass leaves its list marked incomplete. A pass logs a line as it
+starts and when each phase ends, with how long it took (`mf lfs gc: ...` on mf serve's stderr).
 
 Uploads and imports go on while a pass runs; one pass runs at a time. A pass removes nothing put
 into the store since it began, nor in the 7 days before (so an object uploaded in the last 7 days
@@ -1644,7 +1689,8 @@ whole run, and the pass does not see what the newer server has registered, so it
 upload or an import is putting.
 
 `mf lfs status` shows the cache's size against its cap, the store's object count and bytes (from
-`mf.db`, so it asks the store nothing), and what the last GC pass removed. It also shows the last
+`mf.db`, so it asks the store nothing), and what the last GC pass removed (or, for a `gc = "list"`
+pass, what it would remove, or that it did not finish and why). It also shows the last
 upload summary: every 100 uploads (or a minute with uploads) mf serve writes one stderr line with
 the median and p90 of each step of an upload, and status shows the last one it announced. `mf lfs download
 <repo> <oid> -o FILE` writes one object out, which checks that the store still has it. LFS

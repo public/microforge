@@ -266,6 +266,10 @@ secret_file = "/run/secrets/backblaze-microforge"
 cache_gb = 10
 max_object_mb = 2048
 gc_grace_days = 14
+# List only (mf-757z): maintenance passes write what they would remove to MF_ROOT/lfs/gc-list.txt
+# and delete nothing until someone has read the list and `mf lfs gc-check` printed an empty
+# overlap. Switching to delete is its own later change.
+gc = "list"
 [lfs.s3]
 endpoint = "https://s3.eu-central-003.backblazeb2.com"
 bucket = "public-microforge"

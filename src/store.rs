@@ -344,6 +344,11 @@ pub fn open(root: &Path) -> Result<Connection> {
     // reports. One row, replaced by each pass: only the newest one is worth keeping, and a row
     // already present when a restored mf.db arrives must be replaced, not fail its insert.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS lfs_gc (id INTEGER PRIMARY KEY CHECK (id = 1), at TEXT NOT NULL, objects INTEGER NOT NULL, chunks INTEGER NOT NULL, claims INTEGER NOT NULL, grace_days INTEGER NOT NULL)")).with_context(|| format!("setting up {}", path.display()))?;
+    // Whether the pass finished, why it did not, and whether it was a list-only pass (mf-757z).
+    // Nullable or defaulted so an older mf after a rollback still inserts and reads its row.
+    retry_busy(|| add_column(&c, "lfs_gc", "complete", "INTEGER NOT NULL DEFAULT 1")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "lfs_gc", "error", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "lfs_gc", "list_only", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // What keeps a GC pass and the store's writers off each other's keys (mf-7ljf, lfs/guard.rs).
     // An older mf ignores both.
     retry_busy(|| {
@@ -3175,6 +3180,10 @@ pub fn lfs_forget_claim(c: &Connection, repo: &str, oid: &str) -> Result<()> {
 
 /// One LFS GC pass, as `mf lfs status` reports it (mf-1l2.5): when it ran, and how much it
 /// removed from the store and the repo records. A dry run removes nothing and is not recorded.
+/// A list-only pass (`[lfs] gc = "list"`, mf-757z) is recorded too, with its counts being what it
+/// would remove and `list_only` set; a pass that did not finish has `complete` false and `error`
+/// saying why. The last three columns are new and nullable/defaulted so an older mf still reads
+/// and writes this table after a rollback.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct LfsGc {
     pub at: String,
@@ -3182,22 +3191,36 @@ pub struct LfsGc {
     pub chunks: u64,
     pub claims: u64,
     pub grace_days: u64,
+    pub complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub list_only: bool,
 }
 
-/// Record the pass that just completed, replacing the one before it: a data root needs the newest.
+/// Record the pass that just completed (or failed), replacing the one before it: a data root
+/// needs the newest.
 pub fn lfs_gc_record(c: &Connection, g: &LfsGc) -> Result<()> {
     c.execute(
-        "INSERT INTO lfs_gc (id, at, objects, chunks, claims, grace_days) VALUES (1, ?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET at = excluded.at, objects = excluded.objects, chunks = excluded.chunks, claims = excluded.claims, grace_days = excluded.grace_days",
-        params![g.at, g.objects as i64, g.chunks as i64, g.claims as i64, g.grace_days as i64],
+        "INSERT INTO lfs_gc (id, at, objects, chunks, claims, grace_days, complete, error, list_only) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET at = excluded.at, objects = excluded.objects, chunks = excluded.chunks, claims = excluded.claims, grace_days = excluded.grace_days, complete = excluded.complete, error = excluded.error, list_only = excluded.list_only",
+        params![g.at, g.objects as i64, g.chunks as i64, g.claims as i64, g.grace_days as i64, g.complete as i64, g.error, g.list_only as i64],
     )?;
     Ok(())
 }
 
 /// The last LFS GC pass that ran here, or None when none has.
 pub fn lfs_gc_last(c: &Connection) -> Result<Option<LfsGc>> {
-    Ok(c.query_row("SELECT at, objects, chunks, claims, grace_days FROM lfs_gc WHERE id = 1", [], |r| {
-        Ok(LfsGc { at: r.get(0)?, objects: r.get::<_, i64>(1)? as u64, chunks: r.get::<_, i64>(2)? as u64, claims: r.get::<_, i64>(3)? as u64, grace_days: r.get::<_, i64>(4)? as u64 })
+    Ok(c.query_row("SELECT at, objects, chunks, claims, grace_days, complete, error, list_only FROM lfs_gc WHERE id = 1", [], |r| {
+        Ok(LfsGc {
+            at: r.get(0)?,
+            objects: r.get::<_, i64>(1)? as u64,
+            chunks: r.get::<_, i64>(2)? as u64,
+            claims: r.get::<_, i64>(3)? as u64,
+            grace_days: r.get::<_, i64>(4)? as u64,
+            complete: r.get::<_, Option<i64>>(5)?.unwrap_or(1) != 0,
+            error: r.get(6)?,
+            list_only: r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
+        })
     })
     .optional()?)
 }

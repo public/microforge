@@ -29,6 +29,7 @@
             cache_gb: 1,
             max_object_mb: 8,
             gc_grace_days: 14,
+            gc: GcMode::Delete,
             inline_max_kb: INLINE_MAX_KB,
             s3: S3Config { endpoint: s3.url.clone(), bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: secret, ca_file: None },
         }
@@ -39,10 +40,11 @@
         std::fs::write(
             &f.forge.root.config,
             format!(
-                "[lfs]\ncache_gb = {}\nmax_object_mb = {}\ngc_grace_days = {}\ninline_max_kb = {}\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"{}\"\nregion = \"{}\"\nprefix = \"{}\"\naccess_key_id = \"{}\"\nsecret_file = \"{}\"\n",
+                "[lfs]\ncache_gb = {}\nmax_object_mb = {}\ngc_grace_days = {}\ngc = \"{}\"\ninline_max_kb = {}\n[lfs.s3]\nendpoint = \"{}\"\nbucket = \"{}\"\nregion = \"{}\"\nprefix = \"{}\"\naccess_key_id = \"{}\"\nsecret_file = \"{}\"\n",
                 cfg.cache_gb,
                 cfg.max_object_mb,
                 cfg.gc_grace_days,
+                cfg.gc.as_str(),
                 cfg.inline_max_kb,
                 cfg.s3.endpoint,
                 cfg.s3.bucket,
@@ -570,16 +572,18 @@
     }
 
     #[test]
-    fn the_clean_up_sends_each_request_once_and_keeps_the_mark_of_a_delete_with_no_answer() {
-        // mf-c1nm: the client retries, the clean-up must not. A DELETE that got no answer may yet
-        // be applied; the mark that holds writers off the key is for that one send.
+    fn the_clean_up_sends_each_delete_once_and_retries_a_silent_read() {
+        // mf-c1nm: the clean-up must not repeat a DELETE. A DELETE that got no answer may yet be
+        // applied; the mark that holds writers off the key is for that one send. Its reads and
+        // listings, though, use the client's retries (mf-757z).
         for silent in ["DELETE /b/mf/lfs/manifests/", "DELETE /b/mf/lfs/chunks/", "GET /b?list-type", "GET /b/mf/lfs/manifests/"] {
             let f = crate::testfx::fx();
             let s3 = crate::testfx::fake_s3();
             let mut l = lfs(&f, &s3, 1 << 20);
             // Nothing reaches it, so the pass deletes its manifest and then its chunk.
             upload(&l, "r", &large("unreferenced\n"));
-            let limits = crate::s3::Limits { one_try: std::time::Duration::from_secs(5), ..Default::default() };
+            let ms = std::time::Duration::from_millis;
+            let limits = crate::s3::Limits { connect: ms(200), send: ms(200), answer: ms(200), one_try: ms(200), waits: [ms(1), ms(1), ms(1)], ..Default::default() };
             l.s3 = Client::with_limits(lfs_cfg(&f, &s3).s3, limits, None).unwrap();
             let at = later(15);
             if silent == "GET /b/mf/lfs/manifests/" {
@@ -591,11 +595,12 @@
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || tx.send(format!("{:#}", l.gc_at(at, false).unwrap_err())));
             let e = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the pass gave the silent request up");
-            assert!(e.contains("tried once"), "{silent}: {e}");
+            let delete = silent.starts_with("DELETE");
+            assert!(e.contains(if delete { "tried once" } else { "tried 4 times" }), "{silent}: {e}");
             let sent: Vec<String> = s3.requests.lock().unwrap().iter().filter(|r| r.starts_with(silent)).cloned().collect();
-            assert_eq!(sent.len(), 1, "{silent}: {sent:?}");
+            assert_eq!(sent.len(), if delete { 1 } else { 4 }, "{silent}: {sent:?}");
             let marks: i64 = crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT COUNT(*) FROM lfs_deleting", [], |r| r.get(0)).unwrap();
-            assert_eq!(marks, i64::from(silent.starts_with("DELETE")), "{silent}: the mark of a DELETE with no answer stays");
+            assert_eq!(marks, i64::from(delete), "{silent}: the mark of a DELETE with no answer stays");
         }
     }
 
@@ -1221,6 +1226,756 @@
         // Its chunk is younger than CHUNK_SWEEP_AGE: it goes with the first pass after that.
         assert!(!has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && !l.cache_path(&oid).exists());
         assert_eq!(l.held("r", &oid).unwrap(), None);
+    }
+
+    fn lfs_in_gc(f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3, gc: GcMode) -> Lfs {
+        let mut cfg = lfs_cfg(f, s3);
+        cfg.gc = gc;
+        write_config(f, &cfg);
+        let mut l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        l.cache = 1 << 20;
+        l
+    }
+
+    fn old_at() -> String {
+        (chrono::Utc::now() - chrono::Duration::days(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    #[test]
+    fn a_list_pass_lists_what_it_would_remove_and_deletes_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let kept = large("kept by a ref\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("no ref reaches this one\n");
+        let gone_oid = upload(&l, "r", &gone);
+        set_added(&f, &gone_oid, &old_at());
+        // A gone repo's claim on the kept object is listed too, not dropped.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_record(&c, "gone", &kept_oid, kept.len() as u64, &old_at()).unwrap();
+        c.execute("INSERT INTO lfs_written (hash, at) VALUES ('old-list-pass-write', '2000-01-01T00:00:00Z')", []).unwrap();
+        drop(c);
+        let before = s3.objects.lock().unwrap().clone();
+        let report = l.gc_at(later(15), false).unwrap();
+        assert!(report.dry_run && report.list_only, "{}", report.text());
+        assert_eq!(report.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", report.text());
+        assert_eq!(report.chunks.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", report.text());
+        assert_eq!(report.claims.iter().map(|c| (c.repo.as_str(), c.oid.as_str())).collect::<Vec<_>>(), [("gone", kept_oid.as_str())], "{}", report.text());
+        assert!(report.text().contains("list only: nothing was deleted"), "{}", report.text());
+        assert_eq!(*s3.objects.lock().unwrap(), before, "a list pass deletes nothing from the store");
+        assert!(l.cache_path(&gone_oid).exists(), "nor its cache copy");
+        assert_eq!(l.held("r", &gone_oid).unwrap(), Some(gone.len() as u64), "nor its record");
+        let list = std::fs::read_to_string(f.forge.root.dir.join(GC_LIST_FILE)).unwrap();
+        assert!(list.contains("# complete: true"), "{list}");
+        assert!(list.contains(&format!("would delete object {gone_oid}")), "{list}");
+        assert!(list.contains(&format!("would delete chunk {gone_oid}")), "{list}");
+        assert!(list.contains(&format!("would drop claim gone -> {kept_oid}")), "{list}");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        let g = st.last_gc.clone().expect("a list pass is recorded");
+        assert!(g.complete && g.list_only && g.error.is_none(), "{g:?}");
+        assert_eq!((g.objects, g.chunks, g.claims), (1, 1, 1), "{g:?}");
+        assert!(st.text().contains("list only: would remove 1 object(s), 1 chunk(s), 1 stale claim(s)"), "{}", st.text());
+        // A list pass drops no claim and prunes no writer row: both are still in mf.db.
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let objs = crate::store::lfs_objects(&c).unwrap();
+        assert!(objs.iter().any(|o| o.repo == "gone" && o.oid == kept_oid), "the gone repo's claim row remains: {objs:?}");
+        assert_eq!(text(&c, "SELECT hash FROM lfs_written WHERE hash = 'old-list-pass-write'"), ["old-list-pass-write"], "lfs_written was not pruned by a list pass");
+    }
+
+    #[test]
+    fn the_deployed_mf_toml_lists_lfs_gc_before_any_deletion() {
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path());
+        root.ensure().unwrap();
+        std::fs::write(&root.config, include_str!("../../deploy/wicket/program/mf.toml")).unwrap();
+        let c = LfsConfig::load(&root).unwrap().expect("its [lfs]");
+        assert_eq!((c.gc, c.gc_grace_days), (GcMode::List, 14), "the live config lists until someone reads the list");
+    }
+
+    #[test]
+    fn a_bad_gc_mode_is_refused_with_a_clear_message() {
+        let d = tempfile::tempdir().unwrap();
+        let root = crate::config::Root::new(d.path());
+        root.ensure().unwrap();
+        std::fs::write(
+            &root.config,
+            "[lfs]\ncache_gb = 1\nmax_object_mb = 8\ngc = \"remove\"\n[lfs.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"p/\"\naccess_key_id = \"k\"\nsecret_file = \"/s\"\n",
+        )
+        .unwrap();
+        let e = format!("{:#}", LfsConfig::load(&root).unwrap_err());
+        assert!(e.contains("[lfs]") && e.contains("unknown variant `remove`") && e.contains("delete") && e.contains("list"), "{e}");
+    }
+
+    #[test]
+    fn a_manifest_read_that_fails_once_is_tried_again_and_the_pass_finishes() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("kept while a read fails once\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("goes once the read passes\n");
+        let gone_oid = upload(&l, "r", &gone);
+        set_added(&f, &gone_oid, &old_at());
+        let failed = format!("mf/lfs/manifests/{kept_oid}");
+        let gets = |key: &str| s3.requests.lock().unwrap().iter().filter(|r| r.starts_with("GET /b/") && r.contains(key)).count();
+        // A dry run retries too, and records nothing.
+        *s3.fail_get_once.lock().unwrap() = vec![(failed.clone(), 503)];
+        let would = l.gc_at(later(15), true).unwrap();
+        assert_eq!(would.chunks.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", would.text());
+        assert!(gets(&failed) >= 2, "the failed read was tried again: {:?}", s3.requests.lock().unwrap());
+        assert!(status_pass(&f.forge.root).unwrap().is_none_or(|st| st.last_gc.is_none()), "a dry run is not recorded");
+        // And the real pass finishes, deleting the unreferenced chunk, keeping the referenced one.
+        *s3.fail_get_once.lock().unwrap() = vec![(failed.clone(), 503)];
+        let before = gets(&failed);
+        let report = l.gc_at(later(15), false).unwrap();
+        assert_eq!(report.chunks.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", report.text());
+        assert!(gets(&failed) >= before + 2, "the real pass retried too");
+        assert!(!has_chunk(&s3, &gone_oid) && !has_manifest(&s3, &gone_oid));
+        assert!(has_chunk(&s3, &kept_oid) && has_manifest(&s3, &kept_oid));
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let g = crate::store::lfs_gc_last(&c).unwrap().unwrap();
+        assert!(g.complete && g.error.is_none(), "the pass finished: {g:?}");
+    }
+
+    #[test]
+    fn a_manifest_read_that_still_fails_deletes_no_chunk_and_says_so() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        write_config(&f, &lfs_cfg(&f, &s3));
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("kept by a ref whose manifest cannot be read\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("its chunk must wait for the next pass\n");
+        let gone_oid = upload(&l, "r", &gone);
+        set_added(&f, &gone_oid, &old_at());
+        let key = format!("mf/lfs/manifests/{kept_oid}");
+        *s3.fail_get.lock().unwrap() = Some((key.clone(), 503));
+        let e = l.gc_at(later(15), false).unwrap_err();
+        let why = format!("{e:#}");
+        assert!(why.contains("reading") && why.contains(&key) && why.contains("tried 4 times"), "{why}");
+        assert!(has_chunk(&s3, &gone_oid), "no chunk is deleted when a manifest cannot be read");
+        assert!(has_chunk(&s3, &kept_oid) && has_manifest(&s3, &kept_oid));
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let g = crate::store::lfs_gc_last(&c).unwrap().unwrap();
+        assert!(!g.complete && g.error.as_deref().is_some_and(|e| e.contains(&key)), "{g:?}");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        assert!(st.text().contains("did not finish") && st.text().contains(&key), "{}", st.text());
+    }
+
+    #[test]
+    fn a_list_pass_that_cannot_read_a_manifest_is_marked_incomplete_and_deletes_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let kept = large("referenced, manifest unreadable\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("old and unreferenced\n");
+        let gone_oid = upload(&l, "r", &gone);
+        set_added(&f, &gone_oid, &old_at());
+        let key = format!("mf/lfs/manifests/{kept_oid}");
+        *s3.fail_get.lock().unwrap() = Some((key.clone(), 503));
+        let before = s3.objects.lock().unwrap().clone();
+        let e = l.gc_at(later(15), false).unwrap_err();
+        assert!(format!("{e:#}").contains(&key), "{e:#}");
+        assert_eq!(*s3.objects.lock().unwrap(), before, "nothing in the store was deleted");
+        assert!(l.cache_path(&gone_oid).exists());
+        assert_eq!(l.held("r", &gone_oid).unwrap(), Some(gone.len() as u64), "not even the record");
+        let list = std::fs::read_to_string(f.forge.root.dir.join(GC_LIST_FILE)).unwrap();
+        assert!(list.contains("# complete: false"), "{list}");
+        assert!(list.contains("# reason: ") && list.contains(&key), "{list}");
+        assert!(list.contains("no ground for deleting"), "{list}");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        let g = st.last_gc.clone().unwrap();
+        assert!(!g.complete && g.list_only && g.error.as_deref().is_some_and(|e| e.contains(&key)), "{g:?}");
+        assert!(st.text().contains("did not finish") && st.text().contains(&key), "{}", st.text());
+        let c = gc_check(&f.forge.root).unwrap();
+        let why = c.text();
+        assert!(!c.clean());
+        assert!(why.contains("incomplete") && why.contains("no ground for deleting"), "{why}");
+        assert!(why.contains("result: NOT clean:"), "{why}");
+        let result = std::fs::read_to_string(f.forge.root.dir.join(GC_CHECK_FILE)).unwrap();
+        assert_eq!(result.lines().last(), Some(c.result_line().as_str()), "the result file is written with the check");
+    }
+
+    #[test]
+    fn the_checks_git_input_fills_both_pipes_without_deadlocking() {
+        // 10,000 blobs and 3,001 commits: the batched cat-file and diff-tree inputs are both
+        // larger than a pipe, and so are their outputs. Writing stdin before reading output hung
+        // the check and mf serve's maintenance for good (mf-757z review).
+        use std::io::Write as _;
+        let f = crate::testfx::fx();
+        let stream = f.d.path().join("stream");
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&stream).unwrap());
+        write!(w, "commit refs/heads/live\ncommitter t <t@t> 1700000000 +0000\ndata 5\nbulk\n").unwrap();
+        for i in 0..10_000 {
+            let body = format!("{i:05}\n");
+            write!(w, "M 100644 inline b{i:05}\ndata {}\n{}\n", body.len(), body).unwrap();
+        }
+        for i in 0..3_000 {
+            write!(w, "commit refs/heads/live\ncommitter t <t@t> {} +0000\ndata 1\nc\n", 1_700_000_001 + i).unwrap();
+        }
+        drop(w);
+        let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).arg("fast-import").arg("--quiet").stdin(std::fs::File::open(&stream).unwrap()).status().unwrap();
+        assert!(st.success());
+        let commits = String::from_utf8(std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["rev-list", "refs/heads/live"]).output().unwrap().stdout).unwrap();
+        let commits: String = commits.lines().map(|l| format!("{l}\n")).collect();
+        assert!(commits.lines().count() >= 3_001, "{}", commits.lines().count());
+        let listing = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["ls-tree", "-r", "--format=%(objectname)", "refs/heads/live"]).output().unwrap();
+        assert!(listing.status.success(), "{}", String::from_utf8_lossy(&listing.stderr));
+        let blobs: String = String::from_utf8(listing.stdout).unwrap().lines().map(|l| format!("{l}\n")).collect();
+        assert_eq!(blobs.lines().count(), 10_000);
+        // Own time limit: a deadlock fails here at 45s, not after the test watchdog's 60s.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bare = f.bare.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> anyhow::Result<()> {
+                let out = check_git_input(&bare, &["rev-list", "--stdin"], &commits)?;
+                assert_eq!(String::from_utf8_lossy(&out).lines().count(), commits.lines().count());
+                check_git_input(&bare, &["diff-tree", "--stdin", "--root", "-m", "-r", "--no-renames", "--raw", "--no-abbrev"], &commits)?;
+                let out = check_git_input(&bare, &["cat-file", "--batch-check"], &blobs)?;
+                assert_eq!(String::from_utf8_lossy(&out).lines().count(), 10_000);
+                Ok(())
+            })();
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(45)).expect("git fed its input without deadlocking within 45s").unwrap();
+    }
+
+    #[test]
+    fn the_second_way_check_compares_the_saved_list_with_refs_and_must_be_empty() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs_in_gc(&f, &s3, GcMode::List);
+        let kept = large("named by a ref, so never on the list\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("old and unreferenced\n");
+        let gone_oid = upload(&l, "r", &gone);
+        set_added(&f, &gone_oid, &old_at());
+        l.gc_at(later(15), false).unwrap();
+        let c = gc_check(&f.forge.root).unwrap();
+        assert!(c.clean(), "{}", c.text());
+        assert_eq!((c.repos, c.referenced_objects, c.manifests_read), (1, 1, 1), "{}", c.text());
+        assert!(c.refs > 0 && c.commits > 0, "refs and commits were searched: {}", c.text());
+        assert!(c.list_started.is_some() && c.list_finished.is_some(), "the result names the list's times: {}", c.text());
+        assert!(!c.started.is_empty() && !c.finished.is_empty(), "the result names the check's own times: {}", c.text());
+        assert_eq!((c.object_overlap.len(), c.chunk_overlap.len()), (0, 0), "{}", c.text());
+        assert!(c.text().contains("overlap: 0 object(s), 0 chunk(s)"), "{}", c.text());
+        assert!(c.text().contains("commits searched:"), "{}", c.text());
+        assert!(c.text().contains("result: clean"), "{}", c.text());
+        let result = std::fs::read_to_string(f.forge.root.dir.join(GC_CHECK_FILE)).unwrap();
+        assert_eq!(result.lines().last(), Some("result: clean"), "{result}");
+        assert!(result.contains(&format!("list started: {}", c.list_started.as_deref().unwrap())), "{result}");
+        assert!(result.contains(&format!("list finished: {}", c.list_finished.as_deref().unwrap())), "{result}");
+        assert!(result.contains(&format!("check started: {}", c.started)), "{result}");
+        assert!(result.contains(&format!("check finished: {}", c.finished)), "{result}");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        assert!(st.last_gc_check.as_deref().is_some_and(|l| l.starts_with("result: clean") && l.contains("gc-list.txt")), "{:?}", st.last_gc_check);
+        assert!(st.text().contains("gc check: result: clean") && st.text().contains("gc-list.txt"), "{}", st.text());
+        // A list naming a referenced object or chunk is caught, and prints the overlap.
+        let path = f.forge.root.dir.join(GC_LIST_FILE);
+        let mut list = std::fs::read_to_string(&path).unwrap();
+        list = list.replace("# would remove: 1 object(s), 1 chunk(s), 0 stale claim(s)", "# would remove: 2 object(s), 2 chunk(s), 0 stale claim(s)");
+        list.push_str(&format!("would delete object {kept_oid} (0 bytes; held by r): planted\nwould delete chunk {kept_oid} (planted)\n"));
+        std::fs::write(&path, list).unwrap();
+        let c = gc_check(&f.forge.root).unwrap();
+        assert!(!c.clean());
+        assert_eq!(c.object_overlap, vec![kept_oid.clone()]);
+        assert_eq!(c.chunk_overlap, vec![kept_oid.clone()]);
+        assert!(c.text().contains("overlap: 1 object(s), 1 chunk(s)"), "{}", c.text());
+        assert!(c.text().contains(&format!("overlap object: {kept_oid}")), "{}", c.text());
+        assert!(c.text().contains(&format!("overlap chunk: {kept_oid}")), "{}", c.text());
+        assert!(c.result_line().starts_with("result: NOT clean:"));
+    }
+
+    fn planted_gc_list(_f: &crate::testfx::Fx, objects: &[&str], chunks: &[&str], claims: &[&str]) -> String {
+        let mut out = String::from("# mf LFS GC list\n# complete: true\n# started: 2026-01-01T00:00:00Z\n# finished: 2026-01-01T00:01:00Z\n");
+        out.push_str(&format!("# would remove: {} object(s), {} chunk(s), {} stale claim(s)\n", objects.len(), chunks.len(), claims.len()));
+        for oid in objects {
+            out.push_str(&format!("would delete object {oid} (1 bytes; held by r): planted\n"));
+        }
+        for h in chunks {
+            out.push_str(&format!("would delete chunk {h} (planted)\n"));
+        }
+        for c in claims {
+            out.push_str(&format!("would drop claim gone -> {c} (planted)\n"));
+        }
+        out
+    }
+
+    fn write_gc_list_raw(f: &crate::testfx::Fx, text: &str) {
+        std::fs::create_dir_all(f.forge.root.dir.join("lfs")).unwrap();
+        std::fs::write(f.forge.root.dir.join(GC_LIST_FILE), text).unwrap();
+    }
+
+    #[test]
+    fn a_list_pass_marks_referenced_objects_seen_so_a_later_delete_pass_keeps_the_grace() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("referenced while listing, then the ref goes\n");
+        let oid = upload(&l, "r", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        set_added(&f, &oid, &old_at());
+        // A dry run writes nothing (seen stays NULL).
+        assert!(l.gc_at(later(15), true).unwrap().objects.is_empty());
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(text(&c, &format!("SELECT COALESCE(seen, 'NULL') FROM lfs_objects WHERE oid = '{oid}'")), ["NULL"]);
+        drop(c);
+        // The list pass marks the referenced object seen (30 days after its upload).
+        l.gc_at(later(15), false).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let seen: String = c.query_row("SELECT seen FROM lfs_objects WHERE oid = ?1", [&oid], |r| r.get(0)).unwrap();
+        assert_ne!(seen, old_at());
+        drop(c);
+        del_ref(&f, "r", "refs/heads/live");
+        // A delete pass one day later keeps it: the grace runs from the list pass's seen, not the old upload.
+        let mut del_cfg = cfg.clone();
+        del_cfg.gc = GcMode::Delete;
+        write_config(&f, &del_cfg);
+        let l2 = Lfs::new(del_cfg.clone(), Client::new(del_cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let report = l2.gc_at(later(16), false).unwrap();
+        assert!(report.objects.is_empty(), "the list pass's seen protects the object: {}", report.text());
+        assert!(has_manifest(&s3, &oid) && has_chunk(&s3, &oid) && l2.held("r", &oid).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_second_way_check_names_a_referenced_object_with_no_manifest_and_counts_its_chunk_overlap() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("referenced object whose manifest is missing\n");
+        let oid = upload(&l, "r", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        // Drop its record, manifest and cache, leaving only its chunk (as a failed delete would).
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_forget_claim(&c, "r", &oid).unwrap();
+        drop(c);
+        assert!(s3.objects.lock().unwrap().remove(&format!("mf/lfs/manifests/{oid}")).is_some());
+        std::fs::remove_file(l.cache_path(&oid)).unwrap();
+        let report = l.gc_at(later(15), false).unwrap();
+        assert!(report.chunks.iter().any(|ch| ch.hash == oid), "the list says it would delete chunk X: {}", report.text());
+        let list = std::fs::read_to_string(f.forge.root.dir.join(GC_LIST_FILE)).unwrap();
+        assert!(list.contains(&format!("would delete chunk {oid}")), "{list}");
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean(), "{}", chk.text());
+        assert_eq!(chk.missing_manifests, vec![oid.clone()], "{}", chk.text());
+        assert_eq!(chk.chunk_overlap, vec![oid.clone()], "a listed chunk hash equal to a referenced oid is overlap: {}", chk.text());
+        let t = chk.text();
+        assert!(t.contains(&format!("missing manifest: {oid}")) && t.contains(&format!("overlap chunk: {oid}")), "{t}");
+        assert!(t.contains("result: NOT clean:"), "{t}");
+        let result = std::fs::read_to_string(f.forge.root.dir.join(GC_CHECK_FILE)).unwrap();
+        assert!(result.lines().last().unwrap().starts_with("result: NOT clean:") && result.contains(&oid), "{result}");
+        assert!(status_pass(&f.forge.root).unwrap().unwrap().text().contains("gc check: result: NOT clean:"));
+    }
+
+    #[test]
+    fn the_second_way_check_counts_a_listed_chunk_whose_hash_is_a_referenced_oid() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("referenced with a manifest that names no chunk\n");
+        let oid = upload(&l, "r", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        // A manifest exists for X (but names no chunks), and no record holds X: the pass lists
+        // chunk X as unnamed.
+        let empty = serde_json::to_vec(&Manifest { oid: oid.clone(), size: body.len() as u64, chunks: vec![], inline: None }).unwrap();
+        s3.objects.lock().unwrap().insert(format!("mf/lfs/manifests/{oid}"), empty);
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::lfs_forget_claim(&c, "r", &oid).unwrap();
+        drop(c);
+        let report = l.gc_at(later(15), false).unwrap();
+        assert!(report.chunks.iter().any(|ch| ch.hash == oid), "{}", report.text());
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean(), "chunk hash equal to a referenced oid is overlap: {}", chk.text());
+        assert!(chk.missing_manifests.is_empty(), "{}", chk.text());
+        assert_eq!(chk.chunk_overlap, vec![oid.clone()], "{}", chk.text());
+    }
+
+    #[test]
+    fn the_second_way_check_finds_pointers_in_old_commits_tags_archived_refs_trees_and_blobs() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let check_planted = |f: &crate::testfx::Fx, s3: &crate::testfx::FakeS3, oid: &str| {
+            let mut l = lfs_in_gc(f, s3, GcMode::List);
+            l.cache = 1 << 20;
+            write_gc_list_raw(f, &planted_gc_list(f, &[], &[oid], &[]));
+            let chk = gc_check(&f.forge.root).unwrap();
+            assert!(!chk.clean(), "{}", chk.text());
+            assert!(chk.chunk_overlap.contains(&oid.to_string()), "pointer named only where the tip scan would miss it: {}", chk.text());
+        };
+
+        // Only an old commit names it: main's tip removed the pointer.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named only by an old commit\n");
+        let oid = upload(&l, "r", &body);
+        let old = pointer_commit(&f, &body);
+        f.git(&["checkout", "-q", "-B", "main", &old]);
+        f.git(&["rm", "-q", "ptr.bin"]);
+        f.git(&["commit", "-q", "-m", "remove pointer"]);
+        std::fs::write(f.d.path().join("w/after.txt"), "a later commit\n").unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "after the removal"]);
+        f.publish("main");
+        check_planted(&f, &s3, &oid);
+
+        // Only a tag names it.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named only by a tag\n");
+        let oid = upload(&l, "r", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/tags/v1", &sha);
+        check_planted(&f, &s3, &oid);
+
+        // Only refs/mf/archived/* names it.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named only by an archived ref\n");
+        let oid = upload(&l, "r", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/mf/archived/agent/old/x", &sha);
+        check_planted(&f, &s3, &oid);
+
+        // A ref pointing directly at a blob, and one pointing directly at a tree, name it too.
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named by a blob and tree ref\n");
+        let oid = upload(&l, "r", &body);
+        let mut c = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["hash-object", "-w", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(&pointer(&body)).unwrap();
+        let blob = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string();
+        let mut c = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(format!("100644 blob {blob}\tptr.bin\n").as_bytes()).unwrap();
+        let tree = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string();
+        let up = |r: &str, o: &str| {
+            let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", r, o]).status().unwrap();
+            assert!(st.success());
+        };
+        up("refs/mf/blobref", &blob);
+        check_planted(&f, &s3, &oid);
+        // The tree ref names the same pointer on its own, without the blob ref.
+        let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "-d", "refs/mf/blobref"]).status().unwrap();
+        assert!(st.success());
+        up("refs/mf/treeref", &tree);
+        check_planted(&f, &s3, &oid);
+    }
+
+    #[test]
+    fn the_second_way_check_finds_a_pointer_only_in_a_merge_commit() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named only by a merge commit\n");
+        let oid = upload(&l, "r", &body);
+        f.git(&["checkout", "-q", "-B", "side1", "main"]);
+        std::fs::write(f.d.path().join("w/side1.txt"), "a side commit\n").unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "side"]);
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--no-commit", "--no-ff", "side1"]);
+        std::fs::write(f.d.path().join("w/ptr.bin"), pointer(&body)).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "a pointer added only by the merge"]);
+        f.publish("main");
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.chunk_overlap.contains(&oid), "the merge commit's tree names the pointer: {}", chk.text());
+    }
+
+    #[test]
+    fn the_second_way_check_skips_blobs_over_the_grep_size_bound() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("pointer text buried in a large plain blob\n");
+        let oid = upload(&l, "r", &body);
+        let mut big = pointer(&body);
+        while big.len() <= CHECK_GREP_BLOB_MAX as usize {
+            big.extend_from_slice(b"plain plain text, not a pointer, padding the blob\n");
+        }
+        f.git(&["checkout", "-q", "-B", "main", "main"]);
+        std::fs::write(f.d.path().join("w/big.bin"), &big).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "a large plain blob"]);
+        f.publish("main");
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(chk.clean(), "a blob over the grep bound is not grepped: {}", chk.text());
+        assert_eq!((chk.referenced_objects, chk.chunk_overlap.len()), (0, 0), "{}", chk.text());
+    }
+
+    #[test]
+    fn the_second_way_check_reads_every_grep_batch() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named in a later grep batch\n");
+        let oid = upload(&l, "r", &body);
+        let hash = |data: &[u8]| -> String {
+            use std::io::Write as _;
+            use std::process::Stdio;
+            let mut c = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["hash-object", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(data).unwrap();
+            String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+        };
+        let ptr = pointer(&body);
+        let ptr_blob = hash(&ptr);
+        let mut other = String::new();
+        for i in 0..10_000 {
+            let cand = format!("not a pointer {i}\n");
+            if hash(cand.as_bytes()) < ptr_blob {
+                other = cand;
+                break;
+            }
+        }
+        assert!(!other.is_empty(), "found a non-pointer blob sorting before the pointer blob");
+        f.git(&["checkout", "-q", "-B", "main", "main"]);
+        std::fs::write(f.d.path().join("w/other.txt"), &other).unwrap();
+        std::fs::write(f.d.path().join("w/ptr.bin"), &ptr).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "two blobs, pointer last"]);
+        f.publish("main");
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.chunk_overlap.contains(&oid), "the pointer blob is in a later grep batch than the first: {}", chk.text());
+    }
+
+    #[test]
+    fn the_second_way_check_is_not_fooled_by_git_grep_display_config() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named under noisy git grep config\n");
+        let oid = upload(&l, "r", &body);
+        let sha = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        for (k, v) in [("grep.lineNumber", "true"), ("grep.column", "true"), ("color.ui", "always")] {
+            let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["config", k, v]).status().unwrap();
+            assert!(st.success());
+        }
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.chunk_overlap.contains(&oid), "git grep output is parsed whatever the display config: {}", chk.text());
+        assert!(chk.problems.is_empty(), "the configured output is not a problem: {}", chk.text());
+    }
+
+    #[test]
+    fn the_second_way_check_ignores_replace_refs() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("named by the real commit, hidden by a replace ref\n");
+        let oid = upload(&l, "r", &body);
+        let real = pointer_commit(&f, &body);
+        put_ref(&f, "r", "refs/heads/main", &real);
+        // A commit with no pointer, and refs/replace/<real> pointing at it: if replacements were
+        // applied, git would show the replacement's tree and miss the pointer.
+        let replacement = f.commit_file("other", Some("main"), "replacement.txt", "no pointer here\n");
+        let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", &format!("refs/replace/{real}"), &replacement]).status().unwrap();
+        assert!(st.success());
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.chunk_overlap.contains(&oid), "replacement objects are not applied: {}", chk.text());
+    }
+
+    #[test]
+    fn the_second_way_check_refuses_wrong_lists_no_repo_and_failed_git() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs_in_gc(&f, &s3, GcMode::List);
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean(), "no list yet is not clean: {}", chk.text());
+
+        // The pass's own unedited list matches its counts and is clean.
+        let body = large("old, unreferenced, for the list\n");
+        let oid = upload(&l, "r", &body);
+        set_added(&f, &oid, &old_at());
+        l.gc_at(later(15), false).unwrap();
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(chk.clean(), "{}", chk.text());
+
+        // A list cut short: header says one chunk, the chunk line is gone.
+        let good = std::fs::read_to_string(f.forge.root.dir.join(GC_LIST_FILE)).unwrap();
+        let cut: String = good.lines().filter(|line| !line.starts_with("would delete chunk ")).collect::<Vec<_>>().join("\n") + "\n";
+        write_gc_list_raw(&f, &cut);
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.problems.iter().any(|p| p.contains("do not match its header")), "{}", chk.text());
+
+        // An unknown non-comment line is refused even with matching counts.
+        let unknown = format!("{good}surprise line\n");
+        write_gc_list_raw(&f, &unknown);
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.problems.iter().any(|p| p.contains("unknown line")), "{}", chk.text());
+
+        // Empty list is valid; no repository found is never clean.
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[], &[]));
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(chk.clean(), "a complete empty list with the repo present checks clean: {}", chk.text());
+        let repos = f.forge.root.dir.join("repos");
+        let moved = f.d.path().join("repos-moved");
+        std::fs::rename(&repos, &moved).unwrap();
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.text().contains("no repository found"), "{}", chk.text());
+        std::fs::rename(&moved, &repos).unwrap();
+
+        // A failed git call is never clean: a directory under repos/ that is not a repository.
+        let bad = repos.join("bad.git");
+        std::fs::create_dir_all(&bad).unwrap();
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.problems.iter().any(|p| p.contains("git for-each-ref")), "{}", chk.text());
+        std::fs::remove_dir_all(&bad).unwrap();
+
+        // A repo entry the check cannot read is a problem, never skipped.
+        let link = repos.join("missing.git");
+        std::os::unix::fs::symlink(f.d.path().join("nowhere"), &link).unwrap();
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.problems.iter().any(|p| p.contains("missing.git")), "{}", chk.text());
+        std::fs::remove_file(&link).unwrap();
+
+        // A broken ref that for-each-ref only warns about is a problem.
+        let broken = repos.join("r.git/refs/heads/broken");
+        std::fs::write(&broken, "").unwrap();
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.problems.iter().any(|p| p.contains("ignoring broken ref")), "{}", chk.text());
+        std::fs::remove_file(&broken).unwrap();
+
+        // A ref'd history with a missing blob is a failed check, never clean.
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let missing = "ab".repeat(20);
+        let mut c = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["mktree", "--missing"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(format!("100644 blob {missing}\tmissing.bin\n").as_bytes()).unwrap();
+        let tree = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string();
+        let c = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["commit-tree", &tree, "-m", "missing blob"]).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+        let bad_commit = String::from_utf8(c.stdout).unwrap().trim().to_string();
+        let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "refs/mf/broken", &bad_commit]).status().unwrap();
+        assert!(st.success());
+        let chk = gc_check(&f.forge.root).unwrap();
+        assert!(!chk.clean() && chk.problems.iter().any(|p| p.contains(&missing) || p.contains("cannot size")), "{}", chk.text());
+        assert!(chk.text().contains("result: NOT clean:") && chk.text().contains("missing"), "{}", chk.text());
+        let st = std::process::Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", "-d", "refs/mf/broken"]).status().unwrap();
+        assert!(st.success());
+    }
+
+    #[test]
+    fn a_list_pass_marks_list_and_status_incomplete_mid_pass_and_removes_old_results() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let cfg = lfs_in_gc(&f, &s3, GcMode::List).cfg;
+        write_config(&f, &cfg);
+        let l = Lfs::new(cfg.clone(), Client::new(cfg.s3.clone()).unwrap(), f.forge.root.dir.clone());
+        let body = large("listed while checking the running pass\n");
+        let oid = upload(&l, "r", &body);
+        set_added(&f, &oid, &old_at());
+        let root = f.forge.root.dir.clone();
+        let root2 = root.clone();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen2 = seen.clone();
+        during_pass(
+            move |step| {
+                if *step == Step::ReadingManifests {
+                    let list = std::fs::read_to_string(root2.join(GC_LIST_FILE)).unwrap();
+                    assert!(list.contains("# complete: false") && list.contains("the pass is running or was stopped before it finished"), "{list}");
+                    let c = crate::store::open(&root2).unwrap();
+                    let g = crate::store::lfs_gc_last(&c).unwrap().unwrap();
+                    assert!(!g.complete && g.list_only && g.error.as_deref().is_some_and(|e| e.contains("running or was stopped")), "{g:?}");
+                    assert!(!root2.join(GC_CHECK_FILE).exists(), "the new list pass removed the old check result first");
+                    seen2.set(true);
+                }
+            },
+            || {
+                write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+                std::fs::write(root.join(GC_CHECK_FILE), "result: clean\n").unwrap();
+                l.gc_at(later(15), false).unwrap()
+            },
+        );
+        assert!(seen.get(), "the mid-pass hook ran");
+        let list = std::fs::read_to_string(root.join(GC_LIST_FILE)).unwrap();
+        assert!(list.contains("# complete: true") && list.contains(&oid), "{list}");
+
+        // If the placeholder cannot be written, the old complete list and result are already gone
+        // and the status row is unfinished, and the pass fails.
+        write_gc_list_raw(&f, &planted_gc_list(&f, &[], &[&oid], &[]));
+        std::fs::write(root.join(GC_CHECK_FILE), "result: clean\n").unwrap();
+        let part = root.join("lfs/gc-list.txt.part");
+        std::fs::create_dir_all(&part).unwrap();
+        let e = l.gc_at(later(15), false).unwrap_err();
+        assert!(format!("{e:#}").contains("gc-list.txt.part"), "{e:#}");
+        assert!(!root.join(GC_LIST_FILE).exists(), "the old complete list was removed before the failed write");
+        assert!(!root.join(GC_CHECK_FILE).exists(), "the old check result was removed too");
+        let c = crate::store::open(&root).unwrap();
+        let g = crate::store::lfs_gc_last(&c).unwrap().unwrap();
+        assert!(!g.complete && g.list_only && g.error.as_deref().is_some_and(|e| e.contains("running or was stopped")), "{g:?}");
+        std::fs::remove_dir_all(&part).unwrap();
+    }
+
+    #[test]
+    fn maintenance_runs_the_second_way_check_after_a_complete_list_pass() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs_in_gc(&f, &s3, GcMode::List);
+        write_config(&f, &l.cfg);
+        let body = large("old and unreferenced, listed by maintenance\n");
+        let oid = upload(&l, "r", &body);
+        set_added(&f, &oid, &old_at());
+        let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_hours: None, prune_days: Some(0) }).unwrap();
+        assert!(said.contains("lfs: list only: would remove"), "{said}");
+        let result = std::fs::read_to_string(f.forge.root.dir.join(GC_CHECK_FILE)).unwrap();
+        assert_eq!(result.lines().last(), Some("result: clean"), "{result}");
+        assert!(result.contains("list started:") && result.contains("list finished:"), "{result}");
+        assert!(result.contains("check started:") && result.contains("check finished:"), "{result}");
+        assert!(result.contains("repos: 1") && result.contains("refs searched:") && result.contains("commits searched:"), "{result}");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        assert!(st.last_gc_check.as_deref().is_some_and(|l| l.starts_with("result: clean") && l.contains("gc-list.txt")), "{:?}", st.last_gc_check);
+        assert!(st.text().contains("gc check: result: clean") && st.text().contains("gc-list.txt"), "{}", st.text());
     }
 
     #[test]
@@ -2450,3 +3205,5 @@
         assert_eq!(r.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [oid.as_str()], "{}", r.text());
         assert!(!has_manifest(&s3, &oid) && !has_chunk(&s3, &oid));
     }
+
+

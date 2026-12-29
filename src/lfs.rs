@@ -45,6 +45,10 @@ pub struct LfsConfig {
     /// How long an unreferenced object stays before a GC pass removes it (mf-1l2.6).
     #[serde(default = "default_gc_grace_days")]
     pub gc_grace_days: u64,
+    /// What a GC pass does (mf-757z): `delete` (the default) removes what no ref reaches; `list`
+    /// only writes the list of what it would remove, deleting nothing.
+    #[serde(default)]
+    pub gc: GcMode,
     /// How large an object may be and still be carried in its manifest, in KiB (mf-1l2.13): one
     /// PUT instead of a chunk PUT and a manifest PUT. 0, the default, keeps every object's chunk,
     /// so deploying a build that reads both forms writes nothing new; turn it on (64 is a sensible
@@ -58,6 +62,47 @@ pub struct LfsConfig {
 
 fn default_gc_grace_days() -> u64 {
     14
+}
+
+/// `[lfs] gc` (mf-757z): what a GC pass does. `delete` is the default, as before; `list` runs the
+/// pass as a listing only, deleting nothing from the store or the records, and writes the list a
+/// deleting pass would remove where an operator can read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GcMode {
+    #[default]
+    Delete,
+    List,
+}
+
+impl GcMode {
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GcMode::Delete => "delete",
+            GcMode::List => "list",
+        }
+    }
+}
+
+/// One pass's kind: what `gc_at` runs. `DryRun` is `mf lfs gc --dry-run` (prints its list and
+/// records nothing); `List` is `[lfs] gc = "list"` (saves the list and records whether it
+/// finished, and deletes nothing); `Delete` is the default, deleting pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassKind {
+    Delete,
+    List,
+    DryRun,
+}
+
+impl PassKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PassKind::Delete => "delete",
+            PassKind::List => "list",
+            PassKind::DryRun => "dry-run",
+        }
+    }
 }
 
 impl LfsConfig {
@@ -109,6 +154,19 @@ pub struct Chunk {
 /// A chunk no manifest names is swept only once the store says it is this old. What keeps a pass off
 /// an upload's chunk is its writer's row (lfs/guard.rs); this is for an mf older than that.
 const CHUNK_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// How many manifests a GC pass reads from the store at once (mf-757z): one after another, 120,000
+/// over a real connection took longer than the server stayed up between deploys. Small and fixed,
+/// so the pass is gentle on the store and its memory stays flat.
+const MANIFEST_READERS: usize = 8;
+
+/// A progress line for a long manifest read every this many manifests (mf-757z).
+const MANIFEST_PROGRESS: usize = 10_000;
+
+/// Where a list-only pass (`[lfs] gc = "list"`) leaves its list, under the data root (mf-757z).
+const GC_LIST_FILE: &str = "lfs/gc-list.txt";
+/// Where the second-way check of that list leaves its result (mf-757z).
+const GC_CHECK_FILE: &str = "lfs/gc-check.txt";
 
 /// An object at most this large carries its bytes in its manifest itself (mf-1l2.13), so it is one
 /// PUT to the store instead of a chunk PUT and a manifest PUT. For the many small files of a
@@ -1056,7 +1114,10 @@ impl Lfs {
             None => crate::store::meta_get(&c, UPLOAD_META)?.and_then(|v| serde_json::from_str(&v).ok()),
         };
         let last_scrub = crate::scrub::stored(&c)?;
-        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)?, uploads, last_scrub })
+        // The second-way gc check result and the list it belongs to, if a list pass has been
+        // checked (mf-757z).
+        let last_gc_check = std::fs::read_to_string(self.gc_check_path()).ok().and_then(|t| gc_check_summary(&t));
+        Ok(Status { cache, store: StoreTotals { objects: store.len() as u64, bytes: store.values().sum() }, last_gc: crate::store::lfs_gc_last(&c)?, last_gc_check, uploads, last_scrub })
     }
 
     /// One GC pass at this machine's clock (mf-1l2.6).
@@ -1066,34 +1127,181 @@ impl Lfs {
 
     /// The pass itself, at `now` so a test can put the grace behind it without waiting. One runs at
     /// a time (the pass lock); uploads and imports go on beside it, and lfs/guard.rs says why it
-    /// deletes nothing of theirs.
+    /// deletes nothing of theirs. With `[lfs] gc = "list"` the scheduled pass is a listing only
+    /// (mf-757z): nothing is deleted and its list is saved under the data root.
     pub fn gc_at(&self, now: chrono::DateTime<chrono::Utc>, dry_run: bool) -> anyhow::Result<GcReport> {
         let now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let kind = if dry_run {
+            PassKind::DryRun
+        } else {
+            match self.cfg.gc {
+                GcMode::Delete => PassKind::Delete,
+                GcMode::List => PassKind::List,
+            }
+        };
         crate::store::with_file_lock(&self.pass_lock(), || {
             // The marks' lock only once nothing is left to wait for: held while an older mf's
             // pass is waited out, it would keep the last pass's marks alive all that while.
             self.with_gc_lock_shared(|| {
-                if dry_run {
-                    self.gc_locked(&now, true)
+                if kind == PassKind::Delete {
+                    crate::store::with_file_lock(&guard::marks_lock(&self.root), || self.gc_locked(&now, kind))
                 } else {
-                    crate::store::with_file_lock(&guard::marks_lock(&self.root), || self.gc_locked(&now, false))
+                    self.gc_locked(&now, kind)
                 }
             })
         })
     }
 
-    fn gc_locked(&self, now: &str, dry_run: bool) -> anyhow::Result<GcReport> {
+    fn gc_locked(&self, now: &str, kind: PassKind) -> anyhow::Result<GcReport> {
         let now_at = parse_time(now)?;
-        let grace = chrono::Duration::days(self.cfg.gc_grace_days as i64);
+        let started = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let deleting = kind == PassKind::Delete;
         let c = crate::store::open(&self.root)?;
-        // The clean-up asks the store once for everything: see `s3::OneTry`.
+        let mut report = GcReport {
+            dry_run: !deleting,
+            list_only: kind == PassKind::List,
+            grace_days: self.cfg.gc_grace_days,
+            objects: vec![],
+            chunks: vec![],
+            claims: vec![],
+        };
+        let began = std::time::Instant::now();
+        eprintln!("mf lfs gc: begin: {} pass at {now}", kind.as_str());
+        // Mark the pass unfinished before it starts: if mf is killed mid-pass (a deploy, say),
+        // status and the saved list must not present it as finished (mf-757z). A dry run records
+        // nothing, as before.
+        if kind != PassKind::DryRun {
+            if kind == PassKind::List {
+                // A new list pass removes the old list (and its check result) first: an older
+                // complete list must not survive a pass that cannot write its own (mf-757z).
+                for p in [self.gc_list_path(), self.gc_check_path()] {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e).with_context(|| format!("removing {}", p.display())),
+                    }
+                }
+                self.record_gc(&c, &report, &started, kind, false, Some("the pass is running or was stopped before it finished"))?;
+                self.write_gc_list(&report, &started, None, Some("the pass is running or was stopped before it finished"))?;
+            } else {
+                self.record_gc(&c, &report, &started, kind, false, Some("the pass is running or was stopped before it finished"))?;
+            }
+        }
+        match self.gc_run(&c, now, now_at, kind, &mut report) {
+            Ok(()) => {
+                let finished = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                if kind == PassKind::List {
+                    let path = self.gc_list_path();
+                    self.write_gc_list(&report, &started, Some(&finished), None)?;
+                    eprintln!("mf lfs gc: list saved to {}", path.display());
+                }
+                if kind != PassKind::DryRun {
+                    self.record_gc(&c, &report, &finished, kind, true, None)?;
+                }
+                eprintln!("mf lfs gc: done: {} in {:.1}s", report.summary(), began.elapsed().as_secs_f64());
+                Ok(report)
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                let finished = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                eprintln!("mf lfs gc: FAILED after {:.1}s: {why}", began.elapsed().as_secs_f64());
+                if kind == PassKind::List {
+                    let _ = self.write_gc_list(&report, &started, Some(&finished), Some(&why));
+                }
+                if kind != PassKind::DryRun {
+                    let _ = self.record_gc(&c, &report, &finished, kind, false, Some(&why));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn gc_list_path(&self) -> PathBuf {
+        self.root.join(GC_LIST_FILE)
+    }
+
+    fn gc_check_path(&self) -> PathBuf {
+        self.root.join(GC_CHECK_FILE)
+    }
+
+    /// The saved list of a `gc = "list"` pass: one line per object, chunk and claim it would remove
+    /// (the same lines `mf lfs gc --dry-run` prints), with a header saying whether the pass
+    /// finished. An unfinished pass leaves `complete: false` and its reason, and is no ground for
+    /// deleting (mf-757z).
+    fn write_gc_list(&self, report: &GcReport, started: &str, finished: Option<&str>, error: Option<&str>) -> anyhow::Result<()> {
+        let complete = finished.is_some() && error.is_none();
+        let mut out = String::new();
+        out.push_str("# mf LFS GC list\n");
+        out.push_str("# mode: list (gc = \"list\"); nothing was deleted\n");
+        out.push_str(&format!("# complete: {complete}\n"));
+        out.push_str(&format!("# started: {started}\n"));
+        if let Some(f) = finished {
+            out.push_str(&format!("# finished: {f}\n"));
+        }
+        out.push_str(&format!("# grace_days: {}\n", report.grace_days));
+        if complete {
+            out.push_str(&format!(
+                "# would remove: {} object(s), {} chunk(s), {} stale claim(s)\n",
+                report.objects.len(),
+                report.chunks.len(),
+                report.claims.len()
+            ));
+        } else if let Some(e) = error {
+            out.push_str(&format!("# reason: {}\n", e.replace('\n', " ")));
+            out.push_str("# This pass did not finish: the list is incomplete and is no ground for deleting.\n");
+        }
+        let items = report.item_lines();
+        if complete && items.is_empty() {
+            out.push_str(&format!("nothing to remove (grace {} day(s))\n", report.grace_days));
+        }
+        for l in items {
+            out.push_str(&l);
+            out.push('\n');
+        }
+        let path = self.gc_list_path();
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let part = path.with_file_name("gc-list.txt.part");
+        let mut f = std::fs::File::create(&part).with_context(|| format!("writing {}", part.display()))?;
+        f.write_all(out.as_bytes()).with_context(|| format!("writing {}", part.display()))?;
+        f.sync_all().with_context(|| format!("syncing {}", part.display()))?;
+        drop(f);
+        std::fs::rename(&part, &path).with_context(|| format!("renaming {} to {}", part.display(), path.display()))?;
+        Ok(())
+    }
+
+    fn record_gc(&self, c: &rusqlite::Connection, report: &GcReport, at: &str, kind: PassKind, complete: bool, error: Option<&str>) -> anyhow::Result<()> {
+        crate::store::lfs_gc_record(
+            c,
+            &crate::store::LfsGc {
+                at: at.to_string(),
+                objects: report.objects.len() as u64,
+                chunks: report.chunks.len() as u64,
+                claims: report.claims.len() as u64,
+                grace_days: self.cfg.gc_grace_days,
+                complete,
+                error: error.map(str::to_string),
+                list_only: kind == PassKind::List,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The pass's work, with the report filled in as it goes so a failure knows what it had found.
+    fn gc_run(&self, c: &rusqlite::Connection, now: &str, now_at: chrono::DateTime<chrono::Utc>, kind: PassKind, report: &mut GcReport) -> anyhow::Result<()> {
+        let deleting = kind == PassKind::Delete;
+        let grace = chrono::Duration::days(self.cfg.gc_grace_days as i64);
+        // The DELETEs go once, under one limit: see `s3::OneTry`. Reads and listings below use the
+        // client's retries (mf-757z).
         let store = self.s3.once();
         // First: what writers register from here on, this pass leaves.
-        let mut pass = guard::Pass::start(&c, now_at, dry_run)?;
-        if !dry_run {
-            pass.prune(&c)?;
+        let mut pass = guard::Pass::start(c, now_at, !deleting)?;
+        if deleting {
+            pass.prune(c)?;
         }
-        let rows = crate::store::lfs_objects(&c)?;
+        let t = std::time::Instant::now();
+        let rows = crate::store::lfs_objects(c)?;
         let repos = self.repo_dirs()?;
         let names: HashSet<String> = repos.iter().map(|(n, _)| n.clone()).collect();
         let mut reachable: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
@@ -1108,7 +1316,6 @@ impl Lfs {
         // held marks it seen, outside this lock, as a push of it is coming (mf-1l2.6).
         let judged: HashMap<String, Vec<(String, String, Option<String>)>> =
             by_oid.iter().map(|(oid, rs)| (oid.clone(), rs.iter().map(|r| (r.repo.clone(), r.added.clone(), r.seen.clone())).collect())).collect();
-        let mut report = GcReport { dry_run, grace_days: self.cfg.gc_grace_days, objects: vec![], chunks: vec![], claims: vec![] };
         let mut seen: Vec<String> = vec![];
         for (oid, holders) in by_oid {
             // A bad oid cannot name a cache path or a manifest: stop before any deletion, rather
@@ -1158,86 +1365,114 @@ impl Lfs {
             };
             report.objects.push(GcObject { oid: oid.clone(), size: holders[0].size, repos: held_by, why, cached: self.cache_path(&oid).exists() });
         }
+        eprintln!(
+            "mf lfs gc: judge: {} object(s) and {} stale claim(s) to remove in {:.1}s",
+            report.objects.len(),
+            report.claims.len(),
+            t.elapsed().as_secs_f64()
+        );
         // Its record goes first, in the transaction of a last look at it: if a batch or upload
         // marked it seen since it was judged (a push of it is on its way), or a writer's row
         // protects it, it stays this pass, record and manifest both. Once the record is gone a
         // batch finds the object not held and has it uploaded again. A crash after this leaves a
         // manifest no record names: kept, never an object a ref needs and the store lost
         // (mf-1l2.6).
-        if !dry_run {
-            gc_writes(&c, &seen, |oid| crate::store::lfs_touch_forward(&c, oid, now))?;
-            let mut dropped: HashSet<(String, String)> = HashSet::new();
-            #[cfg(test)]
-            tests::in_pass(tests::Step::DroppingClaims);
-            gc_writes(&c, &report.claims, |g| {
-                // A repo of that name may have been made since the pass looked, and have claimed
-                // the object for itself.
-                if !self.root.join("repos").join(format!("{}.git", g.repo)).is_dir() {
-                    crate::store::lfs_forget_claim(&c, &g.repo, &g.oid)?;
-                    dropped.insert((g.repo.clone(), g.oid.clone()));
-                }
-                Ok(())
-            })?;
-            report.claims.retain(|g| dropped.contains(&(g.repo.clone(), g.oid.clone())));
+        if kind != PassKind::DryRun {
+            let t = std::time::Instant::now();
+            // A list pass marks referenced objects seen too: the grace a later delete pass relies
+            // on must not be lost while listing (mf-757z).
+            gc_writes(c, &seen, |oid| crate::store::lfs_touch_forward(c, oid, now))?;
+            if deleting {
+                let mut dropped: HashSet<(String, String)> = HashSet::new();
+                #[cfg(test)]
+                tests::in_pass(tests::Step::DroppingClaims);
+                gc_writes(c, &report.claims, |g| {
+                    // A repo of that name may have been made since the pass looked, and have
+                    // claimed the object for itself.
+                    if !self.root.join("repos").join(format!("{}.git", g.repo)).is_dir() {
+                        crate::store::lfs_forget_claim(c, &g.repo, &g.oid)?;
+                        dropped.insert((g.repo.clone(), g.oid.clone()));
+                    }
+                    Ok(())
+                })?;
+                report.claims.retain(|g| dropped.contains(&(g.repo.clone(), g.oid.clone())));
+            }
+            eprintln!("mf lfs gc: marks: {} seen object(s), {} claim(s) dropped in {:.1}s", seen.len(), if deleting { report.claims.len() } else { 0 }, t.elapsed().as_secs_f64());
         }
         #[cfg(test)]
         tests::after_judging(&self.root);
-        if dry_run {
+        if !deleting {
+            let objects = std::mem::take(&mut report.objects);
             let mut unprotected = vec![];
-            for o in report.objects {
-                if !pass.protects(&c, &o.oid)? {
+            for o in objects {
+                if !pass.protects(c, &o.oid)? {
                     unprotected.push(o);
                 }
             }
             report.objects = unprotected;
         } else {
+            let t = std::time::Instant::now();
             let mut forgotten: HashSet<String> = HashSet::new();
-            gc_writes(&c, &report.objects, |o| {
+            gc_writes(c, &report.objects, |o| {
                 let want = judged.get(&o.oid).cloned().unwrap_or_default();
-                if !pass.protects(&c, &o.oid)? && crate::store::lfs_forget_unchanged_within(&c, &o.oid, &want)? {
+                if !pass.protects(c, &o.oid)? && crate::store::lfs_forget_unchanged_within(c, &o.oid, &want)? {
                     forgotten.insert(o.oid.clone());
                 }
                 Ok(())
             })?;
             report.objects.retain(|o| forgotten.contains(&o.oid));
+            eprintln!("mf lfs gc: records: {} dropped in {:.1}s", report.objects.len(), t.elapsed().as_secs_f64());
         }
         // Manifests first. If this stops part way, no manifest can name a chunk that has gone;
         // the chunks it named are simply unreferenced, and every pass removes those below.
-        if !dry_run {
+        if deleting {
+            let t = std::time::Instant::now();
             let mut deleted: HashSet<String> = HashSet::new();
             for o in &report.objects {
                 let key = self.s3.key(&format!("lfs/manifests/{}", o.oid));
-                if pass.delete(&c, &o.oid, &key, &store).with_context(|| format!("deleting the manifest of {} from the store", o.oid))? {
+                if pass.delete(c, &o.oid, &key, &store).with_context(|| format!("deleting the manifest of {} from the store", o.oid))? {
                     deleted.insert(o.oid.clone());
                 }
             }
-            pass.finish(&c)?;
+            pass.finish(c)?;
             report.objects.retain(|o| deleted.contains(&o.oid));
+            eprintln!("mf lfs gc: delete manifests: {} deleted in {:.1}s", report.objects.len(), t.elapsed().as_secs_f64());
         }
         let doomed: BTreeSet<String> = report.objects.iter().map(|o| o.oid.clone()).collect();
         #[cfg(test)]
         tests::in_pass(tests::Step::ReadingManifests);
-        let manifest_keys = store.list(&store.key("lfs/manifests/"))?;
-        let mut manifests = BTreeMap::new();
-        for key in manifest_keys {
-            manifests.insert(key.clone(), self.read_manifest_by(&key, |key, dest| store.get_file(key, dest))?);
-        }
+        let t = std::time::Instant::now();
+        let manifest_keys = self.s3.list(&self.s3.key("lfs/manifests/"))?;
+        eprintln!("mf lfs gc: list manifests: {} key(s) in {:.1}s", manifest_keys.len(), t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
         let mut named: HashMap<String, usize> = HashMap::new();
-        for (key, manifest) in &manifests {
+        let mut references = 0u64;
+        let read = self.read_manifests_each("read manifests", &manifest_keys, |key, manifest| {
             let oid = key.rsplit('/').next().unwrap_or(key);
-            // A dry run leaves the doomed manifests in the store, so leave their chunks out of
-            // the count as if their deletes had happened.
-            if dry_run && doomed.contains(oid) {
-                continue;
+            // A dry run or a list leaves the doomed manifests in the store, so leave their chunks
+            // out of the count as if their deletes had happened.
+            if !deleting && doomed.contains(oid) {
+                return;
             }
             for chunk in &manifest.chunks {
                 *named.entry(chunk.hash.clone()).or_default() += 1;
+                references += 1;
             }
-        }
-        for obj in store.objects(&store.key("lfs/chunks/"))? {
-            let key = obj.key;
-            let hash = key.rsplit('/').next().unwrap_or(&key).to_string();
-            if named.contains_key(&hash) {
+        })?;
+        eprintln!(
+            "mf lfs gc: read manifests: {} manifest(s), {} chunk reference(s), {} named chunk(s) in {:.1}s",
+            read,
+            references,
+            named.len(),
+            t.elapsed().as_secs_f64()
+        );
+        let t = std::time::Instant::now();
+        let chunk_objects = self.s3.objects(&self.s3.key("lfs/chunks/"))?;
+        let mut unnamed = 0u64;
+        for obj in &chunk_objects {
+            let key = &obj.key;
+            let hash = key.rsplit('/').next().unwrap_or(key);
+            if named.contains_key(hash) {
                 continue;
             }
             // A young chunk may be one whose manifest is on its way, from an mf that registers
@@ -1246,50 +1481,109 @@ impl Lfs {
                 && now_at.signed_duration_since(at) < chrono::Duration::from_std(CHUNK_SWEEP_AGE).unwrap() {
                     continue;
                 }
-            let go = if dry_run {
-                !pass.protects(&c, &hash)? && (doomed.contains(&hash) || crate::store::lfs_holders(&c, &hash)? == 0)
+            unnamed += 1;
+            let go = if !deleting {
+                !pass.protects(c, hash)? && (doomed.contains(hash) || crate::store::lfs_holders(c, hash)? == 0)
             } else {
-                pass.delete(&c, &hash, &key, &store).with_context(|| format!("deleting chunk {hash} from the store"))?
+                pass.delete(c, hash, key, &store).with_context(|| format!("deleting chunk {hash} from the store"))?
             };
             if go {
-                report.chunks.push(GcChunk { hash, why: "no remaining manifest names it".into() });
+                report.chunks.push(GcChunk { hash: hash.to_string(), why: "no remaining manifest names it".into() });
             }
         }
-        if !dry_run {
-            pass.finish(&c)?;
+        if deleting {
+            pass.finish(c)?;
         }
+        eprintln!(
+            "mf lfs gc: chunks: {} listed, {} unnamed, {} to remove in {:.1}s",
+            chunk_objects.len(),
+            unnamed,
+            report.chunks.len(),
+            t.elapsed().as_secs_f64()
+        );
         // The cache follows the store, and the claim goes only after the manifest is really gone.
-        for o in &report.objects {
-            if dry_run {
-                continue;
+        if deleting {
+            let t = std::time::Instant::now();
+            let mut removed = 0usize;
+            for o in &report.objects {
+                match std::fs::remove_file(self.cache_path(&o.oid)) {
+                    Ok(()) => {
+                        removed += 1;
+                        // The kept size no longer holds: the next put measures the cache again.
+                        if let Some(m) = CACHE_BYTES.lock().unwrap().as_mut() {
+                            m.remove(&self.cache_dir());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).with_context(|| format!("removing {} from the cache", o.oid)),
+                }
             }
-            match std::fs::remove_file(self.cache_path(&o.oid)) {
-                Ok(()) => {
-                    // The kept size no longer holds: the next put measures the cache again.
-                    if let Some(m) = CACHE_BYTES.lock().unwrap().as_mut() {
-                        m.remove(&self.cache_dir());
+            eprintln!("mf lfs gc: cache: {} copy(ies) removed in {:.1}s", removed, t.elapsed().as_secs_f64());
+        }
+        Ok(())
+    }
+
+    /// Read every key with a fixed pool of [`MANIFEST_READERS`] threads, each read retried by the
+    /// S3 client (mf-757z: a read that passes for a connection, 408, 429 or 5xx is tried again;
+    /// one that fails for good stops the rest and is returned with its key). `each` runs on this
+    /// thread as each manifest arrives. Returns how many were read.
+    fn read_manifests_each(&self, phase: &str, keys: &[String], mut each: impl FnMut(&str, &Manifest)) -> anyhow::Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let workers = MANIFEST_READERS.min(keys.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, String, anyhow::Result<Manifest>)>(workers * 2);
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| -> anyhow::Result<usize> {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let (next, stop) = (&next, &stop);
+                scope.spawn(move || {
+                    loop {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= keys.len() {
+                            break;
+                        }
+                        let key = &keys[i];
+                        let r = self.read_manifest(key);
+                        if r.is_err() {
+                            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if tx.send((i, key.clone(), r)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            let mut failed: Option<(usize, String, anyhow::Error)> = None;
+            let mut done = 0usize;
+            for (i, key, r) in rx {
+                match r {
+                    Ok(m) => {
+                        done += 1;
+                        if done.is_multiple_of(MANIFEST_PROGRESS) {
+                            eprintln!("mf lfs gc: {phase}: {done}/{} in {:.1}s", keys.len(), started.elapsed().as_secs_f64());
+                        }
+                        each(&key, &m);
+                    }
+                    Err(e) => {
+                        if failed.as_ref().is_none_or(|(j, _, _)| i < *j) {
+                            failed = Some((i, key, e));
+                        }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("removing {} from the cache", o.oid)),
             }
-        }
-        // What this pass removed is status's to report (mf-1l2.5), and only now is it known: a
-        // record changed while the pass judged it kept its object, so it was not removed. A dry
-        // run removed nothing and records nothing, leaving the last real pass as the one to show.
-        if !dry_run {
-            crate::store::lfs_gc_record(
-                &c,
-                &crate::store::LfsGc {
-                    at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    objects: report.objects.len() as u64,
-                    chunks: report.chunks.len() as u64,
-                    claims: report.claims.len() as u64,
-                    grace_days: self.cfg.gc_grace_days,
-                },
-            )?;
-        }
-        Ok(report)
+            match failed {
+                Some((_, _, e)) => Err(e),
+                None => Ok(done),
+            }
+        })
     }
 
     /// The bare repos under this data root, in name order: the only ones that can still hold a
@@ -1305,6 +1599,34 @@ impl Lfs {
             let p = e.path();
             let Some(name) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")) else { continue };
             if !name.starts_with('.') && p.is_dir() {
+                out.push((name.to_string(), p));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// The check's own listing of repos/ (mf-757z): unlike repo_dirs, an entry it cannot read
+    /// is an error, because a repo it skips would look clean while its objects are listed for
+    /// deletion.
+    fn check_repo_dirs(&self) -> anyhow::Result<Vec<(String, PathBuf)>> {
+        let dir = self.root.join("repos");
+        let mut out = vec![];
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(anyhow::Error::from(e)).with_context(|| format!("listing {}", dir.display())),
+        };
+        for e in rd {
+            let e = e.with_context(|| format!("listing {}", dir.display()))?;
+            let p = e.path();
+            let file_name = e.file_name();
+            let Some(name) = file_name.to_str().and_then(|n| n.strip_suffix(".git")) else { continue };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let md = std::fs::metadata(&p).with_context(|| format!("reading {}", p.display()))?;
+            if md.is_dir() {
                 out.push((name.to_string(), p));
             }
         }
@@ -1573,10 +1895,13 @@ fn origin_of(u: &str) -> String {
     }
 }
 
-/// What one GC pass removed, or would remove with `--dry-run` (mf-1l2.6).
+/// What one GC pass removed, or would remove with `--dry-run` or `gc = "list"` (mf-1l2.6,
+/// mf-757z).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct GcReport {
     pub dry_run: bool,
+    /// Whether this was a list-only pass (`[lfs] gc = "list"`); `dry_run` is true for it too.
+    pub list_only: bool,
     pub grace_days: u64,
     pub objects: Vec<GcObject>,
     pub chunks: Vec<GcChunk>,
@@ -1606,20 +1931,24 @@ pub struct GcClaim {
 }
 
 impl GcReport {
-    /// A short line for a log: what this pass did, or would do.
-    pub fn summary(&self) -> String {
-        format!(
-            "{} {} object(s), {} chunk(s), {} stale claim(s), grace {} day(s)",
-            if self.dry_run { "would remove" } else { "removed" },
-            self.objects.len(),
-            self.chunks.len(),
-            self.claims.len(),
-            self.grace_days
-        )
+    fn counts(&self) -> String {
+        format!("{} object(s), {} chunk(s), {} stale claim(s)", self.objects.len(), self.chunks.len(), self.claims.len())
     }
 
-    /// What would go and why, one line each, for `mf lfs gc` and `--dry-run`.
-    pub fn text(&self) -> String {
+    /// A short line for a log: what this pass did, or would do.
+    pub fn summary(&self) -> String {
+        let what = if !self.dry_run {
+            "removed"
+        } else if self.list_only {
+            "list only: would remove"
+        } else {
+            "would remove"
+        };
+        format!("{what} {}, grace {} day(s)", self.counts(), self.grace_days)
+    }
+
+    /// One line each for the objects, chunks and claims that would go (or did).
+    fn item_lines(&self) -> Vec<String> {
         let mut lines = vec![];
         for c in &self.claims {
             lines.push(format!("{} claim {} -> {} ({})", if self.dry_run { "would drop" } else { "dropped" }, c.repo, c.oid, c.why));
@@ -1631,11 +1960,25 @@ impl GcReport {
         for ch in &self.chunks {
             lines.push(format!("{} chunk {} ({})", if self.dry_run { "would delete" } else { "deleted" }, ch.hash, ch.why));
         }
+        lines
+    }
+
+    /// What would go and why, one line each, for `mf lfs gc` and `--dry-run`.
+    pub fn text(&self) -> String {
+        let mut lines = self.item_lines();
         if lines.is_empty() {
-            format!("nothing to remove (grace {} day(s))", self.grace_days)
+            let mut s = format!("nothing to remove (grace {} day(s))", self.grace_days);
+            if self.list_only {
+                s.push_str("\nlist only: nothing was deleted");
+            }
+            s
         } else {
             if self.dry_run {
-                lines.push(format!("dry run: nothing was deleted; {}", self.summary()));
+                if self.list_only {
+                    lines.push(format!("list only: nothing was deleted; would remove {} (grace {} day(s))", self.counts(), self.grace_days));
+                } else {
+                    lines.push(format!("dry run: nothing was deleted; {}", self.summary()));
+                }
             }
             lines.join("\n")
         }
@@ -1653,6 +1996,505 @@ pub fn gc_pass(root: &crate::config::Root, dry_run: bool) -> anyhow::Result<Opti
     Ok(Some(lfs.gc(dry_run)?))
 }
 
+/// The last line of a gc-check result and the list it belongs to, for `mf lfs status`.
+fn gc_check_summary(text: &str) -> Option<String> {
+    let result = text.lines().rev().find(|l| !l.trim().is_empty())?;
+    let field = |name: &str| text.lines().find_map(|l| l.strip_prefix(name).map(str::trim)).unwrap_or("(none)");
+    let list = field("list: ");
+    let list_started = field("list started: ");
+    let list_finished = field("list finished: ");
+    Some(format!("{result} (list {list}, started {list_started}, finished {list_finished})"))
+}
+
+/// What `mf lfs gc-check` found (mf-757z): the saved list compared with every repository's refs
+/// and all their history, by a second way (git only, independent of the pass's rev-list/cat-file
+/// scan), and with the chunks named by the manifests of those referenced objects.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GcCheck {
+    pub list: String,
+    pub list_started: Option<String>,
+    pub list_finished: Option<String>,
+    pub started: String,
+    pub finished: String,
+    pub repos: usize,
+    pub refs: usize,
+    pub commits: usize,
+    pub referenced_objects: usize,
+    pub manifests_read: usize,
+    pub missing_manifests: Vec<String>,
+    pub object_overlap: Vec<String>,
+    pub chunk_overlap: Vec<String>,
+    /// Why this check is not clean besides an overlap or missing manifest (no repo, a malformed
+    /// or incomplete list, a failed git or store call).
+    pub problems: Vec<String>,
+}
+
+impl GcCheck {
+    pub fn clean(&self) -> bool {
+        self.problems.is_empty() && self.repos > 0 && self.missing_manifests.is_empty() && self.object_overlap.is_empty() && self.chunk_overlap.is_empty()
+    }
+
+    pub fn result_line(&self) -> String {
+        if self.clean() {
+            return "result: clean".into();
+        }
+        let mut why = self.problems.clone();
+        if !self.missing_manifests.is_empty() {
+            why.push(format!("no manifest for referenced object(s): {}", self.missing_manifests.join(", ")));
+        }
+        if !self.object_overlap.is_empty() {
+            why.push(format!("listed object(s) named by refs: {}", self.object_overlap.join(", ")));
+        }
+        if !self.chunk_overlap.is_empty() {
+            why.push(format!("listed chunk(s) named by refs or manifests: {}", self.chunk_overlap.join(", ")));
+        }
+        if why.is_empty() {
+            why.push("not clean".into());
+        }
+        format!("result: NOT clean: {}", why.join("; "))
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# mf LFS GC check\n");
+        out.push_str(&format!("list: {}\n", self.list));
+        out.push_str(&format!("list started: {}\n", self.list_started.as_deref().unwrap_or("(none)")));
+        out.push_str(&format!("list finished: {}\n", self.list_finished.as_deref().unwrap_or("(none)")));
+        out.push_str(&format!("check started: {}\n", self.started));
+        out.push_str(&format!("check finished: {}\n", self.finished));
+        out.push_str(&format!("repos: {}\n", self.repos));
+        out.push_str(&format!("refs searched: {}\n", self.refs));
+        out.push_str(&format!("commits searched: {}\n", self.commits));
+        out.push_str(&format!("objects found: {}\n", self.referenced_objects));
+        out.push_str(&format!("manifests read: {}\n", self.manifests_read));
+        out.push_str(&format!("referenced objects without a manifest: {}\n", self.missing_manifests.len()));
+        for oid in &self.missing_manifests {
+            out.push_str(&format!("missing manifest: {oid}\n"));
+        }
+        out.push_str(&format!("overlap: {} object(s), {} chunk(s)\n", self.object_overlap.len(), self.chunk_overlap.len()));
+        for oid in &self.object_overlap {
+            out.push_str(&format!("overlap object: {oid}\n"));
+        }
+        for h in &self.chunk_overlap {
+            out.push_str(&format!("overlap chunk: {h}\n"));
+        }
+        for p in &self.problems {
+            out.push_str(&format!("problem: {p}\n"));
+        }
+        out.push_str(&format!("{}\n", self.result_line()));
+        out
+    }
+}
+
+/// `mf lfs gc-check`: check the list a `[lfs] gc = "list"` pass saved against every repo's refs
+/// and the manifests they name (mf-757z). Refuses a saved list that is missing, incomplete or
+/// does not match its own counts. Writes the full result beside the list, `lfs/gc-check.txt`.
+pub fn gc_check(root: &crate::config::Root) -> anyhow::Result<GcCheck> {
+    let lfs = Lfs::for_root(root).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("mf.toml has no [lfs]"))?;
+    Ok(lfs.gc_check())
+}
+
+/// Parse the saved list and its own counts. A complete list must have started/finished times, a
+/// `would remove` count line, only known non-comment lines, and parsed counts equal to the header
+/// (mf-757z). Returns whether the list is structurally complete, and fills report/list sets.
+fn parse_gc_list(path: &Path, text: &str, report: &mut GcCheck, listed_objects: &mut BTreeSet<String>, listed_chunks: &mut BTreeSet<String>) -> bool {
+    let mut complete = false;
+    let mut seen_complete = false;
+    let mut reason = String::new();
+    let mut header_counts: Option<(usize, usize, usize)> = None;
+    let (mut object_n, mut chunk_n, mut claim_n, mut nothing_n) = (0usize, 0usize, 0usize, 0usize);
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if let Some(v) = line.strip_prefix("# complete: ") {
+            complete = v.trim() == "true";
+            seen_complete = true;
+        } else if let Some(v) = line.strip_prefix("# started: ") {
+            report.list_started = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("# finished: ") {
+            report.list_finished = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("# reason: ") {
+            reason = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("# would remove: ") {
+            let parts: Vec<&str> = v.split(", ").collect();
+            let count = |p: &str, suffix: &str| p.strip_suffix(suffix).and_then(|n| n.parse::<usize>().ok());
+            let parsed = if parts.len() == 3 { count(parts[0], " object(s)").zip(count(parts[1], " chunk(s)")).zip(count(parts[2], " stale claim(s)")).map(|((a, b), c)| (a, b, c)) } else { None };
+            match parsed {
+                Some(c) => header_counts = Some(c),
+                None => report.problems.push(format!("line {}: bad # would remove counts: {line}", i + 1)),
+            }
+        } else if line.starts_with('#') {
+            // Other header comments are fine.
+        } else if line.trim().is_empty() {
+            report.problems.push(format!("line {}: empty line", i + 1));
+        } else if let Some(rest) = line.strip_prefix("would delete object ") {
+            object_n += 1;
+            let oid = rest.split_whitespace().next().unwrap_or("");
+            if valid_oid(oid) {
+                listed_objects.insert(oid.to_string());
+            } else {
+                report.problems.push(format!("line {}: bad object line: {line}", i + 1));
+            }
+        } else if let Some(rest) = line.strip_prefix("would delete chunk ") {
+            chunk_n += 1;
+            let h = rest.split_whitespace().next().unwrap_or("");
+            if valid_oid(h) {
+                listed_chunks.insert(h.to_string());
+            } else {
+                report.problems.push(format!("line {}: bad chunk line: {line}", i + 1));
+            }
+        } else if let Some(rest) = line.strip_prefix("would drop claim ") {
+            claim_n += 1;
+            if !rest.contains(" -> ") {
+                report.problems.push(format!("line {}: bad claim line: {line}", i + 1));
+            }
+        } else if line.starts_with("nothing to remove (grace ") && line.ends_with(')') {
+            nothing_n += 1;
+        } else {
+            report.problems.push(format!("line {}: unknown line: {line}", i + 1));
+        }
+    }
+    if !seen_complete || !complete {
+        let why = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+        report.problems.push(format!("the saved LFS GC list at {} is incomplete{why}; it is no ground for deleting", path.display()));
+        return false;
+    }
+    if report.list_started.as_deref().is_none_or(str::is_empty) || report.list_finished.as_deref().is_none_or(str::is_empty) {
+        report.problems.push("the saved list has no started or finished time".into());
+    }
+    match header_counts {
+        None => report.problems.push("the saved list has no # would remove counts".into()),
+        Some((o, c, cl)) => {
+            if (object_n, chunk_n, claim_n) != (o, c, cl) {
+                report.problems.push(format!(
+                    "the saved list's items ({object_n} object(s), {chunk_n} chunk(s), {claim_n} stale claim(s)) do not match its header ({o} object(s), {c} chunk(s), {cl} stale claim(s))"
+                ));
+            }
+            if nothing_n > 0 && object_n + chunk_n + claim_n > 0 {
+                report.problems.push("the saved list says both nothing to remove and has items".into());
+            }
+        }
+    }
+    report.problems.is_empty()
+}
+
+/// One repository's refs and the objects named by pointers anywhere in the trees of every commit
+/// they reach, by a second way: git for-each-ref, a commit walk, diff-tree raw changes, and
+/// `git grep` over distinct blobs (never the pass's rev-list --objects/cat-file scan).
+struct RefScan {
+    refs: usize,
+    commits: usize,
+    objects: BTreeSet<String>,
+}
+
+/// The check's own git calls: replacement objects are not applied (a `refs/replace/*` would hide
+/// the replaced commit's content), and stderr on a successful call is an error too (for-each-ref
+/// only warns about a broken ref and exits 0; mf-757z).
+fn check_git_cmd(repo: &Path, args: &[&str]) -> std::process::Command {
+    let mut c = std::process::Command::new("git");
+    c.arg("--git-dir").arg(repo).args(args).env("GIT_NO_REPLACE_OBJECTS", "1");
+    c
+}
+
+fn check_git_result(repo: &Path, args: &[&str], out: std::process::Output) -> anyhow::Result<Vec<u8>> {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim();
+    if !out.status.success() || !err.is_empty() {
+        anyhow::bail!("git {} in {}: {}", args.join(" "), repo.display(), err);
+    }
+    Ok(out.stdout)
+}
+
+fn check_git_out(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let out = check_git_cmd(repo, args).output().with_context(|| format!("running git {} in {}", args.join(" "), repo.display()))?;
+    check_git_result(repo, args, out)
+}
+
+/// Feed git many ids on stdin and collect its output, writing stdin from its own thread while
+/// wait_with_output drains stdout and stderr. The check's `rev-list --stdin`, `diff-tree --stdin`
+/// and `cat-file --batch-check` answer as they read, and the pass's `cat-file --batch-check` and
+/// `cat-file --batch` do too: writing a large input first deadlocks once an output pipe fills
+/// (mf-757z review). `strict` is the check's result handling (its own git command, stderr empty
+/// even on success); the pass keeps its own.
+fn git_fed(repo: &Path, mut cmd: std::process::Command, args: &[&str], input: &str, strict: bool) -> anyhow::Result<Vec<u8>> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("running git {} in {}", args.join(" "), repo.display()))?;
+    let mut stdin = child.stdin.take().context("git's stdin")?;
+    let bytes = input.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+    let out = child.wait_with_output().with_context(|| format!("waiting for git {} in {}", args.join(" "), repo.display()))?;
+    let written = writer.join().map_err(|_| anyhow::anyhow!("writing git {} in {}: writer thread panicked", args.join(" "), repo.display()))?;
+    let result = if strict {
+        check_git_result(repo, args, out)
+    } else if !out.status.success() {
+        Err(anyhow::anyhow!("git {} in {}: {}", args.join(" "), repo.display(), String::from_utf8_lossy(&out.stderr).trim()))
+    } else {
+        Ok(out.stdout)
+    };
+    match (result, written) {
+        (Ok(out), Ok(())) => Ok(out),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e).with_context(|| format!("writing git {} in {}", args.join(" "), repo.display())),
+    }
+}
+
+fn check_git_input(repo: &Path, args: &[&str], input: &str) -> anyhow::Result<Vec<u8>> {
+    git_fed(repo, check_git_cmd(repo, args), args, input, true)
+}
+
+/// How large a blob the check greps: far above any pointer and above the pass's POINTER_MAX,
+/// and bounded so history filled with large plain-git blobs cannot exhaust mf's memory (mf-757z).
+const CHECK_GREP_BLOB_MAX: u64 = 64 * 1024;
+#[cfg(test)]
+const GREP_BATCH: usize = 1;
+#[cfg(not(test))]
+const GREP_BATCH: usize = 4000;
+
+fn scan_repo_refs(repo: &Path) -> anyhow::Result<RefScan> {
+    let refs_out = check_git_out(repo, &["for-each-ref", "--format=%(objecttype) %(objectname) %(refname)"])?;
+    let mut refs = 0usize;
+    let mut commit_roots = BTreeSet::new();
+    let mut tree_oids = BTreeSet::new();
+    let mut blob_oids = BTreeSet::new();
+    for line in String::from_utf8_lossy(&refs_out).lines() {
+        let mut it = line.splitn(3, ' ');
+        let ty = it.next().unwrap_or("");
+        let oid = it.next().unwrap_or("");
+        let name = it.next().unwrap_or("");
+        if oid.is_empty() || name.is_empty() {
+            anyhow::bail!("unexpected for-each-ref line in {}: {line:?}", repo.display());
+        }
+        refs += 1;
+        match ty {
+            "commit" => {
+                commit_roots.insert(oid.to_string());
+            }
+            "tree" => {
+                tree_oids.insert(oid.to_string());
+            }
+            "blob" => {
+                blob_oids.insert(oid.to_string());
+            }
+            "tag" => {
+                // Peel an annotated tag to the object it names (possibly another tag).
+                let peeled = check_git_out(repo, &["rev-parse", "--verify", &format!("{oid}^{{}}")])?;
+                let peeled = String::from_utf8_lossy(&peeled).trim().to_string();
+                let kind = check_git_out(repo, &["cat-file", "-t", &peeled])?;
+                match String::from_utf8_lossy(&kind).trim() {
+                    "commit" => {
+                        commit_roots.insert(peeled);
+                    }
+                    "tree" => {
+                        tree_oids.insert(peeled);
+                    }
+                    "blob" => {
+                        blob_oids.insert(peeled);
+                    }
+                    other => anyhow::bail!("ref {name} in {} peels to unsupported type {other:?}", repo.display()),
+                }
+            }
+            other => anyhow::bail!("ref {name} in {} has unsupported type {other:?}", repo.display()),
+        }
+    }
+    // Every commit every ref reaches (not just its tip).
+    let mut commits = BTreeSet::new();
+    if !commit_roots.is_empty() {
+        let input: String = commit_roots.iter().map(|o| format!("{o}\n")).collect();
+        let out = check_git_input(repo, &["rev-list", "--stdin"], &input)?;
+        for line in String::from_utf8_lossy(&out).lines() {
+            if !line.trim().is_empty() {
+                commits.insert(line.trim().to_string());
+            }
+        }
+    }
+    // Every blob reachable from those commits' trees: diff-tree against each parent with --root
+    // and -m names new and old blobs; an introductory commit shows all of its files.
+    let mut blobs = blob_oids.clone();
+    if !commits.is_empty() {
+        let input: String = commits.iter().map(|o| format!("{o}\n")).collect();
+        let out = check_git_input(repo, &["diff-tree", "--stdin", "--root", "-m", "-r", "--no-renames", "--raw", "--no-abbrev"], &input)?;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let Some(rest) = line.strip_prefix(':') else { continue };
+            let Some((meta, _path)) = rest.split_once('\t') else { continue };
+            let f: Vec<&str> = meta.split_whitespace().collect();
+            if f.len() < 5 {
+                continue;
+            }
+            for (mode, oid) in [(f[0], f[2]), (f[1], f[3])] {
+                if mode == "160000" || oid.bytes().all(|b| b == b'0') {
+                    continue;
+                }
+                blobs.insert(oid.to_string());
+            }
+        }
+    }
+    // Tree refs: every blob in the tree, recursively.
+    for tree in &tree_oids {
+        let out = check_git_out(repo, &["ls-tree", "-r", "-z", tree])?;
+        for entry in out.split(|b| *b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else { continue };
+            let meta = String::from_utf8_lossy(&entry[..tab]);
+            let f: Vec<&str> = meta.split_whitespace().collect();
+            if f.len() >= 3 && f[1] == "blob" {
+                blobs.insert(f[2].to_string());
+            }
+        }
+    }
+    // Size every distinct blob with the check's own cat-file call: a blob it cannot size is a
+    // failed check, and only blobs up to CHECK_GREP_BLOB_MAX are grepped (mf-757z).
+    let blob_list: Vec<String> = blobs.into_iter().collect();
+    let mut sized = Vec::new();
+    if !blob_list.is_empty() {
+        let input: String = blob_list.iter().map(|o| format!("{o}\n")).collect();
+        let out = check_git_input(repo, &["cat-file", "--batch-check"], &input)?;
+        let text = String::from_utf8_lossy(&out);
+        let mut lines = text.lines();
+        for oid in &blob_list {
+            let Some(line) = lines.next() else {
+                anyhow::bail!("git cat-file --batch-check in {} gave no size for blob {oid}", repo.display());
+            };
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let size = if f.len() == 3 && f[0] == oid && f[1] == "blob" {
+                f[2].parse::<u64>().ok()
+            } else {
+                None
+            };
+            let Some(size) = size else {
+                anyhow::bail!("git cat-file --batch-check in {} cannot size blob {oid}: {line}", repo.display());
+            };
+            if size <= CHECK_GREP_BLOB_MAX {
+                sized.push(oid.clone());
+            }
+        }
+        if lines.next().is_some() {
+            anyhow::bail!("git cat-file --batch-check in {} gave more lines than blobs", repo.display());
+        }
+    }
+    // Search each distinct small blob for a pointer's oid line, in batches, with git grep (not
+    // the pass's cat-file batch). Flags keep line numbers, columns and color out of the output
+    // whatever git config says; an unexpected output line is a problem, never nothing.
+    let mut objects = BTreeSet::new();
+    for batch in sized.chunks(GREP_BATCH) {
+        let mut args = vec!["grep", "-a", "-h", "-E", "--color=never", "--no-line-number", "--no-column", "-e", "^oid sha256:[0-9a-fA-F]{64}"];
+        args.extend(batch.iter().map(String::as_str));
+        let out = check_git_cmd(repo, &args).output().with_context(|| format!("running git grep in {}", repo.display()))?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        if !err.is_empty() || (!out.status.success() && out.status.code() != Some(1)) {
+            anyhow::bail!("git grep in {}: {}", repo.display(), err);
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some(h) = line.strip_prefix("oid sha256:") else {
+                anyhow::bail!("git grep in {}: unexpected output line: {line}", repo.display());
+            };
+            let h = h.trim();
+            if !valid_oid(h) {
+                anyhow::bail!("git grep in {}: unexpected output line: {line}", repo.display());
+            }
+            objects.insert(h.to_string());
+        }
+    }
+    Ok(RefScan { refs, commits: commits.len(), objects })
+}
+
+impl Lfs {
+    fn gc_check(&self) -> GcCheck {
+        let path = self.gc_list_path();
+        let started = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut report = GcCheck {
+            list: path.display().to_string(),
+            list_started: None,
+            list_finished: None,
+            started,
+            finished: String::new(),
+            repos: 0,
+            refs: 0,
+            commits: 0,
+            referenced_objects: 0,
+            manifests_read: 0,
+            missing_manifests: vec![],
+            object_overlap: vec![],
+            chunk_overlap: vec![],
+            problems: vec![],
+        };
+        let mut listed_objects = BTreeSet::new();
+        let mut listed_chunks = BTreeSet::new();
+        let valid_list = match std::fs::read_to_string(&path) {
+            Ok(text) => parse_gc_list(&path, &text, &mut report, &mut listed_objects, &mut listed_chunks),
+            Err(e) => {
+                report.problems.push(format!("reading the saved LFS GC list at {}: {e} (run a pass with [lfs] gc = \"list\" first)", path.display()));
+                false
+            }
+        };
+        if valid_list {
+            let scan = (|| -> anyhow::Result<()> {
+                let repos = self.check_repo_dirs()?;
+                report.repos = repos.len();
+                if repos.is_empty() {
+                    report.problems.push(format!("no repository found under {}", self.root.join("repos").display()));
+                    return Ok(());
+                }
+                // List manifests before scanning refs: a manifest that appears later for a
+                // referenced object shows as missing (a false NOT clean), never as clean.
+                let manifest_keys = self.s3.list(&self.s3.key("lfs/manifests/"))?;
+                let mut manifest_by_oid: BTreeMap<String, String> = BTreeMap::new();
+                for key in &manifest_keys {
+                    let oid = key.rsplit('/').next().unwrap_or(key).to_string();
+                    manifest_by_oid.entry(oid).or_insert_with(|| key.clone());
+                }
+                let mut ref_oids = BTreeSet::new();
+                for (_name, dir) in &repos {
+                    let r = scan_repo_refs(dir)?;
+                    report.refs += r.refs;
+                    report.commits += r.commits;
+                    ref_oids.extend(r.objects);
+                }
+                report.referenced_objects = ref_oids.len();
+                for oid in &ref_oids {
+                    if !manifest_by_oid.contains_key(oid) {
+                        report.missing_manifests.push(oid.clone());
+                    }
+                }
+                let keys: Vec<String> = ref_oids.iter().filter_map(|o| manifest_by_oid.get(o).cloned()).collect();
+                let mut named_by_refs: HashSet<String> = HashSet::new();
+                let read = self.read_manifests_each("check manifests", &keys, |_key, manifest| {
+                    for c in &manifest.chunks {
+                        named_by_refs.insert(c.hash.clone());
+                    }
+                })?;
+                report.manifests_read = read;
+                report.object_overlap = listed_objects.intersection(&ref_oids).cloned().collect();
+                report.chunk_overlap = listed_chunks.iter().filter(|h| named_by_refs.contains(*h) || ref_oids.contains(*h)).cloned().collect();
+                Ok(())
+            })();
+            if let Err(e) = scan {
+                report.problems.push(format!("{e:#}"));
+            }
+        }
+        report.finished = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let check_path = self.gc_check_path();
+        let write = (|| -> anyhow::Result<()> {
+            if let Some(d) = check_path.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let part = check_path.with_file_name("gc-check.txt.part");
+            let mut f = std::fs::File::create(&part)?;
+            f.write_all(report.text().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&part, &check_path)?;
+            Ok(())
+        })();
+        if let Err(e) = write {
+            report.problems.push(format!("writing {}: {e:#}", check_path.display()));
+        }
+        report
+    }
+}
+
 /// What `mf lfs status` says (mf-1l2.5): the cache against its cap, the store's totals from mf.db,
 /// the last GC pass, and the upload summary (mf-1l2.10).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -1660,6 +2502,8 @@ pub struct Status {
     pub cache: CacheUse,
     pub store: StoreTotals,
     pub last_gc: Option<crate::store::LfsGc>,
+    /// The last line of `lfs/gc-check.txt` (the second-way check's result), when one has run.
+    pub last_gc_check: Option<String>,
     /// The last uploads' step times: this process's window, or the last summary another process
     /// (the server) announced. None until an upload has been measured.
     pub uploads: Option<UploadSummary>,
@@ -1706,7 +2550,21 @@ impl Status {
         out.push_str(&format!("store: {} object(s), {}\n", self.store.objects, size(self.store.bytes)));
         match &self.last_gc {
             None => out.push_str("last gc: never\n"),
+            Some(g) if !g.complete => out.push_str(&format!(
+                "last gc: {} (grace {} day(s)): did not finish: {}\n",
+                g.at,
+                g.grace_days,
+                g.error.as_deref().unwrap_or("no reason recorded")
+            )),
+            Some(g) if g.list_only => out.push_str(&format!(
+                "last gc: {} (grace {} day(s)): list only: would remove {} object(s), {} chunk(s), {} stale claim(s)\n",
+                g.at, g.grace_days, g.objects, g.chunks, g.claims
+            )),
             Some(g) => out.push_str(&format!("last gc: {} (grace {} day(s)): removed {} object(s), {} chunk(s), {} stale claim(s)\n", g.at, g.grace_days, g.objects, g.chunks, g.claims)),
+        }
+        match &self.last_gc_check {
+            None => out.push_str("gc check: never\n"),
+            Some(l) => out.push_str(&format!("gc check: {l}\n")),
         }
         match &self.uploads {
             None => out.push_str("uploads: none measured yet\n"),
@@ -1781,25 +2639,9 @@ fn parse_time(s: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
 
 /// Run git with many object ids on stdin, collecting its output (one batch process, not one per).
 fn git_with_input(repo: &Path, args: &[&str], input: &str) -> anyhow::Result<Vec<u8>> {
-    use std::process::Stdio;
-    let mut child = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("git {} in {}", args.join(" "), repo.display()))?;
-    let mut stdin = child.stdin.take().context("git's stdin")?;
-    let bytes = input.as_bytes().to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
-    let out = child.wait_with_output()?;
-    let _ = writer.join();
-    if !out.status.success() {
-        anyhow::bail!("git {} in {}: {}", args.join(" "), repo.display(), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(out.stdout)
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("--git-dir").arg(repo).args(args);
+    git_fed(repo, cmd, args, input, false)
 }
 
 /// Copy `r` into `w`, hashing it into both the chunk's hash and the whole object's as it goes.

@@ -123,6 +123,16 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
             None
         }
     };
+    // After a list pass that finished completely, the second-way check runs inside mf serve and
+    // writes its result beside the list; it switches nothing on (mf-757z).
+    if let Some(r) = &lfs
+        && r.list_only
+    {
+        match crate::lfs::gc_check(root) {
+            Ok(c) => eprintln!("mf lfs gc: check: {}", c.result_line()),
+            Err(e) => eprintln!("mf lfs gc: check failed: {e:#}"),
+        }
+    }
     // The one-time archive pass runs with maintenance too (mf-dlf.6): only branches mf's audit
     // already records as merged, and only while they still point at the landed head.
     let archived = match crate::archive::archive_recorded(root) {

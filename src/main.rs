@@ -286,12 +286,23 @@ enum MirrorCmd {
 enum LfsCmd {
     /// Remove unreferenced LFS objects
     ///
-    /// Removes objects no ref reaches after `[lfs] gc_grace_days`; with --dry-run, lists what
-    /// would go.
+    /// Removes objects no ref reaches after `[lfs] gc_grace_days`; with `gc = "list"` in
+    /// `[lfs]` it lists what would go and saves the list, deleting nothing; with --dry-run, lists
+    /// what would go to stdout and records nothing.
     Gc {
         /// List what would go and why; delete nothing.
         #[arg(long)]
         dry_run: bool,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        #[arg(long, env = "MF_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Check the saved GC list against the repositories' refs
+    ///
+    /// Reads the complete list a `[lfs] gc = "list"` pass saved, scans every ref and all history of
+    /// every repo by a second way (git only), and prints the result, writing it to lfs/gc-check.txt.
+    GcCheck {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         #[arg(long, env = "MF_CONFIG")]
@@ -2033,6 +2044,21 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!("{}", report.text());
+            }
+        }
+        Cmd::Lfs { cmd: LfsCmd::GcCheck { root, config } } => {
+            let mut root = default_root(root.clone())?;
+            if let Some(c) = config {
+                root.config = c.clone();
+            }
+            let report = lfs::gc_check(&root)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.text());
+            }
+            if !report.clean() {
+                anyhow::bail!("{}; the saved LFS GC list is no ground for deleting", report.result_line());
             }
         }
         Cmd::Lfs { cmd: LfsCmd::Status { root, config } } => {
