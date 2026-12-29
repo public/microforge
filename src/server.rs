@@ -864,6 +864,10 @@ fn only_readable_drain(forge: &Forge, p: &Principal, view: &mut Value) {
         let repos = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_unclaimed_repos_upto(&c, t)).unwrap_or_default();
         view["before_turn"] = json!(repos.iter().filter(|r| may(r)).count());
     }
+    // The warm bases name their repo and job too.
+    let readable = |r: Option<&str>| r.is_some_and(|r| crate::grants::may_read(&forge.root, p, r));
+    view["warm_text"] = json!(crate::ci_prune::warning_of(&forge.root.dir, readable));
+    view["warm_sizes"] = json!(crate::ci_prune::sizes_text_of(&forge.root.dir, readable));
 }
 
 /// `GET /api/ci/drain`'s answer, and `mf ci drain --status --json`: the runs still going, the
@@ -1655,6 +1659,25 @@ mod tests {
         assert_eq!(for_without["waiting"].as_array().unwrap().len(), 0, "{for_without}");
         assert_eq!(for_with["waiting"].as_array().unwrap().len(), 1, "a repo-less job is the whole server's: {for_with}");
         assert_eq!(for_owner["waiting"].as_array().unwrap().len(), 2, "the drain's owner sees all: {for_owner}");
+        // The warm bases' text and sizes name their repo and job: only those it reads.
+        for (path, key) in [("/w", crate::ci_spawn::warm_key("r", "job", "/workspace/target", None, None)), ("/o", crate::ci_spawn::warm_key("elsewhere", "build", "/workspace/target", None, None))] {
+            let rec = format!("microforge: warm: base {path}: 5242880 KiB\n");
+            crate::ci_prune::record_base(&f.forge.root.dir, &[(path.to_string(), key)], &|_| false, &rec).unwrap();
+        }
+        let mut seen = json!({ "turn": null, "before_turn": 0 });
+        only_readable_drain(&f.forge, &without, &mut seen);
+        let (t, s) = (seen["warm_text"].as_str().unwrap().to_string(), seen["warm_sizes"].as_str().unwrap().to_string());
+        assert!(t.contains("elsewhere/build") && !t.contains("/r/"), "{t}");
+        assert!(s.contains("elsewhere") && !s.contains("/r/"), "{s}");
+        let full = json!({ "turn": null, "before_turn": 0, "warm_text": "whole", "warm_sizes": "whole" });
+        let mut all = full.clone();
+        only_readable_drain(&f.forge, &with, &mut all);
+        let (wt, ws) = (all["warm_text"].as_str().unwrap(), all["warm_sizes"].as_str().unwrap());
+        assert!(wt.contains("/r/job") && !wt.contains("elsewhere") && ws.contains("/r/job") && !ws.contains("elsewhere"), "{all}");
+        // The drain's owner reads every repo, whatever its own repo list: its view is the whole one.
+        let mut all = full.clone();
+        only_readable_drain(&f.forge, &limited_owner, &mut all);
+        assert_eq!(all, full, "{all}");
         // The commits before a turn are counted over the repos it reads.
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };

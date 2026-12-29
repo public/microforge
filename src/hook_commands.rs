@@ -288,6 +288,12 @@ fn release_pushed_tag(root: &Path, repo: &str, name: &str, new: &str, user: &str
                 println!("microforge: released {} {}", r["package"].as_str().unwrap_or("?"), r["version"].as_str().unwrap_or("?"));
             }
         }
-        Err(e) => println!("microforge: tag {name} is in, but releasing its build failed: {e:?}"),
+        Err(e) => {
+            let why = match e {
+                crate::base::Error::Refused(v) => v["error"].as_str().unwrap_or("refused").to_string(),
+                e => format!("{e:?}"),
+            };
+            println!("microforge: tag {name} is in, but releasing its build failed: {why}");
+        }
     }
 }

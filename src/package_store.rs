@@ -101,7 +101,11 @@ impl PackageStore for LocalPackageStore {
     }
 
     fn packages(&self, repo: &str) -> Result<Vec<String>> {
-        Ok(self.dirs(&self.repo_dir(repo)))
+        // An error where the list can't be read: an empty one would say no release holds a tag.
+        match std::fs::read_dir(self.repo_dir(repo)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(self.dirs(&self.repo_dir(repo))),
+        }
     }
 
     fn versions(&self, repo: &str, package: &str) -> Result<Vec<VersionInfo>> {

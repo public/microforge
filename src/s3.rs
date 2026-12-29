@@ -176,6 +176,13 @@ impl Client {
         if !(cfg.endpoint.starts_with("https://") || cfg.endpoint.starts_with("http://")) || cfg.endpoint.contains('@') {
             bail!("an s3 endpoint must be http(s)://host[:port], with no user info");
         }
+        // Both go into the Authorization header: one that a header can't hold would make ureq's
+        // error quote the header, signature and all (they never come from here).
+        for (what, v) in [("access_key_id", &cfg.access_key_id), ("region", &cfg.region)] {
+            if v.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
+                bail!("the s3 {what} must be ASCII with no control characters");
+            }
+        }
         // Through the environment's proxy (a wicket box's egress), but never for a store on this
         // machine's loopback, which the proxy can't reach.
         let host = cfg.endpoint.split_once("://").map(|(_, h)| h).unwrap_or_default();
@@ -662,11 +669,15 @@ fn retry_after(v: &str) -> Option<Duration> {
 fn unreachable(t: ureq::Transport) -> Fail {
     use ureq::ErrorKind as K;
     let mut cause = t.kind().to_string();
-    if let Some(m) = t.message() {
-        cause = format!("{cause}: {m}");
-    }
-    if let Some(s) = std::error::Error::source(&t) {
-        cause = format!("{cause}: {s}");
+    // ureq's text for a header it won't send quotes the header, and the Authorization one carries
+    // the signature: none of it is kept.
+    if t.kind() != K::BadHeader {
+        if let Some(m) = t.message() {
+            cause = format!("{cause}: {m}");
+        }
+        if let Some(s) = std::error::Error::source(&t) {
+            cause = format!("{cause}: {s}");
+        }
     }
     let again = match t.kind() {
         K::Dns | K::ConnectionFailed | K::Io | K::BadStatus | K::BadHeader => !cause.contains("invalid peer certificate"),
@@ -833,6 +844,33 @@ mod tests {
         let secret_file = d.join("secret");
         std::fs::write(&secret_file, secret).unwrap();
         Client::new(S3Config { endpoint, bucket: "b".into(), region: "r".into(), prefix: "p/".into(), access_key_id: "k".into(), secret_file, ca_file: None }).unwrap()
+    }
+
+    #[test]
+    fn a_key_id_or_region_a_header_cant_hold_is_refused_and_bad_header_text_keeps_no_signature() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = d.path().join("secret");
+        std::fs::write(&secret, "s3cret").unwrap();
+        let cfg = |key: &str, region: &str| S3Config { endpoint: "https://store.example".into(), bucket: "b".into(), region: region.into(), prefix: "p/".into(), access_key_id: key.into(), secret_file: secret.clone(), ca_file: None };
+        for (key, region, what) in [("k\u{1}", "r", "access_key_id"), ("k", "ré", "region"), ("k\n", "r", "access_key_id")] {
+            let e = Client::new(cfg(key, region)).err().unwrap_or_else(|| panic!("{key:?} {region:?} refused"));
+            assert!(format!("{e:#}").contains(what), "{e:#}");
+        }
+        assert!(Client::new(cfg("k", "r")).is_ok());
+        // ureq's own BadHeader text is dropped, never put in an error (it quotes the header).
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let t = std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let _ = r.respond(tiny_http::Response::from_string("ok"));
+            }
+        });
+        let e = ureq::get(&url).set("authorization", "Credential=abc, Signature=deadbeef\u{1}").call().unwrap_err();
+        let ureq::Error::Transport(tr) = e else { panic!("{e:?}") };
+        assert_eq!(tr.kind(), ureq::ErrorKind::BadHeader, "{tr:?}");
+        let f = unreachable(tr);
+        assert!(!f.cause.contains("Signature") && !f.cause.contains("Credential"), "{:?}", f.cause);
+        drop(t);
     }
 
     /// Bytes this process has read so far, from `/proc/self/io`.

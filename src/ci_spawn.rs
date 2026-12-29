@@ -339,8 +339,11 @@ pub fn job_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
 /// The most a job's $MF_OUT may hold (mf-pvx.1): over either cap, none of it is kept.
 pub const OUT_MAX_BYTES: u64 = 64 << 20;
 pub const OUT_MAX_FILES: usize = 1000;
+pub const OUT_MAX_DIRS: usize = 10_000;
 /// The most of $MF_OUT's tarball: the files' cap, with room for tar's headers.
 pub const OUT_TAR_MAX: u64 = OUT_MAX_BYTES + OUT_MAX_FILES as u64 * 1024 + (1 << 20);
+/// The most a box's `result` upload (fetched crates or files to publish) may be.
+pub const RESULT_MAX_BYTES: u64 = 4 << 30;
 
 /// This server's name in the spool's claims: one per process.
 pub(crate) fn me() -> &'static str {
@@ -677,6 +680,156 @@ pub(crate) fn run_stopped() -> bool {
     run_stop().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// One upload destination of a slot (a fetch box's result, or a job's $MF_OUT), with the one
+/// upload that may write bytes to it at a time. Each upload has a temporary file of its own; a
+/// newer upload replaces an older one (the old temporary's bytes are dropped at once, and the old
+/// handler sees it is no longer current before writing anything more). Once an upload is taken,
+/// later ones don't change the file and still get an ok.
+struct UploadSlot {
+    dest: std::path::PathBuf,
+    state: Mutex<UploadSlotState>,
+}
+
+#[derive(Default)]
+struct UploadSlotState {
+    next_id: u64,
+    active: Option<ActiveUpload>,
+    accepted: bool,
+}
+
+struct ActiveUpload {
+    id: u64,
+    part: std::path::PathBuf,
+    file: File,
+}
+
+fn upload_slot(dest: std::path::PathBuf) -> Arc<UploadSlot> {
+    Arc::new(UploadSlot { dest, state: Mutex::new(UploadSlotState { next_id: 0, active: None, accepted: false }) })
+}
+
+enum UploadError {
+    TooBig,
+    Replaced,
+    Io(std::io::Error),
+    Rename(std::io::Error),
+}
+
+impl UploadSlot {
+    fn part_path(&self, id: u64) -> std::path::PathBuf {
+        let name = self.dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "upload".into());
+        self.dest.with_file_name(format!("{name}.part.{}.{id}", std::process::id()))
+    }
+}
+
+/// Takes one upload into `target`: at most `cap` bytes are written, to a temporary of this
+/// upload's own; a newer upload replaces an older one, whose bytes go at once. On a complete
+/// upload the temporary is renamed into place and the slot is accepted: no later upload changes
+/// it, and one arriving after a lost answer reads its body out and is answered ok.
+fn take_upload(target: &UploadSlot, cap: u64, req: &mut crate::http::Request) -> std::result::Result<(), UploadError> {
+    let mut st = target.state.lock().unwrap();
+    if st.accepted {
+        drop(st);
+        let _ = std::io::copy(req.as_reader(), &mut std::io::sink());
+        return Ok(());
+    }
+    let id = st.next_id;
+    st.next_id += 1;
+    let part = target.part_path(id);
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(UploadError::Io)?;
+    if let Some(old) = st.active.take() {
+        let _ = old.file.set_len(0);
+        drop(old.file);
+        remove_file_best_effort(&old.part);
+    }
+    st.active = Some(ActiveUpload { id, part: part.clone(), file });
+    drop(st);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match std::io::Read::read(req.as_reader(), &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                let mut st = target.state.lock().unwrap();
+                if st.active.as_ref().is_some_and(|a| a.id == id) {
+                    let a = st.active.take().unwrap();
+                    drop(a.file);
+                    remove_file_best_effort(&a.part);
+                }
+                drop(st);
+                remove_file_best_effort(&part);
+                return Err(UploadError::Io(e));
+            }
+        };
+        let mut st = target.state.lock().unwrap();
+        if !st.active.as_ref().is_some_and(|a| a.id == id) {
+            drop(st);
+            remove_file_best_effort(&part);
+            return Err(UploadError::Replaced);
+        }
+        if total.saturating_add(n as u64) > cap {
+            let a = st.active.take().unwrap();
+            drop(a.file);
+            remove_file_best_effort(&a.part);
+            drop(st);
+            return Err(UploadError::TooBig);
+        }
+        if let Some(a) = st.active.as_mut()
+            && let Err(e) = a.file.write_all(&buf[..n])
+        {
+            let a = st.active.take().unwrap();
+            drop(a.file);
+            remove_file_best_effort(&a.part);
+            drop(st);
+            remove_file_best_effort(&part);
+            return Err(UploadError::Io(e));
+        }
+        total += n as u64;
+    }
+    let mut st = target.state.lock().unwrap();
+    if !st.active.as_ref().is_some_and(|a| a.id == id) {
+        drop(st);
+        remove_file_best_effort(&part);
+        return Err(UploadError::Replaced);
+    }
+    let a = st.active.take().unwrap();
+    drop(a.file);
+    match std::fs::rename(&a.part, &target.dest) {
+        Ok(()) => {
+            st.accepted = true;
+            Ok(())
+        }
+        Err(e) => {
+            remove_file_best_effort(&a.part);
+            Err(UploadError::Rename(e))
+        }
+    }
+}
+
+fn upload_response(target: &UploadSlot, cap: u64, req: &mut crate::http::Request, out: bool) -> crate::http::Response {
+    match take_upload(target, cap, req) {
+        Ok(()) => {
+            if out {
+                remove_file_best_effort(&target.dest.with_extension("toobig"));
+            }
+            crate::http::Response::from_string("ok\n")
+        }
+        Err(UploadError::TooBig) => {
+            if out {
+                if let Err(e) = File::create(target.dest.with_extension("toobig")) {
+                    eprintln!("mf ci: marking {} too big: {e}", target.dest.display());
+                }
+                crate::http::Response::from_string("too big\n").with_status_code(413)
+            } else {
+                crate::http::Response::from_string(format!("the upload is larger than the {} mf takes\n", limit_text(cap))).with_status_code(413)
+            }
+        }
+        Err(UploadError::Replaced) => crate::http::Response::from_string("a newer upload replaced this one\n").with_status_code(409),
+        Err(UploadError::Io(e)) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
+        Err(UploadError::Rename(e)) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
+    }
+}
+
 /// The current job, as the feed knows it.
 struct Slot {
     /// Which spawn of its box the feed answers (mf-hg1.3): a spawn whose answer named no run, and
@@ -696,9 +849,9 @@ struct Slot {
     /// Whether its box has asked for its payload yet.
     fetched: bool,
     /// Where a box's `result` upload goes (a fetch box's crates), if it may send one.
-    result: Option<Arc<std::path::PathBuf>>,
+    result: Option<Arc<UploadSlot>>,
     /// Where a box's `out` upload (its $MF_OUT, mf-pvx.1) goes, if it may send one.
-    out: Option<Arc<std::path::PathBuf>>,
+    out: Option<Arc<UploadSlot>>,
     /// The node its box ran on (mf-30k): spawn's answer, else the box's run_finished; None when
     /// this wicket names neither (an older one).
     node: Option<String>,
@@ -990,15 +1143,30 @@ impl Feed {
     /// Listens on every interface of the box: a link arrives at the box's own
     /// address, not at its loopback.
     pub fn start(port: u16) -> Result<Feed> {
+        Self::start_with_caps(port, RESULT_MAX_BYTES, OUT_TAR_MAX)
+    }
+
+    /// A feed whose upload caps are small, for tests only: no setting or branch can change them.
+    fn start_with_caps(port: u16, result_max: u64, out_max: u64) -> Result<Feed> {
         let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
         let roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
         let (s, r) = (slots.clone(), roots.clone());
         // A job's log can go quiet for a long while (a long build): its stream may stall that
         // long, where mf's own API allows minutes.
         let t = crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(3600), max_conns: 256, anon_per_ip: crate::http::ANON_PER_IP };
-        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, &r, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
+        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, &r, result_max, out_max, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
         let port = server.addr.port();
         Ok(Feed { port, slots, roots, offered: std::sync::atomic::AtomicBool::new(false) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_result_cap(port: u16, cap: u64) -> Result<Feed> {
+        Self::start_with_caps(port, cap, OUT_TAR_MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_caps(port: u16, result_max: u64, out_max: u64) -> Result<Feed> {
+        Self::start_with_caps(port, result_max, out_max)
     }
 
     /// The process's feed, started on first use.
@@ -1129,8 +1297,8 @@ impl Feed {
                 log: Arc::new(Mutex::new(log)),
                 exit: None,
                 fetched: false,
-                result: result.map(Arc::new),
-                out: out.map(Arc::new),
+                result: result.map(upload_slot),
+                out: out.map(upload_slot),
                 node: None,
                 received: Default::default(),
                 stop: Some(stop),
@@ -1160,6 +1328,17 @@ impl Feed {
                 std::thread::sleep(Duration::from_millis(if cfg!(test) { 20 } else { 1000 }));
             }
         });
+    }
+
+    /// (tests only) A slot with just a result destination, for an upload test.
+    #[cfg(test)]
+    pub(crate) fn test_add_result_slot(&self, secret: &str, dir: &Path, result: std::path::PathBuf) -> Result<()> {
+        let log = Arc::new(Mutex::new(File::create(dir.join(format!("{secret}.log")))?));
+        self.slots.lock().unwrap().insert(
+            secret.into(),
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, exit: None, fetched: false, result: Some(upload_slot(result)), out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+        );
+        Ok(())
     }
 
     /// (tests only) Its next log stream is answered 404, as by a feed that has no slot for the job
@@ -1197,6 +1376,16 @@ fn respond_best_effort(req: crate::http::Request, resp: crate::http::Response) {
     if let Err(e) = req.respond(resp) {
         eprintln!("mf ci: answering a box's feed request: {e}");
     }
+}
+
+/// A byte count in the units a person reads, as the result upload's refusal says it.
+fn limit_text(bytes: u64) -> String {
+    for (unit, size) in [("GiB", 1u64 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+        if bytes >= size && bytes.is_multiple_of(size) {
+            return format!("{} {unit}", bytes / size);
+        }
+    }
+    format!("{bytes} bytes")
 }
 
 /// Removes a scratch or marker file; a leftover one is harmless.
@@ -1446,7 +1635,7 @@ fn http_backend(dir: &std::path::Path, repo: &str, rest: &str, query: &str, conf
     respond_best_effort(req, crate::http::Response::new(code, headers, Box::new(out), None));
 }
 
-fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std::path::PathBuf>>, mut req: crate::http::Request) {
+fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std::path::PathBuf>>, result_max: u64, out_max: u64, mut req: crate::http::Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -1580,23 +1769,7 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
                 respond_best_effort(req, not_found());
                 return;
             };
-            let cap = OUT_TAR_MAX;
-            let part = dest.with_extension("part");
-            let ok = File::create(&part).and_then(|mut f| std::io::copy(&mut std::io::Read::take(req.as_reader(), cap + 1), &mut f));
-            let resp = match ok {
-                Ok(n) if n > cap => {
-                    remove_file_best_effort(&part);
-                    if let Err(e) = File::create(dest.with_extension("toobig")) {
-                        eprintln!("mf ci: marking {} too big: {e}", dest.display());
-                    }
-                    crate::http::Response::from_string("too big\n").with_status_code(413)
-                }
-                Ok(_) => match std::fs::rename(&part, dest.as_path()) {
-                    Ok(()) => crate::http::Response::from_string("ok\n"),
-                    Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
-                },
-                Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
-            };
+            let resp = upload_response(&dest, out_max, &mut req, true);
             respond_best_effort(req, resp);
         }
         "result" => {
@@ -1604,12 +1777,8 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
                 respond_best_effort(req, not_found());
                 return;
             };
-            let part = dest.with_extension("part");
-            let ok = File::create(&part).and_then(|mut f| std::io::copy(req.as_reader(), &mut f)).and_then(|_| std::fs::rename(&part, dest.as_path()));
-            respond_best_effort(req, match ok {
-                Ok(()) => crate::http::Response::from_string("ok\n"),
-                Err(e) => crate::http::Response::from_string(format!("{e}\n")).with_status_code(500),
-            });
+            let resp = upload_response(&dest, result_max, &mut req, false);
+            respond_best_effort(req, resp);
         }
         // Its bootstrap's warm probe (mf-bjog), posted before the job's own commands start and
         // before any of its log: only the first is kept, and none once log bytes have come, so
@@ -2370,7 +2539,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), exit: None, fetched: false, result: result.map(|p| Arc::new(p.to_path_buf())), out: mf_out.map(|p| Arc::new(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), exit: None, fetched: false, result: result.map(|p| upload_slot(p.to_path_buf())), out: mf_out.map(|p| upload_slot(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -5834,8 +6003,8 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
         log: Arc::clone(&log),
         exit: None,
         fetched: b.fetched,
-        result: b.result.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
-        out: b.out.clone().map(|p| Arc::new(std::path::PathBuf::from(p))),
+        result: b.result.clone().map(|p| upload_slot(std::path::PathBuf::from(p))),
+        out: b.out.clone().map(|p| upload_slot(std::path::PathBuf::from(p))),
         node: None,
         received: Default::default(),
         // Its run's stop flag (mf-mwwx): without it a cancelled run's adopted box ran on.

@@ -301,13 +301,24 @@ pub fn cap_for(root: &Path, key: &str) -> Option<u64> {
     Some(by_build.min(copy_budget_kib(slowest_bps(root))))
 }
 
+/// The repo a warm key is of: its second segment after the version prefix.
+pub fn key_repo(key: &str) -> Option<&str> {
+    key.strip_prefix(crate::ci_spawn::WARM_KEY_PREFIX)?.split('/').next().filter(|r| !r.is_empty())
+}
+
 /// The queue page's line on each key's base: its size, the clean build it is measured against, and
 /// what a job box's copy of it takes at the slowest node's speed.
 pub fn sizes_text(root: &Path) -> String {
+    sizes_text_of(root, |_| true)
+}
+
+/// [`sizes_text`] for the keys whose repo `keep` takes (a key with no repo passes None).
+pub fn sizes_text_of(root: &Path, keep: impl Fn(Option<&str>) -> bool) -> String {
     let mib = |k: u64| k / 1024;
     let bps = slowest_bps(root);
     bases(root)
         .iter()
+        .filter(|(k, _)| keep(key_repo(k)))
         .filter_map(|(k, v)| {
             let kib = v.get("kib")?.as_u64()?;
             let from = v.get("baseline").and_then(|b| b.as_u64()).map_or(String::new(), |b| format!(", clean build {} MiB", mib(b)));
@@ -320,9 +331,15 @@ pub fn sizes_text(root: &Path) -> String {
 /// What the queue page warns of: each key's base over [`WARN_KIB`], or whose copy would take more
 /// than the start budget at the slowest node's speed; empty when none is.
 pub fn warning(root: &Path) -> String {
+    warning_of(root, |_| true)
+}
+
+/// [`warning`] for the keys whose repo `keep` takes (a key with no repo passes None).
+pub fn warning_of(root: &Path, keep: impl Fn(Option<&str>) -> bool) -> String {
     let (bps, budget) = (slowest_bps(root), copy_budget_s());
     bases(root)
         .iter()
+        .filter(|(k, _)| keep(key_repo(k)))
         .filter_map(|(k, v)| {
             let kib = v.get("kib")?.as_u64()?;
             let secs = copy_secs(kib, bps);

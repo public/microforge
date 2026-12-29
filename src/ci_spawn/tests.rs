@@ -1175,6 +1175,193 @@
         assert!(got.len() < 16 << 20, "the whole pack was sent: {} bytes", got.len());
     }
 
+    fn feed_slot_with(feed: &Feed, secret: &str, dir: &std::path::Path, result: Option<std::path::PathBuf>, out: Option<std::path::PathBuf>) {
+        let log = Arc::new(Mutex::new(std::fs::File::create(dir.join(format!("{secret}.log"))).unwrap()));
+        feed.slots.lock().unwrap().insert(
+            secret.into(),
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, exit: None, fetched: false, result: result.map(upload_slot), out: out.map(upload_slot), node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+        );
+    }
+
+    fn feed_slot(feed: &Feed, secret: &str, dir: &std::path::Path, result: std::path::PathBuf) {
+        feed_slot_with(feed, secret, dir, Some(result), None);
+    }
+
+    fn put_kind(feed: &Feed, secret: &str, kind: &str, body: &[u8]) -> (u16, String) {
+        let url = format!("http://127.0.0.1:{}/job/{secret}/{kind}", feed.port);
+        match ureq::put(&url).send_bytes(body) {
+            Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(c, r)) => (c, r.into_string().unwrap_or_default()),
+            Err(e) => panic!("PUT {url}: {e}"),
+        }
+    }
+
+    fn put_result(feed: &Feed, secret: &str, body: &[u8]) -> (u16, String) {
+        put_kind(feed, secret, "result", body)
+    }
+
+    /// The files of a destination and its upload temporaries, and their total bytes on disk.
+    fn dest_files(dir: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(name))).collect();
+        v.sort();
+        v
+    }
+
+    fn dest_bytes(dir: &std::path::Path, name: &str) -> u64 {
+        dest_files(dir, name).into_iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    }
+
+    #[test]
+    fn a_result_upload_is_capped_and_leaves_no_part_behind() {
+        // The cap is a test-only value: no setting or branch can reach it.
+        let cap = 1024u64;
+        assert_eq!(limit_text(RESULT_MAX_BYTES), "4 GiB");
+        let feed = Feed::test_with_result_cap(0, cap).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("result.tar");
+        feed_slot(&feed, "res", dir.path(), dest.clone());
+        // At the cap: taken.
+        let full = vec![b'x'; cap as usize];
+        let (code, body) = put_result(&feed, "res", &full);
+        assert_eq!((code, body.as_str()), (200, "ok\n"));
+        assert_eq!(std::fs::read(&dest).unwrap(), full);
+        assert_eq!(dest_files(dir.path(), "result.tar"), vec![dest.clone()], "no temporary is left");
+        // One byte over, on a fresh slot: refused with the limit named, and nothing left on disk.
+        let big = dir.path().join("big.tar");
+        feed_slot(&feed, "big", dir.path(), big.clone());
+        let (code, body) = put_result(&feed, "big", &vec![b'x'; cap as usize + 1]);
+        assert_eq!(code, 413);
+        assert_eq!(body, "the upload is larger than the 1 KiB mf takes\n");
+        assert!(!big.exists() && dest_files(dir.path(), "big.tar").is_empty(), "nothing is left");
+        // A failed rename (the destination is a directory) leaves no temporary either.
+        let bad = dir.path().join("bad.tar");
+        std::fs::create_dir(&bad).unwrap();
+        feed_slot(&feed, "bad", dir.path(), bad.clone());
+        let (code, _) = put_result(&feed, "bad", b"small");
+        assert_eq!(code, 500);
+        assert!(!bad.is_file() && dest_files(dir.path(), "bad.tar").len() == 1, "only the directory remains");
+        // A broken-off upload (the client closes before Content-Length bytes) leaves no temporary.
+        let dest2 = dir.path().join("broken.tar");
+        feed_slot(&feed, "broken", dir.path(), dest2.clone());
+        {
+            use std::io::Write as _;
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", feed.port)).unwrap();
+            write!(s, "PUT /job/broken/result HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n").unwrap();
+            s.write_all(&vec![b'y'; 500]).unwrap();
+            s.flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while dest_files(dir.path(), "broken.tar").iter().all(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == 0)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(dest_files(dir.path(), "broken.tar").iter().any(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0)), "the upload had started");
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dest_files(dir.path(), "broken.tar").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dest_files(dir.path(), "broken.tar").is_empty(), "a broken-off upload leaves no temporary");
+        assert!(!dest2.exists(), "nor a result");
+    }
+
+    #[test]
+    fn an_upload_slot_has_one_upload_at_a_time_for_result_and_out() {
+        let cap = 1024u64;
+        let feed = Feed::test_with_caps(0, cap, cap).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for kind in ["result", "out"] {
+            for i in 0..3 {
+                let secret = format!("{kind}{i}");
+                let name = format!("{kind}{i}.tar");
+                let dest = dir.path().join(&name);
+                if kind == "result" {
+                    feed_slot_with(&feed, &secret, dir.path(), Some(dest.clone()), None);
+                } else {
+                    feed_slot_with(&feed, &secret, dir.path(), None, Some(dest.clone()));
+                }
+                // A sends its headers and stalls.
+                let total = 4 * cap;
+                let mut a = std::net::TcpStream::connect(("127.0.0.1", feed.port)).unwrap();
+                use std::io::Write as _;
+                write!(a, "PUT /job/{secret}/{kind} HTTP/1.1\r\nHost: x\r\nContent-Length: {total}\r\n\r\n").unwrap();
+                a.flush().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while dest_files(dir.path(), &name).is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let old_files = dest_files(dir.path(), &name);
+                assert_eq!(old_files.len(), 1, "{kind} {i}: A's temporary is there");
+                assert_eq!(std::fs::metadata(&old_files[0]).unwrap().len(), 0);
+                // B finishes with its own content.
+                let b_body = vec![b'B'; 256];
+                let (code, body) = put_kind(&feed, &secret, kind, &b_body);
+                assert_eq!((code, body.as_str()), (200, "ok\n"), "{kind} {i}");
+                assert_eq!(std::fs::read(&dest).unwrap(), b_body, "{kind} {i}: B's content is accepted");
+                assert!(dest_bytes(dir.path(), &name) <= cap, "{kind} {i}: at most one upload's bytes on disk: {:?}", dest_files(dir.path(), &name));
+                assert!(dest_files(dir.path(), &name).iter().all(|p| p == &dest), "{kind} {i}: A's temporary is gone: {:?}", dest_files(dir.path(), &name));
+                // A sends the rest; all of it is refused and never touches the disk or B's file.
+                a.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+                let data = vec![b'A'; 512];
+                let mut sent = 0usize;
+                while sent < total as usize {
+                    match a.write(&data[..512.min(total as usize - sent)]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => sent += n,
+                    }
+                }
+                let _ = a.flush();
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(dest_bytes(dir.path(), &name) <= cap, "{kind} {i}: bytes still under one cap: {:?}", dest_files(dir.path(), &name));
+                assert_eq!(std::fs::read(&dest).unwrap(), b_body, "{kind} {i}: B's accepted content is unchanged");
+                assert!(dest_files(dir.path(), &name).iter().all(|p| p == &dest), "{kind} {i}: no temporary is left: {:?}", dest_files(dir.path(), &name));
+                // A retry after a lost ok still gets one, and doesn't change the accepted file.
+                let (code, body) = put_kind(&feed, &secret, kind, &vec![b'C'; 300]);
+                assert_eq!((code, body.as_str()), (200, "ok\n"), "{kind} {i}: retry");
+                assert_eq!(std::fs::read(&dest).unwrap(), b_body, "{kind} {i}: accepted file unchanged");
+                assert!(dest_files(dir.path(), &name).iter().all(|p| p == &dest), "{kind} {i}: no temporary from the retry");
+            }
+        }
+        // Both kinds keep their cap too.
+        let out_big = dir.path().join("outbig.tar");
+        feed_slot_with(&feed, "outbig", dir.path(), None, Some(out_big.clone()));
+        let (code, body) = put_kind(&feed, "outbig", "out", &vec![b'x'; cap as usize + 1]);
+        assert_eq!((code, body.as_str()), (413, "too big\n"));
+        assert!(!out_big.exists() && dest_files(dir.path(), "outbig.tar").is_empty(), "nothing of the over-cap out is left");
+    }
+
+    #[test]
+    fn an_adopted_boxs_result_upload_has_the_same_cap() {
+        let feed = Feed::test_with_result_cap(0, 16).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("fetched.tar");
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let b = crate::store::SpawnBox {
+            secret: "adopted".into(),
+            worker: "old:gone".into(),
+            run_id: "run_adopted".into(),
+            repo: "r".into(),
+            git_ref: "refs/heads/agent/x".into(),
+            sha: "0".repeat(40),
+            run: 1,
+            job: "fetch".into(),
+            log: logs.join("adopted.log").display().to_string(),
+            timeout_s: 60,
+            started: 1,
+            dir: logs.join("adopted-dir").display().to_string(),
+            tarball: None,
+            result: Some(dest.display().to_string()),
+            out: None,
+            job_box: false,
+            name: None,
+            fetched: true,
+        };
+        adopt_slot(&feed, &b, dir.path(), None).unwrap();
+        let (code, body) = put_result(&feed, "adopted", &[b'z'; 17]);
+        assert_eq!(code, 413);
+        assert_eq!(body, "the upload is larger than the 16 bytes mf takes\n");
+        assert!(!dest.exists() && dest_files(dir.path(), "fetched.tar").is_empty());
+    }
+
     #[test]
     fn an_adopted_job_box_keeps_its_origin_and_an_adopted_fetch_box_has_none() {
         // mf-ggmp review: after a restart an adopted job box's checkout still fetches its missing

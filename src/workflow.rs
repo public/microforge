@@ -423,6 +423,20 @@ pub(crate) fn check_publish(p: &Publish) -> Result<Publish> {
     Ok(p.clone())
 }
 
+/// Whether a push of `branch` runs this workflow.
+pub fn push_runs(w: &Workflow, branch: &str) -> bool {
+    match &w.on.push {
+        None => w.on.schedule.is_none() && w.on.merge_queue.is_none(),
+        Some(Push { branches: None }) => true,
+        Some(Push { branches: Some(globs) }) => globs.iter().any(|g| glob_match(g, branch)),
+    }
+}
+
+/// Whether main runs this workflow at all: on a push of it, a schedule, or a merge queue.
+pub fn runs_on_main(w: &Workflow) -> bool {
+    push_runs(w, "main") || w.on.schedule.is_some() || w.on.merge_queue.is_some()
+}
+
 pub fn plan(files: &[(String, String)], branch: &str) -> Result<Vec<PlannedJob>> {
     plan_for(files, branch, Trigger::Push)
 }
@@ -436,11 +450,7 @@ pub fn plan_for(files: &[(String, String)], branch: &str, trigger: Trigger) -> R
         for s in w.on.schedule.iter().flatten() {
             cron_matches(&s.cron, chrono::Utc::now()).with_context(|| format!("{DIR}/{stem}.yml"))?;
         }
-        let on_push = match &w.on.push {
-            None => w.on.schedule.is_none() && w.on.merge_queue.is_none(),
-            Some(Push { branches: None }) => true,
-            Some(Push { branches: Some(globs) }) => globs.iter().any(|g| glob_match(g, branch)),
-        };
+        let on_push = push_runs(&w, branch);
         let triggered = match trigger {
             Trigger::Schedule(stems) => w.on.schedule.is_some() && stems.contains(stem),
             Trigger::Push => on_push,

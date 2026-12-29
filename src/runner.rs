@@ -424,7 +424,12 @@ fn new_claim_id() -> String {
 
 /// Whether a tarball holds any file (an empty $MF_OUT packs to just its `./` entry).
 fn out_has_files(tarball: &Path) -> bool {
-    Command::new("tar").arg("-tf").arg(tarball).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l != "./" && l != "."))
+    // A plain tar only, and tar given no PATH: a box's file can't make it start a decompressor.
+    if !crate::ci::is_plain_tar(tarball).unwrap_or(false) {
+        return false;
+    }
+    let tar = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("tar")).find(|t| t.is_file())).unwrap_or_else(|| PathBuf::from("/usr/bin/tar"));
+    Command::new(tar).arg("-tf").arg(tarball).env("PATH", "/nonexistent").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l != "./" && l != "."))
 }
 
 #[cfg(test)]

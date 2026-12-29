@@ -4,13 +4,13 @@
 //! changes with release signing, not with how a run is planned or a job executed.
 
 use crate::base::{CiNote, Error, JobResult, MAIN};
-use crate::ci::{JobCtx, depends_on, has_dependent, remove_dir_best_effort, workflow_files};
+use crate::ci::{JobCtx, WorkflowFileError, depends_on, has_dependent, read_workflow_files, remove_dir_best_effort, workflow_files};
 use crate::ci_worker::{Worker, publish_matches};
 use crate::forge::{Forge, PublishFail};
 use crate::git;
 use crate::hooks::Job;
 use crate::workflow::{self, PlannedJob};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -202,6 +202,9 @@ pub(crate) fn signed_publish_ready(forge: &Forge, repo: &str, sha: &str, n: &CiN
             _ if st.status != "pass" => Ready::Wait,
             // It passed and nothing is held, so no publish of it is to come: waiting wouldn't end.
             Stored::Unfinished => Ready::Never(format!("{what} isn't published whole by {} and nothing is left to finish it: `mf package delete {} {version}`, then `mf ci run main` builds it again", j.id, p.package)),
+            // Uploaded by hand: deleting it and running main again is the repair. CI's own build of
+            // another commit is that commit's: left alone.
+            Stored::Foreign(whose) if whose.starts_with("uploaded by ") => Ready::Never(format!("{what} was {whose}: `mf package delete {} {version}`, then `mf ci run main` builds it again", p.package)),
             Stored::Foreign(whose) => Ready::Never(format!("{what} was {whose}")),
             Stored::Missing => match removed(forge, repo, &p.package, &version) {
                 Ok(Removed::Deleted) => Ready::Never(format!("{what} was deleted: `mf ci run main` builds it again")),
@@ -226,18 +229,18 @@ pub(crate) fn hold_publish(plan: &[PlannedJob], job: &PlannedJob) -> bool {
 
 /// The publish blocks that sign among what a push of main runs (mf-wgx.13): a tag releases their
 /// builds, so none that only something else makes.
-pub fn signed_publishes(repo: &Path) -> Vec<workflow::Publish> {
-    let Ok(Some(main)) = git::resolve(repo, MAIN) else { return vec![] };
-    let mut v: Vec<workflow::Publish> = match workflow_files(repo, &main).and_then(|f| workflow::plan(&f, "main")) {
-        Ok(p) => p.into_iter().filter_map(|j| j.publish).filter(|p| !p.sign.is_empty()).collect(),
-        Err(e) => {
-            eprintln!("mf ci: {}: reading signed publishing workflows on main: {e:#}", repo.display());
-            vec![]
+pub fn signed_publishes(repo: &Path) -> Result<Vec<workflow::Publish>> {
+    let Some(main) = git::resolve(repo, MAIN)? else {
+        if git::ref_absent(repo, MAIN)? {
+            return Ok(vec![]);
         }
+        bail!("main's commit can't be read");
     };
+    let plan = workflow_files(repo, &main).and_then(|f| workflow::plan(&f, "main")).context("reading main's workflows")?;
+    let mut v: Vec<workflow::Publish> = plan.into_iter().filter_map(|j| j.publish).filter(|p| !p.sign.is_empty()).collect();
     v.sort_by(|a, b| a.package.cmp(&b.package));
     v.dedup_by(|a, b| a.package == b.package);
-    v
+    Ok(v)
 }
 
 /// The package a signed build is released in under a tag (mf-wgx.13): `wicket-main` ->
@@ -256,29 +259,41 @@ pub enum Unknown {
 }
 
 /// The publish blocks of every workflow on main, whatever starts it: push, schedule or merge
-/// queue. Empty where there is no main, or it has no workflows.
+/// queue. A publish block of a workflow that never runs on main is its own business (and isn't
+/// checked); anything else in main's workflow files that doesn't read is Broken. Empty where
+/// there is no main, or it has no workflows.
 pub fn publishers(repo: &Path) -> Result<Vec<workflow::Publish>, Unknown> {
-    let failed = |what: &str| Unknown::Failed(anyhow::anyhow!("{}: {what}", repo.display()));
-    let Some(main) = git::resolve(repo, MAIN).map_err(Unknown::Failed)? else {
-        // (`resolve` says None for a ref whose commit can't be read, too.)
-        return match git::ref_absent(repo, MAIN).map_err(Unknown::Failed)? {
-            true => Ok(vec![]),
-            false => Err(failed("main's commit can't be read")),
-        };
-    };
-    let git = |args: &[&str]| match Command::new("git").arg("--git-dir").arg(repo).args(args).output() {
-        Ok(o) if o.status.success() => Ok(o.stdout),
-        Ok(o) => Err(failed(&format!("git {}: {}", args[0], String::from_utf8_lossy(&o.stderr).trim()))),
-        Err(e) => Err(failed(&format!("git {}: {e}", args[0]))),
-    };
-    let listing = git(&["ls-tree", "-z", "--name-only", &main, "--", &format!("{}/", workflow::DIR)])?;
-    let mut v = vec![];
-    for file in String::from_utf8_lossy(&listing).split_terminator('\0').filter(|f| f.ends_with(".yml") || f.ends_with(".yaml")) {
-        let text = git(&["cat-file", "blob", &format!("{main}:{file}")])?;
-        let read = || -> Result<Vec<workflow::Publish>> { workflow::parse(std::str::from_utf8(&text)?)?.jobs.values().filter_map(|j| j.publish.as_ref()).map(workflow::check_publish).collect() };
-        v.extend(read().map_err(|why| Unknown::Broken { file: file.into(), why })?);
+    if let Some(main) = git::resolve(repo, MAIN).map_err(Unknown::Failed)? {
+        let files = read_workflow_files(repo, &main).map_err(|e| match e {
+            WorkflowFileError::Broken { file, why } => Unknown::Broken { file, why },
+            WorkflowFileError::Failed(e) => Unknown::Failed(e),
+        })?;
+        let mut v = vec![];
+        for w in files {
+            let read = || -> Result<Vec<workflow::Publish>> {
+                let wf = workflow::parse(&w.text)?;
+                let runs = workflow::runs_on_main(&wf);
+                let mut v = vec![];
+                for p in wf.jobs.values().filter_map(|j| j.publish.as_ref()) {
+                    // A publish block of a workflow that never runs on main can't publish
+                    // anything, so it isn't checked.
+                    match workflow::check_publish(p) {
+                        Ok(p) => v.push(p),
+                        Err(_) if !runs => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(v)
+            };
+            v.extend(read().map_err(|why| Unknown::Broken { file: w.file, why })?);
+        }
+        return Ok(v);
     }
-    Ok(v)
+    // (`resolve` says None for a ref whose commit can't be read, too.)
+    match git::ref_absent(repo, MAIN).map_err(Unknown::Failed)? {
+        true => Ok(vec![]),
+        false => Err(Unknown::Failed(anyhow::anyhow!("{}: main's commit can't be read", repo.display()))),
+    }
 }
 
 /// The packages whose versions are CI's alone to create, read from main itself, never a branch

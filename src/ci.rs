@@ -15,7 +15,7 @@ pub(crate) use run::{kick_deferred, refresh_queued};
 use crate::ci_publish::{Kept, held_dir, hold_publish, publish_from_main_before, publish_or_hold, recheck_publishers, release_held, signed_publish_ready};
 use crate::ci_settings::{BoxSpec, Profile, Sandbox, Settings};
 use crate::ci_spawn::{self, SpawnRunner, box_started_now, clear_current_job, me, set_current_job, take_box_started};
-pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_FILES, job_box_started, running_since};
+pub use crate::ci_spawn::{OUT_MAX_BYTES, OUT_MAX_DIRS, OUT_MAX_FILES, job_box_started, running_since};
 #[cfg(test)]
 pub use crate::ci_spawn::box_started_for_test;
 use crate::base::{CiNote, JobResult, JobWarning, MAIN, now};
@@ -710,33 +710,68 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
     })))
 }
 
-/// The commit's workflow files, `(file stem, text)`, read from git (not a
-/// checkout), sorted by name.
-pub(crate) fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
+/// Why a commit's workflow files can't be read.
+#[derive(Debug)]
+pub(crate) enum WorkflowFileError {
+    /// A workflow file isn't a regular file or isn't UTF-8: so until someone repairs it.
+    Broken { file: String, why: anyhow::Error },
+    /// git or the disk failed: it may work the next time.
+    Failed(anyhow::Error),
+}
+
+/// One workflow file read from git: its path, its file stem and its text.
+pub(crate) struct WorkflowSource {
+    pub file: String,
+    pub stem: String,
+    pub text: String,
+}
+
+/// The commit's workflow files, read from git (not a checkout), sorted by name. One reader for
+/// everything that runs or lists them: a workflow by a name that isn't a regular file (a
+/// directory, a link, a submodule) or isn't UTF-8 is refused, naming the file.
+pub(crate) fn read_workflow_files(repo: &Path, sha: &str) -> Result<Vec<WorkflowSource>, WorkflowFileError> {
+    let failed = |what: String| WorkflowFileError::Failed(anyhow::anyhow!("{}: {what}", repo.display()));
     let listing = Command::new("git")
         .arg("--git-dir")
         .arg(repo)
-        .args(["ls-tree", "--name-only", &format!("{sha}:{}", workflow::DIR)])
-        .stderr(Stdio::null())
-        .output()?;
+        .args(["ls-tree", "-z", sha, "--", &format!("{}/", workflow::DIR)])
+        .output()
+        .map_err(|e| failed(format!("git ls-tree: {e}")))?;
     if !listing.status.success() {
-        return Ok(vec![]); // no such directory
+        return Err(failed(format!("git ls-tree: {}", String::from_utf8_lossy(&listing.stderr).trim())));
     }
     let mut files = vec![];
-    for name in String::from_utf8_lossy(&listing.stdout).lines() {
-        let Some(stem) = name.strip_suffix(".yml").or_else(|| name.strip_suffix(".yaml")) else { continue };
-        let blob = Command::new("git")
-            .arg("--git-dir")
-            .arg(repo)
-            .args(["show", &format!("{sha}:{}/{name}", workflow::DIR)])
-            .output()?;
-        if !blob.status.success() {
-            bail!("reading {}/{name}", workflow::DIR);
+    for entry in listing.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, file)) = entry.split_once('\t') else { return Err(failed(format!("ls-tree: an entry without a path: {entry}"))) };
+        if !(file.ends_with(".yml") || file.ends_with(".yaml")) {
+            continue;
         }
-        files.push((stem.to_string(), String::from_utf8(blob.stdout).with_context(|| format!("{name} is not UTF-8"))?));
+        let mut meta = meta.split(' ');
+        let (mode, kind) = (meta.next().unwrap_or_default(), meta.next().unwrap_or_default());
+        if !matches!(mode, "100644" | "100755") || kind != "blob" {
+            return Err(WorkflowFileError::Broken { file: file.into(), why: anyhow::anyhow!("not a regular file ({mode} {kind})") });
+        }
+        let blob = Command::new("git").arg("--git-dir").arg(repo).args(["cat-file", "blob", &format!("{sha}:{file}")]).output().map_err(|e| failed(format!("git cat-file: {e}")))?;
+        if !blob.status.success() {
+            return Err(failed(format!("git cat-file: {}", String::from_utf8_lossy(&blob.stderr).trim())));
+        }
+        let name = file.rsplit('/').next().unwrap_or(file);
+        let text = String::from_utf8(blob.stdout).map_err(|_| WorkflowFileError::Broken { file: file.into(), why: anyhow::anyhow!("{name} is not UTF-8") })?;
+        let stem = name.strip_suffix(".yml").or_else(|| name.strip_suffix(".yaml")).unwrap_or(name);
+        files.push(WorkflowSource { file: file.into(), stem: stem.to_string(), text });
     }
-    files.sort();
+    files.sort_by(|a, b| a.stem.cmp(&b.stem));
     Ok(files)
+}
+
+/// The commit's workflow files, `(file stem, text)`, read from git (not a checkout), sorted by name.
+pub(crate) fn workflow_files(repo: &Path, sha: &str) -> Result<Vec<(String, String)>> {
+    match read_workflow_files(repo, sha) {
+        Ok(files) => Ok(files.into_iter().map(|f| (f.stem, f.text)).collect()),
+        Err(WorkflowFileError::Broken { file, why }) => bail!("{file}: {why}"),
+        Err(WorkflowFileError::Failed(e)) => Err(e),
+    }
 }
 
 #[derive(Debug)]
@@ -823,7 +858,8 @@ fn upload_retry_fn(dir: &str) -> String {
     # the retry window.
     mf_transfer=$((mf_job_end - mf_now))
     [ "$mf_transfer" -ge 1 ] || mf_transfer=1
-    mf_code=$(curl -sS --max-time "$mf_transfer" --connect-timeout 10 --speed-limit 1 --speed-time 30 --noproxy '*' -H 'Expect:' -o /dev/null -w '%{http_code}' -T "$file" "$MF_FEED$path" 2>@DIR@/.mf-upload.err)
+    rm -f @DIR@/.mf-upload.body
+    mf_code=$(curl -sS --max-time "$mf_transfer" --connect-timeout 10 --speed-limit 1 --speed-time 30 --noproxy '*' -H 'Expect:' -o @DIR@/.mf-upload.body -w '%{http_code}' -T "$file" "$MF_FEED$path" 2>@DIR@/.mf-upload.err)
     mf_rc=$?
     if [ "$mf_rc" -eq 0 ] && { [ -z "$mf_code" ] || [ "${mf_code#2}" != "$mf_code" ]; }; then
       mf_now=$(date +%s)
@@ -834,6 +870,7 @@ fn upload_retry_fn(dir: &str) -> String {
       return 0
     fi
     mf_err=$(head -n 1 @DIR@/.mf-upload.err 2>/dev/null | tr -d '\r')
+    mf_body=$(head -n 1 @DIR@/.mf-upload.body 2>/dev/null | tr -d '\r')
     if [ "$mf_rc" -eq 0 ]; then
       mf_why="HTTP $mf_code"
     elif [ -n "$mf_code" ] && [ "$mf_code" != 000 ]; then
@@ -846,6 +883,13 @@ fn upload_retry_fn(dir: &str) -> String {
     mf_upload_elapsed=$((mf_now - mf_start))
     mf_upload_why=$mf_why
     case "$mf_code" in
+      413)
+        if [ -n "$mf_body" ]; then
+          mf_upload_why="refused ($mf_why: $mf_body); not retrying"
+        else
+          mf_upload_why="refused ($mf_why); not retrying"
+        fi
+        return 2 ;;
       4??)
         case "$mf_code" in
           404|408|425|429) ;;
@@ -896,11 +940,29 @@ code=$?
 if [ "$code" = 0 ]; then
   cd {dir}/work
   files=()
+  left=()
+  declare -A seen=()
+  shopt -s nullglob
   for p in {pats}; do
-    m=$(compgen -G "$p") || {{ echo "microforge: publish: $p matched no file" >&2; exit 96; }}
-    while IFS= read -r f; do files+=("$f"); done <<< "$m"
+    oldifs=$IFS; IFS=
+    matches=( $p )
+    IFS=$oldifs
+    plain=0
+    for f in "${{matches[@]}}"; do
+      if [ -f "$f" ] && [ ! -L "$f" ]; then
+        plain=1
+        if [ -z "${{seen[$f]+x}}" ]; then seen[$f]=1; files+=("$f"); fi
+      else
+        left+=("$f")
+      fi
+    done
+    if [ "$plain" -eq 0 ]; then echo "microforge: publish: $p matched no file" >&2; exit 96; fi
   done
-  tar -cf {dir}/.mf-publish.tar -- "${{files[@]}}" || {{ echo "microforge: publish: packing the files failed" >&2; exit 96; }}
+  if [ "${{#left[@]}}" -gt 0 ]; then
+    left_text=$(printf '%q, ' "${{left[@]}}")
+    echo "microforge: publish: left out (not plain files): ${{left_text%, }}" >&2
+  fi
+  tar --hard-dereference -cf {dir}/.mf-publish.tar -- "${{files[@]}}" || {{ echo "microforge: publish: packing the files failed" >&2; exit 96; }}
   mf_upload publish {dir}/.mf-publish.tar /result "${{MF_JOB_TIMEOUT_S:-300}}"
   rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -955,7 +1017,8 @@ impl OutKept {
 
 /// Copy a job's output directory `src` to `dest` (mf-pvx.1): regular files and directories
 /// only, never through a link; a symlink, a file with other hard links or anything else is
-/// refused and named. Over OUT_MAX_FILES files or OUT_MAX_BYTES bytes, nothing is copied.
+/// refused and named. Over OUT_MAX_FILES files, OUT_MAX_DIRS directories or OUT_MAX_BYTES bytes,
+/// nothing is copied.
 pub fn collect_out(src: &Path, dest: &Path) -> Result<OutKept> {
     use std::os::unix::fs::MetadataExt;
     let mut files: Vec<(PathBuf, u64)> = vec![];
@@ -980,6 +1043,9 @@ pub fn collect_out(src: &Path, dest: &Path) -> Result<OutKept> {
             }
             if files.len() > OUT_MAX_FILES {
                 return Ok(OutKept::Dropped(format!("more than {OUT_MAX_FILES} files")));
+            }
+            if dirs.len() > OUT_MAX_DIRS {
+                return Ok(OutKept::Dropped(format!("more than {OUT_MAX_DIRS} directories")));
             }
             if bytes > OUT_MAX_BYTES {
                 return Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20)));
@@ -1010,26 +1076,228 @@ const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(not(target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o100000;
 
-/// Unpack a spawned box's $MF_OUT tarball into `dest` (mf-pvx.1). The listing is checked first:
-/// only regular files and directories, with relative names and no `..`; anything else refuses
-/// the whole of it, so nothing is unpacked through a link the archive made.
-pub fn unpack_out(tarball: &Path, staging: &Path, dest: &Path) -> Result<OutKept> {
-    let listing = Command::new("tar").arg("-tvf").arg(tarball).output().context("listing $MF_OUT's tarball")?;
-    if !listing.status.success() {
-        return Ok(OutKept::Dropped(format!("its tarball doesn't read: {}", String::from_utf8_lossy(&listing.stderr).trim())));
-    }
-    let names = Command::new("tar").arg("-tf").arg(tarball).output().context("listing $MF_OUT's tarball")?;
-    for (long, name) in String::from_utf8_lossy(&listing.stdout).lines().zip(String::from_utf8_lossy(&names.stdout).lines()) {
-        let kind = long.chars().next().unwrap_or('?');
-        let bad_name = name.starts_with('/') || name.split('/').any(|p| p == "..");
-        if !matches!(kind, '-' | 'd') || bad_name {
-            return Ok(OutKept::Dropped(format!("{name}: only plain files and directories, by relative names, are copied out (symlinks and hard links are refused)")));
+/// Where a program is, looked up in this process's PATH: tar and bash are run with no PATH of
+/// their own, so that tar can't find a decompressor.
+fn program_in_path(name: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path) {
+            let t = d.join(name);
+            if t.metadata().is_ok_and(|m| m.is_file()) {
+                return t;
+            }
         }
     }
+    PathBuf::from("/usr/bin").join(name)
+}
+
+fn tar_program() -> PathBuf {
+    program_in_path("tar")
+}
+
+/// A box's tarball read as a plain (uncompressed) tar only: its first block's magic at 257 is
+/// `ustar`, or the archive is empty (all zero).
+pub(crate) fn is_plain_tar(tarball: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(tarball).with_context(|| format!("opening {}", tarball.display()))?;
+    let mut head = [0u8; 512];
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(if n < head.len() { head[..n].iter().all(|b| *b == 0) } else { &head[257..262] == b"ustar" || head.iter().all(|b| *b == 0) })
+}
+
+/// What a plain tarball's listing declares: its files, directories and bytes.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TarCheck {
+    pub files: usize,
+    pub dirs: usize,
+    pub bytes: u64,
+    /// Whether the listing has the extraction root itself (`.`), which isn't a child of staging.
+    pub root: bool,
+}
+
+fn next_tok<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let t = rest.trim_start_matches(' ');
+    if t.is_empty() {
+        return None;
+    }
+    match t.find(' ') {
+        Some(i) => {
+            let (a, b) = t.split_at(i);
+            *rest = b;
+            Some(a)
+        }
+        None => {
+            *rest = "";
+            Some(t)
+        }
+    }
+}
+
+/// Checks a box's tarball before any of it is unpacked: a plain tar (never a compressed one), only
+/// regular files and directories by relative names without `..`, and at most `max_files` files,
+/// `max_dirs` directories and `max_bytes` declared for the files.
+pub(crate) fn plain_tar_check(tarball: &Path, max_files: usize, max_dirs: usize, max_bytes: u64) -> Result<Result<TarCheck, String>> {
+    if !is_plain_tar(tarball)? {
+        return Ok(Err("its tarball isn't a plain uncompressed tar: only plain tar archives are taken".into()));
+    }
+    let listing = Command::new(tar_program()).env("PATH", "/nonexistent").env("LC_ALL", "C").args(["--numeric-owner", "--full-time", "-tvf"]).arg(tarball).output().context("listing the tarball")?;
+    if !listing.status.success() {
+        return Ok(Err(format!("its tarball doesn't read: {}", String::from_utf8_lossy(&listing.stderr).trim())));
+    }
+    let (mut files, mut bytes) = (0usize, 0u64);
+    let mut dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut root = false;
+    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+        let mut rest = line;
+        let Some(perm) = next_tok(&mut rest) else { continue };
+        next_tok(&mut rest);
+        let Some(size) = next_tok(&mut rest).and_then(|s| s.parse::<u64>().ok()) else {
+            return Ok(Err(format!("its tarball's listing doesn't read: {line}")));
+        };
+        next_tok(&mut rest);
+        next_tok(&mut rest);
+        let name = rest.trim_start_matches(' ');
+        let kind = perm.chars().next().unwrap_or('?');
+        let bad_name = name.starts_with('/') || name.split('/').any(|p| p == "..");
+        if !matches!(kind, '-' | 'd') || bad_name {
+            // A link's listing has " -> its target" after the name.
+            let named = if kind == 'l' { name.split_once(" -> ").map_or(name, |(n, _)| n) } else { name };
+            return Ok(Err(format!("{named}: only plain files and directories, by relative names, are copied out (symlinks and hard links are refused)")));
+        }
+        let canon: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        if kind == 'd' {
+            if size != 0 {
+                return Ok(Err(format!("{name}: a directory entry with a size isn't accepted")));
+            }
+            let added = if canon.is_empty() {
+                root = true;
+                dirs.insert(String::new())
+            } else {
+                dirs.insert(canon.join("/"))
+            };
+            if added && dirs.len() > max_dirs {
+                return Ok(Err(format!("more than {max_dirs} directories")));
+            }
+            continue;
+        }
+        for i in 1..canon.len() {
+            if dirs.insert(canon[..i].join("/")) && dirs.len() > max_dirs {
+                return Ok(Err(format!("more than {max_dirs} directories")));
+            }
+        }
+        files += 1;
+        bytes = bytes.saturating_add(size);
+        if files > max_files {
+            return Ok(Err(format!("more than {max_files} files")));
+        }
+        if bytes > max_bytes {
+            return Ok(Err(if max_bytes >= 1 << 20 { format!("more than {} MiB", max_bytes >> 20) } else { format!("more than {max_bytes} bytes") }));
+        }
+    }
+    Ok(Ok(TarCheck { files, dirs: dirs.len(), bytes, root }))
+}
+
+/// Checks what an unpack really made, without following links: regular files (no other hard
+/// links) and directories only, and the same files, directories and bytes its listing declared.
+fn check_unpacked(root: &Path, check: &TarCheck) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let (mut files, mut dirs, mut bytes) = (0usize, 0usize, 0u64);
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = root.join(&rel);
+        let rd = std::fs::read_dir(&dir).map_err(|e| format!("the unpacked files don't read: {e}"))?;
+        for e in rd {
+            let e = e.map_err(|e| format!("the unpacked files don't read: {e}"))?;
+            let r = rel.join(e.file_name());
+            let m = std::fs::symlink_metadata(e.path()).map_err(|e| format!("{}: doesn't read: {e}", r.display()))?;
+            let ft = m.file_type();
+            if ft.is_dir() {
+                dirs += 1;
+                stack.push(r);
+            } else if ft.is_file() && m.nlink() == 1 {
+                files += 1;
+                bytes = bytes.saturating_add(m.len());
+            } else {
+                return Err(format!("{}: only plain files and directories, by relative names, are copied out", r.display()));
+            }
+        }
+    }
+    let expect_dirs = check.dirs - usize::from(check.root);
+    if files != check.files || dirs != expect_dirs || bytes != check.bytes {
+        return Err(format!(
+            "the files it unpacked ({files} files, {dirs} directories, {bytes} bytes) aren't what its listing said ({} files, {expect_dirs} directories, {} bytes)",
+            check.files, check.bytes
+        ));
+    }
+    Ok(())
+}
+
+/// Unpacks a checked plain tarball into `dest` with tar given no PATH (it can't start a
+/// decompressor) and a file size limit, so a sparse entry can't write past `max_bytes`.
+pub(crate) fn unpack_plain_tar(tarball: &Path, dest: &Path, max_bytes: u64, extra: &[&str]) -> Result<Result<(), String>> {
+    let kb = (max_bytes / 1024 + 1).to_string();
+    let o = Command::new(program_in_path("bash"))
+        .args(["-c", "ulimit -f \"$1\" 2>/dev/null || exit 97; shift; exec \"$@\"", "_", &kb])
+        .arg(tar_program())
+        .args(["-xf"])
+        .arg(tarball)
+        .arg("-C")
+        .arg(dest)
+        .args(extra)
+        .env("PATH", "/nonexistent")
+        .env("LC_ALL", "C")
+        .output()
+        .context("unpacking a tarball")?;
+    if !o.status.success() {
+        let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        let why = if why.is_empty() { format!("tar ended {:?}", o.status.code()) } else { why };
+        return Ok(Err(format!("unpacking it failed: {why}")));
+    }
+    Ok(Ok(()))
+}
+
+/// Unpacks a publishing job's files: a plain tar only. No limit on the files beyond what the
+/// archive's own size allows (each entry's header takes 512 bytes), and no more declared bytes
+/// than the uploaded archive itself: a sparse entry declaring more is refused.
+fn unpack_publish_tar(sent: &Path, files: &Path) -> Result<()> {
+    let len = std::fs::metadata(sent).with_context(|| format!("reading {}", sent.display()))?.len();
+    let check = match plain_tar_check(sent, usize::MAX, usize::MAX, len)? {
+        Ok(c) => c,
+        Err(why) => bail!("the files to publish: {why}"),
+    };
+    if let Err(why) = unpack_plain_tar(sent, files, len, &["--no-same-owner"])? {
+        let _ = std::fs::remove_dir_all(files);
+        bail!("the files to publish: {why}");
+    }
+    if let Err(why) = check_unpacked(files, &check) {
+        let _ = std::fs::remove_dir_all(files);
+        bail!("the files to publish: {why}");
+    }
+    Ok(())
+}
+
+/// Unpack a spawned box's $MF_OUT tarball into `dest` (mf-pvx.1). The listing is checked first:
+/// a plain tar (never a compressed one), only regular files and directories, with relative names
+/// and no `..`, within the size limits counted from the listing before anything is unpacked;
+/// anything else refuses the whole of it, so nothing is unpacked through a link the archive made.
+pub fn unpack_out(tarball: &Path, staging: &Path, dest: &Path) -> Result<OutKept> {
+    let check = match plain_tar_check(tarball, OUT_MAX_FILES, OUT_MAX_DIRS, OUT_MAX_BYTES)? {
+        Ok(c) => c,
+        Err(why) => return Ok(OutKept::Dropped(why)),
+    };
     std::fs::create_dir_all(staging)?;
-    let out = Command::new("tar").arg("-xf").arg(tarball).arg("-C").arg(staging).args(["--no-same-owner", "--no-same-permissions"]).output().context("unpacking $MF_OUT")?;
-    if !out.status.success() {
-        return Ok(OutKept::Dropped(format!("unpacking it failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    if let Err(why) = unpack_plain_tar(tarball, staging, OUT_MAX_BYTES, &["--no-same-owner", "--no-same-permissions"])? {
+        let _ = std::fs::remove_dir_all(staging);
+        return Ok(OutKept::Dropped(why));
+    }
+    if let Err(why) = check_unpacked(staging, &check) {
+        let _ = std::fs::remove_dir_all(staging);
+        return Ok(OutKept::Dropped(why));
     }
     collect_out(staging, dest)
 }
@@ -2180,6 +2448,8 @@ struct FetchPayload {
     /// registry, such as a git one (mf-zumk).
     git_deps: bool,
     digest: Vec<u8>,
+    /// The settings the box doesn't get, each as `file: name`.
+    left_out: Vec<String>,
 }
 
 /// What a fetch's result depends on (mf-3i7), so jobs needing the same one share it: a sha256 of
@@ -2195,8 +2465,8 @@ fn fetch_key(p: &FetchPayload, profile: &Profile, f: &ci_spawn::Fetch) -> String
     }
     let mut h = sha2::Sha256::new();
     // Changed when what a fetch box holds or does changes, so that no archive an earlier one made
-    // is used again (v2: mf-zumk); the old ones go as new ones take their places (FETCH_KEEP).
-    h.update(b"mf-fetch-v2\0");
+    // is used again (v3); the old ones go as new ones take their places (FETCH_KEEP).
+    h.update(b"mf-fetch-v3\0");
     field(&mut h, "lockfiles", &p.digest);
     field(&mut h, "image", profile.boxed.image.as_deref().unwrap_or_default().as_bytes());
     // Its reach decides what it can download, its seed what it must, and its skip what it leaves out.
@@ -2230,8 +2500,8 @@ fn payload_blob(work: &Path, rel: &str, mode: &str, oid: &str) -> Result<Vec<u8>
     git(&["cat-file", "blob", oid])
 }
 
-/// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml,
-/// toolchain and cargo config file beside them, and an empty stand-in for every .rs file (cargo
+/// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml, the
+/// toolchain and cargo config files beside them as `fetch_settings` writes them, and an empty stand-in for every .rs file (cargo
 /// reads a package's targets by their paths, never their contents, to fetch); and for npm
 /// (mf-xxc), every package.json, package-lock.json and .npmrc. No other source.
 fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPayload> {
@@ -2247,6 +2517,7 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
     // The first dependency that may not be the registry's, by file and entry.
     let mut outside: Option<String> = None;
     let mut digest = sha2::Sha256::new();
+    let mut left_out = Vec::new();
     for entry in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         let entry = String::from_utf8_lossy(entry).to_string();
         let Some((meta, rel)) = entry.split_once('\t') else { bail!("git ls-files -s: an entry without a path: {entry}") };
@@ -2260,8 +2531,9 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
         if rel.split('/').any(|p| p == "node_modules") {
             continue;
         }
-        let keep = matches!(name, "Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml" | "package.json" | "package-lock.json" | ".npmrc")
-            || ((rel.contains(".cargo/") || rel.starts_with(".cargo/")) && matches!(name, "config" | "config.toml"));
+        let toolchain = matches!(name, "rust-toolchain" | "rust-toolchain.toml");
+        let cargo_config = rel.rsplit('/').nth(1) == Some(".cargo") && matches!(name, "config" | "config.toml");
+        let keep = matches!(name, "Cargo.toml" | "Cargo.lock" | "package.json" | "package-lock.json" | ".npmrc") || toolchain || cargo_config;
         let stub = rel.ends_with(".rs");
         if !keep && !stub {
             continue;
@@ -2270,7 +2542,20 @@ fn fetch_payload(work: &Path, dir: &Path, f: &ci_spawn::Fetch) -> Result<FetchPa
         std::fs::create_dir_all(to.parent().unwrap())?;
         if keep {
             let body = payload_blob(work, &rel, &mode, &oid)?;
-            std::fs::write(&to, &body)?;
+            let taken = match () {
+                _ if toolchain => Some(crate::fetch_settings::toolchain(&rel, &body)?),
+                _ if cargo_config => Some(crate::fetch_settings::cargo_config(&rel, &body)?),
+                _ => None,
+            };
+            match taken {
+                Some(t) => {
+                    left_out.extend(t.left_out.into_iter().map(|n| format!("{rel}: {n}")));
+                    if let Some(b) = t.body {
+                        std::fs::write(&to, b)?;
+                    }
+                }
+                None => std::fs::write(&to, &body)?,
+            }
             // What the fetch is keyed by (mf-3i7): every file the box gets but the empty .rs
             // stand-ins, its path and contents. The lockfiles decide most of what is fetched, but a
             // manifest, a toolchain file, cargo's config or an .npmrc (a registry, say) can too.
@@ -2319,7 +2604,8 @@ touch "$MF_BOX/.since"; sleep 1
 cd "$MF_BOX/src"
 find . -name Cargo.lock -not -path '*/target/*'{skips} | sort | while read -r l; do
   echo "microforge: fetching for $l"
-  cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"
+  RUSTC="$(command -v rustc)" RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER= GIT_ALLOW_PROTOCOL=https:http \
+    cargo fetch --locked --manifest-path "$(dirname "$l")/Cargo.toml"
 done
 # npm (mf-xxc): each package-lock.json's packages into a cache of their own, scripts never run.
 find . -name package-lock.json -not -path '*/node_modules/*'{skips} | sort > "$MF_BOX/.npm-locks"
@@ -2367,7 +2653,7 @@ mf_upload 'fetching crates' "$MF_BOX/fetched.tar" /result {fetch_timeout} || {{
 "#
         ),
     )?;
-    Ok(FetchPayload { locks, git_deps: outside.is_some(), digest: digest.finalize().to_vec() })
+    Ok(FetchPayload { locks, git_deps: outside.is_some(), digest: digest.finalize().to_vec(), left_out })
 }
 
 thread_local! {
@@ -2659,6 +2945,9 @@ fn fetch_crates(r: &SpawnRunner, f: &ci_spawn::Fetch, feed: &ci_spawn::Feed, wor
         remove_dir_best_effort(&dir);
         return Ok(None);
     }
+    if !payload.left_out.is_empty() {
+        crate::ci_worker::append_log(log_path, crate::fetch_settings::left_out_line(&payload.left_out).as_bytes())?;
+    }
     let key = fetch_key(&payload, profile, f);
     let short = &key[..12];
     let dest = boxdir.join(FETCHED);
@@ -2780,29 +3069,80 @@ fn box_prelude_in(env: &BTreeMap<String, String>, dir: &str, ro: &[(PathBuf, Pat
     // the image becomes a directory of links to its crates first, so the new ones fit beside them.
     s.push_str(&format!(
         r#"if [ -f {dir}/{FETCHED} ]; then
-  if tar -tf {dir}/{FETCHED} | grep -q '^registry/'; then
+  # A fetch box's archive is taken as a plain tar only, checked before anything of it is unpacked:
+  # its magic, and from one awk over the listing that its entries are plain files and directories
+  # by relative names without `..`. No count or size limit: this is the job's own box, which runs
+  # the branch's code anyway, and a real cache is far larger than $MF_OUT's (thousands of npm cache
+  # files, hundreds of crates). It is unpacked with no PATH for tar (no decompressor can be found).
+  mf_tar=$(command -v tar || true)
+  mf_ft={dir}/{FETCHED}
+  mf_bad=
+  mf_size=$(wc -c < "$mf_ft" 2>/dev/null) || mf_bad="it can't be read"
+  if [ -z "$mf_bad" ] && [ "$mf_size" -lt 512 ]; then mf_bad="it isn't a plain uncompressed tar"; fi
+  if [ -z "$mf_bad" ]; then
+    mf_magic=$(set -o pipefail; dd if="$mf_ft" bs=1 skip=257 count=5 2>/dev/null | tr -d '\000') || mf_bad="it can't be read"
+  fi
+  if [ -z "$mf_bad" ] && [ "$mf_magic" != ustar ]; then
+    mf_nonzero=$(set -o pipefail; dd if="$mf_ft" bs=512 count=1 2>/dev/null | tr -d '\000' | wc -c) || mf_bad="it can't be read"
+    if [ -z "$mf_bad" ] && [ "$mf_nonzero" != 0 ]; then mf_bad="it isn't a plain uncompressed tar"; fi
+  fi
+  mf_list=
+  [ -n "$mf_bad" ] || mf_list=$(PATH=/nonexistent LC_ALL=C "$mf_tar" --numeric-owner --full-time -tvf "$mf_ft" 2>/dev/null) || mf_bad="its listing doesn't read"
+  if [ -z "$mf_bad" ]; then
+    mf_awk=$(command -v awk || true)
+    if [ -z "$mf_awk" ]; then
+      mf_bad="the image has no working awk"
+    else
+      mf_word=$(printf '%s\n' "$mf_list" | "$mf_awk" '
+        BEGIN {{ bad = "" }}
+        /^$/ {{ next }}
+        {{
+          if (bad == "" && $1 !~ /^[-d]/) bad = "an entry that is not a plain file or directory"
+          if (bad == "" && $1 ~ /^d/ && $3 != 0) bad = "a directory entry with a size"
+          if (bad == "") {{
+            line = $0
+            sub(/^ *[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +/, "", line)
+            if (line ~ /^\// || line ~ /(^|\/)\.\.($|\/)/) bad = "an entry by a name that is absolute or has .."
+          }}
+        }}
+        END {{ if (bad != "") print bad; else print "mf-archive-ok" }}' 2>/dev/null)
+      mf_rc=$?
+      if [ "$mf_rc" -ne 0 ] || [ -z "$mf_word" ]; then
+        mf_bad="the image has no working awk"
+      elif [ "$mf_word" != "mf-archive-ok" ]; then
+        mf_bad="$mf_word"
+      fi
+    fi
+  fi
+  if [ -n "$mf_bad" ]; then
+    echo "microforge: the fetch box's archive isn't taken: $mf_bad" >&2
+    exit 97
+  fi
+  mf_untar() {{ d=$1; shift; ( PATH=/nonexistent LC_ALL=C exec "$mf_tar" -xf "$mf_ft" -C "$d" "$@" ) || {{ echo "microforge: the fetch box's archive couldn't be unpacked" >&2; exit 97; }}; }}
+  if PATH=/nonexistent LC_ALL=C "$mf_tar" -tf "$mf_ft" | grep -q '^registry/'; then
     c="${{CARGO_HOME:?a fetch profile sets CARGO_HOME}}/registry/cache"
     if [ -L "$c" ]; then
       from=$(readlink -f "$c"); rm "$c"; mkdir -p "$c"
       for r in "$from"/*/; do [ -d "$r" ] || continue; n=$(basename "$r"); mkdir -p "$c/$n"; find "$r" -maxdepth 1 -type f -exec ln -s {{}} "$c/$n/" \;; done
     fi
-    tar -xf {dir}/{FETCHED} -C "$CARGO_HOME" --wildcards 'registry/*'
+    mkdir -p "$CARGO_HOME" || {{ echo "microforge: the fetch box's archive couldn't be unpacked" >&2; exit 97; }}
+    mf_untar "$CARGO_HOME" --wildcards 'registry/*'
   fi
   # npm (mf-xxc): the packages the job's npm ci --offline reads.
-  if tar -tf {dir}/{FETCHED} | grep -q '^\.npm-cache/'; then
+  if PATH=/nonexistent LC_ALL=C "$mf_tar" -tf "$mf_ft" | grep -q '^\.npm-cache/'; then
     n="${{npm_config_cache:-$HOME/.npm}}"
     # The image's own cache (its npm_config_cache, /opt/npm-cache in CI's image) is read-only in a
     # box unless the profile copies it somewhere writable: then the fetched packages go to a cache
     # of the job's own, and npm is told so (wicket's ci/checks failed on every run, unpacking onto
     # the read-only one).
     if ! mkdir -p "$n" 2>/dev/null || [ ! -w "$n" ]; then
-      n="$HOME/.npm-cache"; mkdir -p "$n"; export npm_config_cache="$n"
+      n="$HOME/.npm-cache"; mkdir -p "$n" || {{ echo "microforge: the fetch box's archive couldn't be unpacked" >&2; exit 97; }}; export npm_config_cache="$n"
     fi
-    tar -xf {dir}/{FETCHED} -C "$n" --strip-components=1 --wildcards '.npm-cache/*'
+    mf_untar "$n" --strip-components=1 --wildcards '.npm-cache/*'
   fi
   rm -f {dir}/{FETCHED}
 fi
-"#
+"#,
     ));
     s.push_str(&format!("export MF_WORK={dir}/work\ncd {dir}/work\nexec bash {dir}/job.sh\n"));
     s
@@ -3453,10 +3793,7 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
             let sent = sent.context("publishing job's files: its box sent none")?;
             let files = sent.with_extension("unpacked");
             std::fs::create_dir_all(&files)?;
-            let out = Command::new("tar").arg("-xf").arg(sent).arg("-C").arg(&files).arg("--no-same-owner").output().context("unpacking the files to publish")?;
-            if !out.status.success() {
-                bail!("unpacking the files to publish: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
+            unpack_publish_tar(sent, &files)?;
             publish_or_hold(ctx, job, publish.unwrap(), &files, log_path)?;
             Outcome::Exited(0)
         }
@@ -4053,8 +4390,69 @@ mod tests {
         }
         upload(&f, &f.owner, "other", "v", "a").unwrap();
         // What tags release is as before: a push's builds only.
-        let signed: Vec<String> = crate::ci_publish::signed_publishes(&f.bare).into_iter().map(|p| p.package).collect();
+        let signed: Vec<String> = crate::ci_publish::signed_publishes(&f.bare).unwrap().into_iter().map(|p| p.package).collect();
         assert_eq!(signed, ["app-main"]);
+    }
+
+    #[test]
+    fn a_workflows_publish_block_is_checked_only_where_main_runs_it() {
+        let f = crate::testfx::fx();
+        // A publish block that doesn't read, in a workflow a push of main never starts and no
+        // schedule or merge queue does: not main's to check.
+        let bad = "on: {push: {branches: [dev]}}\njobs:\n  build:\n    steps:\n      - run: 'true'\n    publish:\n      package: dev-main\n      version: ${MF_SHA}\n      files: []\n";
+        f.commit_file("main", Some("main"), ".mf/workflows/dev.yml", bad);
+        assert!(crate::ci_publish::publishers(&f.bare).unwrap().is_empty());
+        assert!(crate::ci_publish::ci_packages(&f.bare).unwrap().is_empty());
+        // A good one in such a workflow is still CI's.
+        f.commit_file("main", Some("main"), ".mf/workflows/side.yml", &publishing_flow("push: {branches: [side]}", "side-main", false));
+        assert_eq!(crate::ci_publish::ci_packages(&f.bare).unwrap(), ["side-main"]);
+        // In a workflow main does run: broken, named.
+        for on in [ON_PUSH, "pull_request: {}", "push: {}", ON_SCHEDULE, "merge_queue: {}"] {
+            let flow = publishing_flow(on, "app-main", false).replace("files: [app-1.0.0-x]", "files: []");
+            f.commit_file("main", Some("main"), ".mf/workflows/app.yml", &flow);
+            let e = crate::ci_publish::publishers(&f.bare).unwrap_err();
+            assert!(matches!(&e, crate::ci_publish::Unknown::Broken { file, .. } if file == ".mf/workflows/app.yml"), "{on}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_by_name_that_isnt_a_file_is_broken_for_good() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/workflows/x.yml/inner", "a\n");
+        let e = crate::ci_publish::publishers(&f.bare).unwrap_err();
+        assert!(matches!(&e, crate::ci_publish::Unknown::Broken { file, why } if file == ".mf/workflows/x.yml" && why.to_string().contains("not a regular file")), "{e:?}");
+        f.commit_file("main", Some("main"), "another.yml", "on: {push: {}}\n");
+        f.commit_file("main", Some("main"), "a", "c\n");
+        assert!(matches!(crate::ci_publish::publishers(&f.bare), Err(crate::ci_publish::Unknown::Broken { .. })));
+    }
+
+    #[test]
+    fn a_symlink_workflow_is_refused_by_every_reader() {
+        let f = crate::testfx::fx();
+        let yaml = publishing_flow(ON_PUSH, "app-main", false);
+        std::fs::write(f.d.path().join("w/target"), &yaml).unwrap();
+        let oid = f.git(&["hash-object", "-w", "target"]);
+        let sha = f.commit_entry("main", Some("main"), "120000", ".mf/workflows/x.yml", &oid);
+        let e = crate::ci_publish::publishers(&f.bare).unwrap_err();
+        assert!(matches!(&e, crate::ci_publish::Unknown::Broken { file, why } if file == ".mf/workflows/x.yml" && why.to_string().contains("not a regular file (120000 blob)")), "{e:?}");
+        for e in [
+            format!("{:#}", workflow_files(&f.bare, &sha).unwrap_err()),
+            format!("{:#}", workflow_files(&f.bare, &sha).and_then(|f| workflow::plan(&f, "main")).unwrap_err()),
+            format!("{:#}", crate::ci_publish::signed_publishes(&f.bare).unwrap_err()),
+        ] {
+            assert!(e.contains(".mf/workflows/x.yml") && e.contains("not a regular file (120000 blob)"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_with_a_non_ascii_name_is_read_and_run() {
+        let f = crate::testfx::fx();
+        let sha = f.commit_file("main", Some("main"), ".mf/workflows/bu\u{ef}ild.yml", &publishing_flow(ON_PUSH, "bu-main", false));
+        let files = workflow_files(&f.bare, &sha).unwrap();
+        assert_eq!(files.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["bu\u{ef}ild"]);
+        let plan = workflow::plan(&files, "main").unwrap();
+        assert_eq!(plan.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["bu\u{ef}ild/build"]);
+        assert_eq!(crate::ci_publish::ci_packages(&f.bare).unwrap(), ["bu-main"]);
     }
 
     #[test]
@@ -4073,6 +4471,105 @@ mod tests {
         f.commit_file("main", Some("main"), ".mf/workflows/app.yml", &publishing_flow(ON_SCHEDULE, "app-main", true));
         assert!(f.forge.tag_locked("r", "v1.0.0"));
         assert!(!f.forge.tag_locked("r", "v2.0.0"));
+    }
+
+    /// A main whose one workflow signs `app-main` as `version`, and the commit of it.
+    fn a_signing_main(f: &crate::testfx::Fx, version: &str) -> String {
+        f.commit_file("main", Some("main"), ".mf/workflows/app.yml", &publishing_flow(ON_PUSH, "app-main", true).replace("${MF_SHA}", version))
+    }
+
+    fn signed_build(f: &crate::testfx::Fx, p: &crate::config::Principal, version: &str, commit: Option<&str>) {
+        for file in ["app-1.0.0-x", "app-1.0.0-x.sig"] {
+            f.forge.package_upload_meta(p, "r", "app-main", version, file, &mut file.as_bytes(), None, commit, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tag_releases_only_cis_build_of_its_commit() {
+        let f = crate::testfx::fx();
+        // A token's version from before main had the publisher.
+        f.commit_file("main", Some("main"), "a", "1");
+        signed_build(&f, &f.owner, "1.0.0", None);
+        let sha = a_signing_main(&f, "1.0.0");
+        let refused = |e: crate::base::Error, why: &str| assert!(matches!(e, crate::base::Error::Refused(_)) && format!("{e:?}").contains(why), "{why}: {e:?}");
+        let why = "was uploaded by alex, not built by CI";
+        refused(f.forge.tag_create(&f.owner, "r", "v1.0.0", Some(&sha), None).unwrap_err(), why);
+        refused(f.forge.tag_pushed(&f.owner, "r", "v1.0.0", &sha).unwrap_err(), why);
+        refused(f.forge.tag_create(&f.owner, "r", "v1.0.0", None, None).unwrap_err(), "has a signed app-main build");
+        // CI's, of another commit.
+        f.forge.package_delete(&f.owner, "r", "app-main", "1.0.0").unwrap();
+        signed_build(&f, &ci_principal(), "1.0.0", Some(&"2".repeat(40)));
+        let why = format!("is the build of commit {}, not of {}", "2".repeat(12), &sha[..12]);
+        refused(f.forge.tag_create(&f.owner, "r", "v1.0.0", Some(&sha), None).unwrap_err(), &why);
+        refused(f.forge.tag_pushed(&f.owner, "r", "v1.0.0", &sha).unwrap_err(), &why);
+        refused(f.forge.tag_create(&f.owner, "r", "v1.0.0", None, None).unwrap_err(), "has a signed app-main build");
+        assert!(f.forge.package_version("r", "app-release", "v1.0.0").is_err());
+        f.forge.package_delete(&f.owner, "r", "app-main", "1.0.0").unwrap();
+        signed_build(&f, &ci_principal(), "1.0.0", Some(&sha));
+        assert_eq!(f.forge.tag_create(&f.owner, "r", "v1.0.0", None, None).unwrap()["sha"], sha.as_str());
+    }
+
+    #[test]
+    fn a_releases_tag_stays_locked_whatever_mains_workflows_say() {
+        let f = crate::testfx::fx();
+        let sha = a_signing_main(&f, "${MF_SHA}");
+        signed_build(&f, &ci_principal(), &sha, Some(&sha));
+        f.forge.tag_create(&f.owner, "r", "v1.0.0", None, None).unwrap();
+        // A token's version in a package so named is no release.
+        upload(&f, &f.owner, "notes-release", "v3.0.0", "a").unwrap();
+        let check = || {
+            assert!(f.forge.tag_locked("r", "v1.0.0"));
+            assert!(!f.forge.tag_locked("r", "v2.0.0"));
+            assert!(!f.forge.tag_locked("r", "v3.0.0"));
+            assert!(!f.forge.tag_locked("r", "a/b"));
+        };
+        check();
+        f.commit_file("main", Some("main"), ".mf/workflows/bad.yml", "not a workflow");
+        check();
+        f.commit_file("main", Some("main"), ".mf/workflows/bad.yml", &publishing_flow(ON_PUSH, "other", false));
+        f.commit_file("main", Some("main"), ".mf/workflows/app.yml", "on: {push: {}}\njobs:\n  build:\n    steps:\n      - run: 'true'\n");
+        check();
+        // Half made counts.
+        f.forge.package_upload_meta(&ci_principal(), "r", "app-release", "v4.0.0", "a", &mut &b"a"[..], Some(9), None, None).unwrap();
+        assert!(f.forge.tag_locked("r", "v4.0.0"));
+        // What can't be read locks: a version's record, or the list of packages.
+        let packages = f.forge.root.dir.join("packages/r");
+        std::fs::create_dir_all(packages.join("app-release/v5.0.0")).unwrap();
+        std::fs::write(packages.join("app-release/v5.0.0/version.json"), "{").unwrap();
+        assert!(f.forge.tag_locked("r", "v5.0.0"));
+        std::fs::rename(&packages, packages.with_extension("away")).unwrap();
+        assert!(!f.forge.tag_locked("r", "v2.0.0"));
+        std::fs::write(&packages, "a file where the list should be").unwrap();
+        assert!(f.forge.tag_locked("r", "v2.0.0"));
+    }
+
+    #[test]
+    fn a_tag_says_when_its_build_cant_be_read() {
+        let f = crate::testfx::fx();
+        let sha = a_signing_main(&f, "1.0.0");
+        signed_build(&f, &ci_principal(), "1.0.0", Some(&sha));
+        std::fs::write(f.forge.root.dir.join("packages/r/app-main/1.0.0/version.json"), "{").unwrap();
+        let e = f.forge.tag_create(&f.owner, "r", "v1.0.0", Some(&sha), None).unwrap_err();
+        let said = format!("{e:?}");
+        assert!(said.contains("can't be read") && !said.contains("has no signed"), "{said}");
+    }
+
+    #[test]
+    fn a_tag_releases_nothing_while_main_cant_be_read() {
+        let f = crate::testfx::fx();
+        let sha = a_signing_main(&f, "${MF_SHA}");
+        signed_build(&f, &ci_principal(), &sha, Some(&sha));
+        let broken = f.commit_file("main", Some("main"), ".mf/workflows/bad.yml", "not a workflow");
+        for e in [f.forge.tag_create(&f.owner, "r", "v1.0.0", Some(&sha), None).unwrap_err(), f.forge.tag_create(&f.owner, "r", "v1.0.0", None, None).unwrap_err(), f.forge.tag_pushed(&f.owner, "r", "v1.0.0", &broken).unwrap_err()] {
+            assert!(format!("{e:?}").contains("bad.yml"), "{e:?}");
+        }
+        // Main names a commit that isn't there.
+        std::fs::write(f.bare.join("refs/heads/main"), format!("{}\n", "1".repeat(40))).unwrap();
+        assert!(crate::ci_publish::signed_publishes(&f.bare).is_err());
+        assert!(matches!(crate::ci_publish::publishers(&f.bare), Err(crate::ci_publish::Unknown::Failed(_))));
+        let e = f.forge.tag_pushed(&f.owner, "r", "v1.0.0", &sha).unwrap_err();
+        assert!(format!("{e:?}").contains("main's commit can't be read"), "{e:?}");
+        assert!(f.forge.package_version("r", "app-release", "v1.0.0").is_err());
     }
 
     #[test]
@@ -5073,6 +5570,9 @@ mod tests {
         let mut v = f.forge.package_version("r", "p", &g.sha).unwrap();
         v.created_by = "alex".into();
         f.forge.packages.save_version("r", "p", &g.sha, &v).unwrap();
+        // A consumer told why, and how to repair it.
+        let ready = build_ready(&f, &g.sha);
+        assert!(matches!(&ready, crate::ci_publish::Ready::Never(why) if why.contains(&format!("was uploaded by alex, not by CI: `mf package delete p {}`, then `mf ci run main` builds it again", g.sha))), "{ready:?}");
         assert!(!keeps_build(&f, &g.sha));
         change_note(&f, &g.sha, |n| {
             n.status = "fail".into();
@@ -5710,6 +6210,47 @@ right: 2</failure></testcase>
     }
 
     #[test]
+    fn mf_out_counts_files_and_directories_apart_and_caps_directories() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        for d in 0..200 {
+            let dir = src.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..5 {
+                std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+            }
+        }
+        let pack = |name: &str, from: &Path| {
+            let p = t.path().join(name);
+            assert!(Command::new("tar").arg("-C").arg(from).arg("-cf").arg(&p).arg(".").status().unwrap().success());
+            p
+        };
+        let tar = pack("ok.tar", &src);
+        let k = unpack_out(&tar, &t.path().join("s1"), &t.path().join("k1")).unwrap();
+        assert!(matches!(k, OutKept::Kept { files: 1000, .. }), "1000 files in 200 directories are kept: {k:?}");
+        assert_eq!(std::fs::read_to_string(t.path().join("k1/d199/f4")).unwrap(), "x");
+        let k = collect_out(&src, &t.path().join("c1")).unwrap();
+        assert!(matches!(k, OutKept::Kept { files: 1000, .. }), "{k:?}");
+        // One more file: over the file cap.
+        std::fs::write(src.join("one-more"), "x").unwrap();
+        let tar = pack("many.tar", &src);
+        let k = unpack_out(&tar, &t.path().join("s2"), &t.path().join("k2")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("more than 1000 files")), "{k:?}");
+        let k = collect_out(&src, &t.path().join("c2")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("more than 1000 files")), "{k:?}");
+        // Directories have a limit of their own.
+        let dirs = t.path().join("dirs");
+        for d in 0..=OUT_MAX_DIRS {
+            std::fs::create_dir_all(dirs.join(format!("d{d}"))).unwrap();
+        }
+        let tar = pack("dirs.tar", &dirs);
+        let k = unpack_out(&tar, &t.path().join("s3"), &t.path().join("k3")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("more than 10000 directories")), "{k:?}");
+        let k = collect_out(&dirs, &t.path().join("c3")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("more than 10000 directories")), "{k:?}");
+    }
+
+    #[test]
     fn mf_out_keeps_plain_files_refuses_links_and_drops_everything_over_the_caps() {
         let t = tempfile::tempdir().unwrap();
         let (src, dest) = (t.path().join("out"), t.path().join("kept"));
@@ -5769,6 +6310,434 @@ right: 2</failure></testcase>
         let k = unpack_out(&bad, &t.path().join("s2"), &t.path().join("k2")).unwrap();
         assert!(matches!(&k, OutKept::Dropped(w) if w.contains("symlinks")), "{k:?}");
         assert!(!t.path().join("s2").exists() && !t.path().join("k2").exists());
+    }
+
+    #[test]
+    fn an_archive_that_isnt_a_plain_tar_is_not_unpacked_and_its_declared_sizes_are_checked_first() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f"), "secret-marker").unwrap();
+        std::fs::write(src.join("g"), "0123456789").unwrap();
+        let plain = t.path().join("plain.tar");
+        assert!(Command::new("tar").arg("-C").arg(&src).arg("-cf").arg(&plain).arg(".").status().unwrap().success());
+        let gz = t.path().join("gz.tar.gz");
+        assert!(Command::new("tar").arg("-C").arg(&src).arg("-czf").arg(&gz).arg(".").status().unwrap().success());
+        // A compressed archive, and a gzip one with tar's magic written into its bytes: refused,
+        // and tar (given no PATH) can't start gzip on it.
+        let k = unpack_out(&gz, &t.path().join("s1"), &t.path().join("k1")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("isn't a plain uncompressed tar")), "{k:?}");
+        let poly = t.path().join("poly.tar");
+        std::fs::copy(&gz, &poly).unwrap();
+        let mut b = std::fs::read(&poly).unwrap();
+        b.resize(300, 0);
+        b[257..262].copy_from_slice(b"ustar");
+        std::fs::write(&poly, b).unwrap();
+        let k = unpack_out(&poly, &t.path().join("s2"), &t.path().join("k2")).unwrap();
+        assert!(matches!(k, OutKept::Dropped(_)), "{k:?}");
+        assert!(!t.path().join("s2/f").exists() && !t.path().join("k2").exists(), "nothing of it is unpacked");
+        // A gzip archive whose own bytes 257..262 spell tar's magic (a stored block carrying a
+        // tar whose unused header bytes say the same): the magic isn't enough, tar is given no
+        // PATH to find gzip with.
+        let mut d = std::fs::read(&plain).unwrap();
+        d[242..247].copy_from_slice(b"ustar");
+        d[148..156].copy_from_slice(b"        ");
+        let sum: u32 = d[..512].iter().map(|b| *b as u32).sum();
+        d[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let plain_fixed = t.path().join("fixed.tar");
+        std::fs::write(&plain_fixed, &d).unwrap();
+        assert!(Command::new("tar").arg("-tf").arg(&plain_fixed).output().unwrap().status.success(), "the tar with junk linkname reads");
+        let mut gz2 = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut enc = flate2::write::GzEncoder::new(&mut gz2, flate2::Compression::none());
+            enc.write_all(&d).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(&gz2[257..262], b"ustar", "a stored gzip stream with its payload's bytes at 257");
+        let gzip_tar_ustar = t.path().join("both.tar");
+        std::fs::write(&gzip_tar_ustar, &gz2).unwrap();
+        let k = unpack_out(&gzip_tar_ustar, &t.path().join("s3"), &t.path().join("k3")).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("doesn't read")), "{k:?}");
+        assert!(!t.path().join("s3/f").exists() && !t.path().join("k3").exists(), "nothing is unpacked");
+        // Even past the checks, unpacking it can't decompress: tar has no PATH to find gzip in.
+        let s4 = t.path().join("s4");
+        std::fs::create_dir_all(&s4).unwrap();
+        let e = unpack_plain_tar(&gzip_tar_ustar, &s4, OUT_MAX_BYTES, &["--no-same-owner"]).unwrap().expect_err("tar with no PATH can't decompress it");
+        assert!(e.contains("unpacking it failed"), "{e}");
+        assert!(!s4.join("f").exists(), "nothing is unpacked");
+        // Sizes and entries are summed from the listing before anything is opened for extraction.
+        assert_eq!(plain_tar_check(&plain, 10, 10, 100).unwrap().unwrap(), TarCheck { files: 2, dirs: 1, bytes: 23, root: true }, "its `.` directory and two files");
+        assert!(matches!(plain_tar_check(&plain, 1, 10, 100).unwrap(), Err(w) if w.contains("more than 1 files")));
+        assert!(matches!(plain_tar_check(&plain, 10, 0, 100).unwrap(), Err(w) if w.contains("more than 0 directories")));
+        assert!(matches!(plain_tar_check(&plain, 10, 10, 21).unwrap(), Err(w) if w.contains("more than 21 bytes")));
+    }
+
+    /// One 512-byte ustar header (as an archive can carry it) with a checksum.
+    fn test_tar_header(name: &[u8], kind: u8, size: u64, link: &[u8]) -> Vec<u8> {
+        let mut h = vec![0u8; 512];
+        h[..name.len()].copy_from_slice(name);
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[156] = kind;
+        h[157..157 + link.len()].copy_from_slice(link);
+        h[257..265].copy_from_slice(b"ustar  \0");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|b| *b as u32).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
+    fn test_tar_pad(mut v: Vec<u8>) -> Vec<u8> {
+        while !v.len().is_multiple_of(512) {
+            v.push(0);
+        }
+        v
+    }
+
+    fn test_pax_record(k: &str, v: &str) -> Vec<u8> {
+        let body = format!(" {k}={v}\n").into_bytes();
+        let mut n = body.len() + 1;
+        while n.to_string().len() + body.len() != n {
+            n += 1;
+        }
+        let mut out = n.to_string().into_bytes();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn test_pax_header(kind: u8, k: &str, v: &str) -> Vec<u8> {
+        let data = test_pax_record(k, v);
+        let name = if kind == b'g' { b"pax_global_header".as_slice() } else { b"PaxHeaders/x".as_slice() };
+        let mut out = test_tar_header(name, kind, data.len() as u64, b"");
+        out.extend(test_tar_pad(data));
+        out
+    }
+
+    /// Archives whose listing is a directory of size 512 but whose unpack reads the entry's data
+    /// as further headers: the shapes a listing that only looks at the type doesn't catch.
+    fn listing_says_directory_but_unpacks_more() -> Vec<(&'static str, Vec<u8>)> {
+        let inner = test_tar_header(b"sym", b'2', 0, b"/etc/passwd");
+        let inner_len = inner.len() as u64;
+        let zeros = vec![0u8; 1024];
+        let finish = |mut v: Vec<u8>| {
+            v.extend_from_slice(&zeros);
+            v
+        };
+        let mut forms: Vec<(&'static str, Vec<u8>)> = vec![];
+        for (name, kind) in [("type 0", b'0'), ("type NUL", 0u8)] {
+            let mut v = test_tar_header(b"d/", kind, inner_len, b"");
+            v.extend_from_slice(&inner);
+            forms.push((name, finish(v)));
+        }
+        let longname = [b"x".repeat(120), b"/".to_vec()].concat();
+        let mut v = test_tar_header(b"././@LongLink", b'L', (longname.len() + 1) as u64, b"");
+        v.extend(test_tar_pad([longname.as_slice(), b"\0"].concat()));
+        v.extend(test_tar_header(b"placeholder", b'0', inner_len, b""));
+        v.extend_from_slice(&inner);
+        forms.push(("GNU long name", finish(v)));
+        let longpath = [b"y".repeat(120), b"/".to_vec()].concat();
+        let mut v = test_pax_header(b'x', "path", &String::from_utf8(longpath).unwrap());
+        v.extend(test_tar_header(b"placeholder", b'0', inner_len, b""));
+        v.extend_from_slice(&inner);
+        forms.push(("pax path", finish(v)));
+        let mut v = test_pax_header(b'x', "size", &inner.len().to_string());
+        v.extend(test_tar_header(b"d/", b'0', 0, b""));
+        v.extend_from_slice(&inner);
+        forms.push(("pax size", finish(v)));
+        let mut v = test_pax_header(b'g', "path", "d/");
+        v.extend(test_tar_header(b"placeholder", b'0', inner_len, b""));
+        v.extend_from_slice(&inner);
+        forms.push(("global pax path", finish(v)));
+        let mut v = test_pax_header(b'g', "size", &inner.len().to_string());
+        v.extend(test_tar_header(b"d/", b'0', 0, b""));
+        v.extend_from_slice(&inner);
+        forms.push(("global pax size", finish(v)));
+        forms
+    }
+
+    #[test]
+    fn a_directory_entry_with_data_is_refused_by_the_listing_and_the_unpack() {
+        let t = tempfile::tempdir().unwrap();
+        for (what, bytes) in listing_says_directory_but_unpacks_more() {
+            let tar = t.path().join(format!("{}.tar", what.replace(' ', "-")));
+            std::fs::write(&tar, &bytes).unwrap();
+            let files = t.path().join(format!("p-{}", what.replace(' ', "-")));
+            std::fs::create_dir_all(&files).unwrap();
+            let e = unpack_publish_tar(&tar, &files).unwrap_err().to_string();
+            assert!(e.contains("directory entry with a size"), "{what}: {e}");
+            assert!(std::fs::read_dir(&files).unwrap().next().is_none(), "{what}: nothing is unpacked");
+            let staging = t.path().join(format!("s-{}", what.replace(' ', "-")));
+            let dest = t.path().join(format!("k-{}", what.replace(' ', "-")));
+            let k = unpack_out(&tar, &staging, &dest).unwrap();
+            assert!(matches!(&k, OutKept::Dropped(w) if w.contains("directory entry with a size")), "{what}: {k:?}");
+            assert!(!staging.exists() && !dest.exists(), "{what}: nothing stays unpacked");
+        }
+    }
+
+    #[test]
+    fn the_job_boxes_prelude_refuses_a_directory_entry_with_data() {
+        let t = tempfile::tempdir().unwrap();
+        for (what, bytes) in listing_says_directory_but_unpacks_more() {
+            let b = t.path().join(format!("box-{}", what.replace(' ', "-")));
+            std::fs::create_dir_all(b.join("work")).unwrap();
+            std::fs::write(b.join("job.sh"), "echo ran\n").unwrap();
+            std::fs::write(b.join(FETCHED), &bytes).unwrap();
+            let dir = b.display().to_string();
+            let cargo = t.path().join(format!("cargo-{}", what.replace(' ', "-")));
+            std::fs::create_dir_all(&cargo).unwrap();
+            let o = Command::new("bash")
+                .arg("-c")
+                .arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[]))
+                .env("CARGO_HOME", &cargo)
+                .env("PATH", std::env::var("PATH").unwrap())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&o.stderr).to_string();
+            assert_eq!(o.status.code(), Some(97), "{what}: {said}");
+            assert!(said.contains("the fetch box's archive isn't taken: a directory entry with a size"), "{what}: {said}");
+            assert!(std::fs::read_dir(&b).unwrap().flatten().all(|e| e.file_name() != "d" && e.file_name() != "sym"), "{what}: nothing was unpacked");
+        }
+    }
+
+    #[test]
+    fn an_unpack_that_isnt_what_its_listing_said_is_refused_and_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let mut bytes = test_tar_header(b"same", b'0', 1, b"");
+        bytes.extend(test_tar_pad(b"a".to_vec()));
+        bytes.extend(test_tar_header(b"same", b'0', 2, b""));
+        bytes.extend(test_tar_pad(b"bb".to_vec()));
+        bytes.extend(vec![0u8; 1024]);
+        let tar = t.path().join("twice.tar");
+        std::fs::write(&tar, &bytes).unwrap();
+        let check = plain_tar_check(&tar, 10, 10, 100).unwrap().unwrap();
+        assert_eq!((check.files, check.dirs, check.bytes, check.root), (2, 0, 3, false));
+        let files = t.path().join("p-files");
+        std::fs::create_dir_all(&files).unwrap();
+        let e = unpack_publish_tar(&tar, &files).unwrap_err().to_string();
+        assert!(e.contains("aren't what its listing said"), "{e}");
+        assert!(!files.exists(), "the publish staging is removed");
+        let staging = t.path().join("p-staging");
+        let dest = t.path().join("p-dest");
+        let k = unpack_out(&tar, &staging, &dest).unwrap();
+        assert!(matches!(&k, OutKept::Dropped(w) if w.contains("aren't what its listing said")), "{k:?}");
+        assert!(!staging.exists() && !dest.exists(), "the out staging is removed");
+        let direct = t.path().join("direct");
+        std::fs::create_dir_all(&direct).unwrap();
+        std::fs::write(direct.join("f"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", direct.join("link")).unwrap();
+        let e = check_unpacked(&direct, &TarCheck { files: 1, dirs: 0, bytes: 1, root: false }).unwrap_err();
+        assert!(e.contains("only plain files and directories"), "{e}");
+    }
+
+    #[test]
+    fn an_unpack_stops_at_the_file_size_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big"), vec![b'x'; 10_000]).unwrap();
+        let tar = t.path().join("plain.tar");
+        assert!(Command::new("tar").arg("-C").arg(&src).arg("-cf").arg(&tar).arg("big").status().unwrap().success());
+        let dest = t.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let e = unpack_plain_tar(&tar, &dest, 1024, &["--no-same-owner"]).unwrap().expect_err("the file-size limit stops the unpack");
+        assert!(e.contains("unpacking it failed"), "{e}");
+        assert!(std::fs::metadata(dest.join("big")).map_or(true, |m| m.len() < 10_000), "not the whole file");
+    }
+
+    #[test]
+    fn a_fetch_archive_that_isnt_a_plain_tar_isnt_unpacked_in_the_job_box() {
+        let t = tempfile::tempdir().unwrap();
+        let stage = t.path().join("stage");
+        std::fs::create_dir_all(stage.join("registry/cache/r")).unwrap();
+        std::fs::write(stage.join("registry/cache/r/x-1.0.crate"), "crate").unwrap();
+        for compressed in [false, true] {
+            let b = t.path().join(format!("box-{compressed}"));
+            std::fs::create_dir_all(b.join("work")).unwrap();
+            std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+            let args = if compressed { "-czf" } else { "-cf" };
+            assert!(Command::new("tar").arg("-C").arg(&stage).arg(args).arg(b.join(FETCHED)).arg("registry").status().unwrap().success());
+            let dir = b.display().to_string();
+            let cargo = t.path().join(format!("cargo-{compressed}"));
+            std::fs::create_dir_all(cargo.join("registry/cache")).unwrap();
+            let o = Command::new("bash").arg("-c").arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[])).env("CARGO_HOME", &cargo).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+            let said = String::from_utf8_lossy(&o.stderr).to_string();
+            let got = t.path().join(format!("cargo-{compressed}")).join("registry/cache/r/x-1.0.crate");
+            if compressed {
+                assert_eq!(o.status.code(), Some(97), "{said}");
+                assert!(said.contains("the fetch box's archive isn't taken") && said.contains("plain uncompressed tar"), "{said}");
+                assert!(!got.exists(), "nothing of it was unpacked");
+            } else {
+                assert!(o.status.success() && got.exists(), "{said}");
+            }
+        }
+        // A real npm cache (2000 files) and a crate far over $MF_OUT's 64 MiB come through whole:
+        // no count or size limit holds this archive (it unpacks into the job's own box).
+        let b = t.path().join("box-npm");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+        let stage = t.path().join("stage-npm");
+        let dirs = stage.join(".npm-cache/_cacache");
+        std::fs::create_dir_all(&dirs).unwrap();
+        for i in 0..2000 {
+            let d = dirs.join(format!("d{}", i / 100));
+            if i % 100 == 0 {
+                std::fs::create_dir_all(&d).unwrap();
+            }
+            std::fs::write(d.join(format!("f{i}")), "x").unwrap();
+        }
+        assert!(Command::new("tar").arg("-C").arg(&stage).arg("-cf").arg(b.join(FETCHED)).arg(".npm-cache").status().unwrap().success());
+        let home = t.path().join("home-npm");
+        std::fs::create_dir_all(&home).unwrap();
+        let dir = b.display().to_string();
+        let o = Command::new("bash").arg("-c").arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[])).env("HOME", &home).env("CARGO_HOME", t.path().join("cargo-npm")).env_remove("npm_config_cache").env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{said}");
+        let mut got = 0;
+        let mut stack = vec![home.join(".npm")];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    got += 1;
+                }
+            }
+        }
+        assert_eq!(got, 2000, "the whole npm cache, {said}");
+        let b = t.path().join("box-big");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+        let big_stage = t.path().join("stage-big");
+        std::fs::create_dir_all(big_stage.join("registry/cache/r")).unwrap();
+        let big = big_stage.join("registry/cache/r/big-1.0.crate");
+        let size = crate::ci_spawn::OUT_MAX_BYTES + (2 << 20);
+        std::fs::File::create(&big).unwrap().set_len(size).unwrap();
+        assert!(Command::new("tar").arg("-C").arg(&big_stage).arg("-cf").arg(b.join(FETCHED)).arg("registry").status().unwrap().success());
+        let dir = b.display().to_string();
+        let cargo = t.path().join("cargo-big");
+        std::fs::create_dir_all(cargo.join("registry/cache")).unwrap();
+        let o = Command::new("bash").arg("-c").arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[])).env("CARGO_HOME", &cargo).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{said}");
+        let got = cargo.join("registry/cache/r/big-1.0.crate");
+        assert_eq!(std::fs::metadata(&got).unwrap().len(), size, "the whole crate, not cut by a file size limit: {said}");
+        // A stored gzip archive with tar's magic at 257: its listing needs a decompressor, which
+        // tar (given no PATH) can't find.
+        let dsrc = t.path().join("dsrc");
+        std::fs::create_dir_all(&dsrc).unwrap();
+        std::fs::write(dsrc.join("x"), "x").unwrap();
+        let dfile = t.path().join("d.tar");
+        assert!(Command::new("tar").arg("-C").arg(&dsrc).arg("-cf").arg(&dfile).arg("x").status().unwrap().success());
+        let mut d = std::fs::read(&dfile).unwrap();
+        d[242..247].copy_from_slice(b"ustar");
+        d[148..156].copy_from_slice(b"        ");
+        let sum: u32 = d[..512].iter().map(|b| *b as u32).sum();
+        d[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut gz = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::none());
+            enc.write_all(&d).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(&gz[257..262], b"ustar");
+        let b = t.path().join("box-both");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+        std::fs::write(b.join(FETCHED), &gz).unwrap();
+        let dir = b.display().to_string();
+        let cargo = t.path().join("cargo-both");
+        std::fs::create_dir_all(cargo.join("registry/cache")).unwrap();
+        let o = Command::new("bash").arg("-c").arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[])).env("CARGO_HOME", &cargo).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(97), "{said}");
+        assert!(said.contains("the fetch box's archive isn't taken"), "{said}");
+        // A listing that reads but an unpack that fails stops the job with 97 and its own line.
+        let b = t.path().join("box-unpack-fail");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "echo ran\n").unwrap();
+        assert!(Command::new("tar").arg("-C").arg(t.path().join("stage")).arg("-cf").arg(b.join(FETCHED)).arg("registry").status().unwrap().success());
+        let cargo = t.path().join("cargo-unpack-fail");
+        std::fs::create_dir_all(&cargo).unwrap();
+        std::fs::write(cargo.join("registry"), "in the way").unwrap();
+        let dir = b.display().to_string();
+        let o = Command::new("bash").arg("-c").arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[])).env("CARGO_HOME", &cargo).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert_eq!(o.status.code(), Some(97), "{said}");
+        assert!(said.contains("microforge: the fetch box's archive couldn't be unpacked"), "{said}");
+        assert!(!said.contains("ran"), "the job didn't run: {said}");
+        // An image with no awk: refused, its own line, nothing unpacked.
+        let bin = t.path().join("bin-no-awk");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["bash", "tar", "dd", "tr", "wc", "grep", "rm", "find", "mkdir", "basename", "readlink", "ln", "dirname"] {
+            if let Some(at) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(tool)).find(|p| p.is_file())) {
+                std::os::unix::fs::symlink(at, bin.join(tool)).unwrap();
+            }
+        }
+        let b = t.path().join("box-noawk");
+        std::fs::create_dir_all(b.join("work")).unwrap();
+        std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+        let reg = t.path().join("stage");
+        assert!(Command::new("tar").arg("-C").arg(&reg).arg("-cf").arg(b.join(FETCHED)).arg("registry").status().unwrap().success());
+        let dir = b.display().to_string();
+        let cargo = t.path().join("cargo-noawk");
+        std::fs::create_dir_all(cargo.join("registry/cache")).unwrap();
+        let o = Command::new(bin.join("bash")).arg("-c").arg(box_prelude_in(&BTreeMap::new(), &dir, &[], &[])).env("CARGO_HOME", &cargo).env("PATH", &bin).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(97), "{said}");
+        assert!(said.contains("the fetch box's archive isn't taken: the image has no working awk"), "{said}");
+        assert!(std::fs::read_dir(cargo.join("registry/cache")).unwrap().next().is_none(), "nothing is unpacked");
+    }
+
+    #[test]
+    fn a_publish_takes_a_file_over_64_mib_and_1000_files_and_refuses_one_declaring_more_than_the_tar() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        std::fs::create_dir_all(src.join("small")).unwrap();
+        let big = src.join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(crate::ci_spawn::OUT_MAX_BYTES + (1 << 20)).unwrap();
+        for i in 0..1001 {
+            std::fs::write(src.join(format!("small/f{i}")), "x").unwrap();
+        }
+        let tar = t.path().join("publish.tar");
+        assert!(Command::new("tar").arg("-C").arg(&src).arg("-cf").arg(&tar).arg("big.bin").arg("small").status().unwrap().success());
+        let out = t.path().join("files");
+        std::fs::create_dir_all(&out).unwrap();
+        unpack_publish_tar(&tar, &out).unwrap();
+        assert_eq!(std::fs::metadata(out.join("big.bin")).unwrap().len(), crate::ci_spawn::OUT_MAX_BYTES + (1 << 20));
+        assert_eq!(std::fs::read_dir(out.join("small")).unwrap().count(), 1001);
+        // A small sparse tar declaring a file bigger than itself (oldgnu sparse, header at 483 is
+        // its real size): refused before anything is unpacked.
+        let mut h = vec![0u8; 512];
+        h[..3].copy_from_slice(b"big");
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{:011o}\0", 0).as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].copy_from_slice(b"        ");
+        h[156] = b'S';
+        h[257..265].copy_from_slice(b"ustar  \0");
+        h[386..398].copy_from_slice(format!("{:011o}\0", 0).as_bytes());
+        h[398..410].copy_from_slice(format!("{:011o}\0", 0).as_bytes());
+        h[482] = b'0';
+        h[483..495].copy_from_slice(format!("{:011o}\0", 1_000_000).as_bytes());
+        let sum: u32 = h.iter().map(|b| *b as u32).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut sparse = h;
+        sparse.extend_from_slice(&[0u8; 1024]);
+        let sfile = t.path().join("sparse.tar");
+        std::fs::write(&sfile, &sparse).unwrap();
+        let out2 = t.path().join("files2");
+        std::fs::create_dir_all(&out2).unwrap();
+        let e = unpack_publish_tar(&sfile, &out2).unwrap_err();
+        let said = format!("{e:#}");
+        assert!(said.contains("more than") && said.contains("bytes"), "{said}");
+        assert!(std::fs::read_dir(&out2).unwrap().next().is_none(), "nothing is unpacked");
     }
 
     #[test]
@@ -5843,6 +6812,132 @@ right: 2</failure></testcase>
         let (code, err) = run("0", &["dist/*.zip"]);
         assert_eq!(code, Some(96), "{err}");
         assert!(err.contains("dist/*.zip matched no file"), "{err}");
+    }
+
+    #[test]
+    fn a_publish_box_packs_each_plain_file_once_and_leaves_links_out() {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        Command::new("chmod").arg("+x").arg(bin.join("curl")).status().unwrap();
+        let tree = |root: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut out = vec![];
+            let mut stack = vec![PathBuf::new()];
+            while let Some(rel) = stack.pop() {
+                for e in std::fs::read_dir(root.join(&rel)).unwrap().flatten() {
+                    let r = rel.join(e.file_name());
+                    if e.file_type().unwrap().is_dir() {
+                        stack.push(r);
+                    } else {
+                        out.push((r.to_string_lossy().to_string(), std::fs::read(e.path()).unwrap()));
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        let mut n = 0;
+        let mut run = |setup: &dyn Fn(&Path), pats: &[&str]| -> (Option<i32>, String, PathBuf, PathBuf) {
+            n += 1;
+            let b = t.path().join(format!("box{n}"));
+            let work = b.join("work");
+            std::fs::create_dir_all(work.join("dist")).unwrap();
+            setup(&work);
+            std::fs::write(b.join("job.sh"), "exit 0\n").unwrap();
+            let pats: Vec<String> = pats.iter().map(|s| s.to_string()).collect();
+            let dir = b.display().to_string();
+            let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &pats);
+            std::fs::remove_file(&sent).ok();
+            let o = Command::new("bash").arg("-c").arg(&script).env("MF_FEED", "http://feed").env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string(), work, sent.clone())
+        };
+        // A symlink beside a matched file is left out, named once, and the file is published.
+        let (code, err, work, tar) = run(
+            &|w| {
+                std::fs::write(w.join("dist/a"), "a").unwrap();
+                std::os::unix::fs::symlink("a", w.join("dist/latest")).unwrap();
+            },
+            &["dist/*"],
+        );
+        assert_eq!(code, Some(0), "{err}");
+        let left: Vec<&str> = err.lines().filter(|l| l.contains("left out (not plain files):")).collect();
+        assert_eq!(left.len(), 1, "one log line: {err}");
+        assert!(left[0].contains("dist/latest"), "{err}");
+        let files = t.path().join("unpacked1");
+        std::fs::create_dir_all(&files).unwrap();
+        unpack_publish_tar(&tar, &files).unwrap();
+        let main: Vec<(String, Vec<u8>)> = publish_matches(&work, &["dist/*".into()]).unwrap().into_iter().map(|(r, p)| (r, std::fs::read(p).unwrap())).collect();
+        assert_eq!(tree(&files), main);
+        assert_eq!(tree(&files), vec![("dist/a".to_string(), b"a".to_vec())]);
+
+        // One file matched by two patterns is packed once.
+        let (code, err, work, tar) = run(
+            &|w| {
+                std::fs::write(w.join("dist/a"), "a").unwrap();
+                std::fs::write(w.join("dist/b"), "b").unwrap();
+            },
+            &["dist/a", "dist/*"],
+        );
+        assert_eq!(code, Some(0), "{err}");
+        let files = t.path().join("unpacked2");
+        std::fs::create_dir_all(&files).unwrap();
+        unpack_publish_tar(&tar, &files).unwrap();
+        let main: Vec<(String, Vec<u8>)> = publish_matches(&work, &["dist/a".into(), "dist/*".into()]).unwrap().into_iter().map(|(r, p)| (r, std::fs::read(p).unwrap())).collect();
+        assert_eq!(tree(&files), main);
+        assert_eq!(tree(&files).iter().filter(|(r, _)| r == "dist/a").count(), 1, "dist/a once");
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&tar).output().unwrap().stdout).unwrap();
+        assert_eq!(listed.lines().filter(|l| *l == "dist/a").count(), 1, "{listed}");
+
+        // Two names of one hard-linked file are both published, each as a plain file.
+        let (code, err, work, tar) = run(
+            &|w| {
+                std::fs::write(w.join("dist/a"), "hard").unwrap();
+                std::fs::hard_link(w.join("dist/a"), w.join("dist/b")).unwrap();
+            },
+            &["dist/*"],
+        );
+        assert_eq!(code, Some(0), "{err}");
+        let long = String::from_utf8(Command::new("tar").arg("-tvf").arg(&tar).output().unwrap().stdout).unwrap();
+        assert!(long.lines().all(|l| l.starts_with('-')), "plain files, no link entries: {long}");
+        let files = t.path().join("unpacked3");
+        std::fs::create_dir_all(&files).unwrap();
+        unpack_publish_tar(&tar, &files).unwrap();
+        let main: Vec<(String, Vec<u8>)> = publish_matches(&work, &["dist/*".into()]).unwrap().into_iter().map(|(r, p)| (r, std::fs::read(p).unwrap())).collect();
+        assert_eq!(tree(&files), main);
+        assert_eq!(tree(&files), vec![("dist/a".to_string(), b"hard".to_vec()), ("dist/b".to_string(), b"hard".to_vec())]);
+
+        // Blanks, a leading `-` and a newline in names all survive packing and unpacking.
+        let (code, err, work, tar) = run(
+            &|w| {
+                std::fs::write(w.join("dist/a b"), "space").unwrap();
+                std::fs::write(w.join("dist/-lead"), "dash").unwrap();
+                std::fs::write(w.join("dist/new\nline"), "nl").unwrap();
+            },
+            &["dist/*"],
+        );
+        assert_eq!(code, Some(0), "{err}");
+        let files = t.path().join("unpacked4");
+        std::fs::create_dir_all(&files).unwrap();
+        unpack_publish_tar(&tar, &files).unwrap();
+        let main: Vec<(String, Vec<u8>)> = publish_matches(&work, &["dist/*".into()]).unwrap().into_iter().map(|(r, p)| (r, std::fs::read(p).unwrap())).collect();
+        assert_eq!(tree(&files), main);
+        assert_eq!(tree(&files).len(), 3);
+
+        // A pattern whose only match is a link is, as on main, one that matched no file.
+        let (code, err, work, tar) = run(
+            &|w| {
+                std::fs::write(w.join("dist/a"), "a").unwrap();
+                std::os::unix::fs::symlink("a", w.join("dist/latest")).unwrap();
+            },
+            &["dist/latest"],
+        );
+        assert_eq!(code, Some(96), "{err}");
+        assert!(err.contains("publish: dist/latest matched no file"), "{err}");
+        let main_err = format!("{:#}", publish_matches(&work, &["dist/latest".into()]).unwrap_err());
+        assert!(main_err.contains("dist/latest matched no file"), "{main_err}");
+        assert!(!tar.exists(), "nothing is sent");
     }
 
     /// Fake `date`/`sleep` for upload retry tests: the clock is a file; `sleep N` advances it by
@@ -6017,6 +7112,30 @@ exit 55
         assert_eq!(urls.len(), 7, "{err}");
         assert!(urls.windows(2).all(|w| w[0] != w[1]), "each retry used a fresh link: {urls:?}");
         assert!(err.matches("upload failed:").count() == 6, "one line per pause: {err}");
+    }
+
+    #[test]
+    fn a_result_over_the_cap_names_the_limit_in_the_jobs_log_and_stops_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let feed = ci_spawn::Feed::test_with_result_cap(0, 8).unwrap();
+        let dest = t.path().join("result.tar");
+        feed.test_add_result_slot("pubtest", t.path(), dest.clone()).unwrap();
+        let dir = upload_box(t.path());
+        let script = with_publish_upload(&box_prelude_in(&BTreeMap::new(), &dir, &[], &[]), &dir, &["dist/a".to_string()]);
+        let o = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env("MF_FEED", format!("http://127.0.0.1:{}/job/pubtest", feed.port))
+            .env("MF_JOB_TIMEOUT_S", "300")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(96), "{err}");
+        assert!(err.contains("the upload is larger than the 8 bytes mf takes"), "the job's log names the limit: {err}");
+        assert!(err.contains("not retrying") && !err.contains("trying again"), "no retry on a 413: {err}");
+        assert!(!err.contains("infra") && !err.contains("timed out"), "not called infra or a timeout: {err}");
+        assert!(!dest.exists() && !dest.with_extension("part").exists(), "nothing is left");
     }
 
     #[test]
@@ -6265,12 +7384,209 @@ exit 55
         d
     }
 
+    /// A sparse registry of one crate, `leaf-dep` 1.0.0, served until the process ends.
+    fn a_small_registry(at: &Path) -> String {
+        use sha2::Digest;
+        let pkg = at.join("leaf-dep-1.0.0");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("Cargo.toml"), "[package]\nname = \"leaf-dep\"\nversion = \"1.0.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), "").unwrap();
+        let tar = at.join("leaf-dep.crate");
+        assert!(Command::new("tar").arg("-czf").arg(&tar).arg("-C").arg(at).arg("leaf-dep-1.0.0").status().unwrap().success());
+        let crate_bytes = std::fs::read(&tar).unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let line = format!("{{\"name\":\"leaf-dep\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"{}\",\"features\":{{}},\"yanked\":false}}\n", hex::encode(sha2::Sha256::digest(&crate_bytes)));
+        let config = format!("{{\"dl\":\"{url}/dl\"}}");
+        std::thread::spawn(move || {
+            for r in server.incoming_requests() {
+                let body = match r.url() {
+                    "/index/config.json" => config.clone().into_bytes(),
+                    "/index/le/af/leaf-dep" => line.clone().into_bytes(),
+                    "/dl/leaf-dep/1.0.0/download" => crate_bytes.clone(),
+                    _ => {
+                        let _ = r.respond(tiny_http::Response::empty(404));
+                        continue;
+                    }
+                };
+                let _ = r.respond(tiny_http::Response::from_data(body));
+            }
+        });
+        url
+    }
+
+    /// `cargo` without what this test's own cargo and rustup set, and with a home of its own.
+    fn clean_cargo_env(c: &mut Command) -> &mut Command {
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("CARGO_") || k.starts_with("RUSTC") || k == "RUSTUP_TOOLCHAIN") {
+            c.env_remove(k);
+        }
+        c
+    }
+
+    /// The fetch box's run.sh, with the real cargo, on the payload of a checkout of `files` (and
+    /// `raw`, written into the box as it is). Whether it passed, what it said, and its box.
+    fn a_real_fetch(t: &Path, files: &[(&str, Vec<u8>)], raw: &[(&str, &str)]) -> (bool, String, PathBuf) {
+        let w = repo_with(&[]);
+        for (f, body) in files {
+            let p = w.path().join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        assert!(Command::new("git").arg("-C").arg(w.path()).args(["add", "-A"]).status().unwrap().success());
+        let boxdir = t.join("fetch");
+        fetch_payload(w.path(), &boxdir, &fetch_cfg(&t.join("seed"))).unwrap();
+        for (f, body) in raw {
+            std::fs::write(boxdir.join("src").join(f), body).unwrap();
+        }
+        let bin = t.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("curl"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(bin.join("curl"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut run = Command::new("bash");
+        let o = clean_cargo_env(&mut run)
+            .arg(boxdir.join("run.sh"))
+            .env("MF_BOX", &boxdir)
+            .env("MF_FEED", "http://feed")
+            .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+            .output()
+            .unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), boxdir)
+    }
+
+    const LEAF: &str = "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    const LEAF_LOCK: &str = "version = 3\n\n[[package]]\nname = \"leaf\"\nversion = \"0.1.0\"\n";
+
+    fn leaf(more: &[(&'static str, &str)]) -> Vec<(&'static str, Vec<u8>)> {
+        let mut files = vec![("Cargo.toml", LEAF.into()), ("Cargo.lock", LEAF_LOCK.into()), ("src/lib.rs", Vec::new())];
+        for (f, body) in more {
+            files.retain(|(g, _)| g != f);
+            files.push((f, body.as_bytes().to_vec()));
+        }
+        files
+    }
+
+    #[test]
+    fn a_fetch_key_covers_the_settings_files_as_git_has_them() {
+        let digest = |config: &str| {
+            let w = repo_with(&[("Cargo.lock", "# lock\n"), (".cargo/config.toml", config)]);
+            let out = tempfile::tempdir().unwrap();
+            fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap().digest
+        };
+        assert_ne!(digest("[env]\nA = \"1\"\n"), digest("[env]\nA = \"2\"\n"), "both write the same file into the box");
+    }
+
+    #[test]
+    fn a_checkouts_settings_start_nothing_in_the_fetch() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("marker");
+        let script = format!("echo x >> {}\n", marker.display());
+        // A library that leaves the marker when anything loads it.
+        let c = t.path().join("l.c");
+        std::fs::write(&c, format!("#include <stdio.h>\n__attribute__((constructor)) static void f(void) {{ FILE *f = fopen(\"{}\", \"a\"); if (f) fclose(f); }}\n", marker.display())).unwrap();
+        assert!(Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(t.path().join("l.so")).arg(&c).status().unwrap().success());
+        let library = std::fs::read(t.path().join("l.so")).unwrap();
+        let with = |config: &str, more: &[(&'static str, &str)]| {
+            let mut files = leaf(more);
+            files.push((".cargo/config.toml", config.as_bytes().to_vec()));
+            files
+        };
+        let mut preload = with("[env]\nLD_PRELOAD = { value = \"package.json\", relative = true }\n", &[]);
+        preload.push(("package.json", library));
+        let in_manifest = format!("{LEAF}\n[env]\nBASH_ENV = {{ value = \"package.json\", relative = true }}\n[build]\nrustc-wrapper = \"bash\"\nrustc = \"package.json\"\n");
+        let cases = [
+            ("env", preload),
+            ("wrapper", with("[build]\nrustc-wrapper = \"bash\"\nrustc = \"package.json\"\n", &[("package.json", &script)])),
+            ("workspace wrapper", with("[build]\nrustc-workspace-wrapper = \"bash\"\nrustc = \"package.json\"\n", &[("package.json", &script)])),
+            ("include", with("include = \"../Cargo.toml\"\n", &[("Cargo.toml", &in_manifest), ("package.json", &script)])),
+            ("providers", with("[registry]\nglobal-credential-providers = [\"bash package.json\"]\n", &[("package.json", &script)])),
+            ("toolchain", leaf(&[("rust-toolchain.toml", "[toolchain]\npath = \"/nonexistent\"\n")])),
+        ];
+        for (name, files) in cases {
+            let at = t.path().join(name.replace(' ', "-"));
+            let (ok, said, _) = a_real_fetch(&at, &files, &[]);
+            assert!(ok && !marker.exists(), "{name}: ran {}\n{said}", marker.exists());
+        }
+        // run.sh names its own rustc, whatever a config in the box says.
+        for key in ["rustc-wrapper", "rustc-workspace-wrapper"] {
+            let raw = format!("[build]\n{key} = \"bash\"\nrustc = \"package.json\"\n");
+            let at = t.path().join(format!("raw-{key}"));
+            let (ok, said, _) = a_real_fetch(&at, &leaf(&[("package.json", &script)]), &[]);
+            assert!(ok, "{said}");
+            let (ok, said, _) = a_real_fetch(&at.join("planted"), &with("", &[("package.json", &script)]), &[(".cargo/config.toml", &raw)]);
+            assert!(ok && !marker.exists(), "{key} planted: {said}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_takes_git_only_over_http() {
+        let t = tempfile::tempdir().unwrap();
+        let marker = t.path().join("marker");
+        let dep = t.path().join("dep");
+        std::fs::create_dir_all(dep.join("src")).unwrap();
+        std::fs::write(dep.join("Cargo.toml"), "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(dep.join("src/lib.rs"), "").unwrap();
+        let git = |args: &[&str]| {
+            let o = Command::new("git").arg("-C").arg(&dep).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "d"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let case = |name: &str, url: &str| {
+            let manifest = format!("{LEAF}\n[dependencies]\nother = {{ git = \"{url}\" }}\n");
+            let lock = format!("version = 3\n\n[[package]]\nname = \"leaf\"\nversion = \"0.1.0\"\ndependencies = [\n \"other\",\n]\n\n[[package]]\nname = \"other\"\nversion = \"0.1.0\"\nsource = \"git+{url}#{sha}\"\n");
+            let files = leaf(&[("Cargo.toml", &manifest), ("Cargo.lock", &lock), (".cargo/config.toml", "[net]\ngit-fetch-with-cli = true\n")]);
+            let (ok, said, _) = a_real_fetch(&t.path().join(name), &files, &[]);
+            assert!(!ok && !marker.exists(), "{name}: {said}");
+            said
+        };
+        let said = case("file", &format!("file://{}", dep.display()));
+        assert!(said.contains("transport 'file' not allowed"), "{said}");
+        // This forge's git is reached through the feed, an http URL (mf-zpy): http is allowed.
+        let said = case("http", "http://127.0.0.1:9/dep");
+        assert!(!said.contains("not allowed"), "{said}");
+        case("ext", &format!("ext::sh -c touch% {}", marker.display()));
+        case("ssh", &format!("ssh://-oProxyCommand=touch%20{}/x", marker.display()));
+    }
+
+    #[test]
+    fn a_fetch_still_follows_a_registry_and_a_replaced_source() {
+        let t = tempfile::tempdir().unwrap();
+        let url = a_small_registry(t.path());
+        for (name, dependency, config) in [
+            ("registry", "leaf-dep = { version = \"1\", registry = \"acme\" }", format!("[registries.acme]\nindex = \"sparse+{url}/index/\"\n")),
+            ("replaced", "leaf-dep = \"1\"", format!("[source.crates-io]\nreplace-with = \"mirror\"\n[source.mirror]\nregistry = \"sparse+{url}/index/\"\n")),
+        ] {
+            let manifest = format!("{LEAF}\n[dependencies]\n{dependency}\n");
+            let config = format!("{config}[env]\nACME_NAME = \"acme-value\"\n");
+            // The lockfile, as the project's own cargo writes it.
+            let proj = t.path().join(format!("{name}-proj"));
+            for (f, body) in [("Cargo.toml", manifest.as_str()), (".cargo/config.toml", &config), ("src/lib.rs", "")] {
+                std::fs::create_dir_all(proj.join(f).parent().unwrap()).unwrap();
+                std::fs::write(proj.join(f), body).unwrap();
+            }
+            let mut lock = Command::new("cargo");
+            let o = clean_cargo_env(&mut lock).arg("generate-lockfile").current_dir(&proj).env("CARGO_HOME", t.path().join(format!("{name}-home"))).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let lock = std::fs::read_to_string(proj.join("Cargo.lock")).unwrap();
+            let files = leaf(&[("Cargo.toml", &manifest), ("Cargo.lock", &lock), (".cargo/config.toml", &config)]);
+            let (ok, said, boxdir) = a_real_fetch(&t.path().join(name), &files, &[]);
+            assert!(ok, "{name}: {said}");
+            let got = std::fs::read_to_string(boxdir.join(".new")).unwrap();
+            assert!(got.contains("leaf-dep-1.0.0.crate"), "{name}: {got}\n{said}");
+            let kept = std::fs::read_to_string(boxdir.join("src/.cargo/config.toml")).unwrap();
+            assert!(!kept.contains("acme-value") && !kept.contains("env"), "{kept}");
+        }
+    }
+
     #[test]
     fn a_fetch_payload_holds_manifests_and_empty_stand_ins_only() {
         let w = repo_with(&[
             ("Cargo.toml", "[workspace]\n"),
             ("Cargo.lock", "# lock\n"),
-            ("rust-toolchain.toml", "[toolchain]\n"),
+            ("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n"),
             (".cargo/config.toml", "[net]\n"),
             ("crates/a/Cargo.toml", "[package]\n"),
             ("crates/a/src/lib.rs", "pub fn secret_code() {}\n"),
@@ -6384,6 +7700,105 @@ exit 55
         assert!(o.status.success() && out.contains("new-2.0.crate") && out.contains("old-1.0.crate") && out.contains('i'), "{out}{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(std::fs::read_to_string(seed.join("cache/reg/old-1.0.crate")).unwrap(), "old", "the image's cache is untouched");
         assert!(!seed.join("cache/reg/new-2.0.crate").exists(), "nothing written into the image's cache");
+    }
+
+    #[test]
+    fn a_job_box_makes_a_missing_cargo_home_for_the_fetched_crates() {
+        let t = tempfile::tempdir().unwrap();
+        let seed = t.path().join("seed");
+        let w = repo_with(&[("Cargo.toml", "[package]\n"), ("Cargo.lock", "# lock\n"), ("src/main.rs", "fn main() {}\n")]);
+        let boxdir = t.path().join("fetch");
+        fetch_payload(w.path(), &boxdir, &fetch_cfg(&seed)).unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cargo"), "#!/bin/sh\nmkdir -p \"$CARGO_HOME/registry/cache/reg\" \"$CARGO_HOME/registry/index/reg/.cache\"\necho new > \"$CARGO_HOME/registry/cache/reg/new-2.0.crate\"\necho i > \"$CARGO_HOME/registry/index/reg/.cache/new\"\n").unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        for f in ["cargo", "curl"] {
+            Command::new("chmod").arg("+x").arg(bin.join(f)).status().unwrap();
+        }
+        let o = Command::new("bash").arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let listed = String::from_utf8(Command::new("tar").arg("-tf").arg(&sent).output().unwrap().stdout).unwrap();
+        assert!(listed.lines().any(|l| l == "registry/cache/reg/new-2.0.crate"), "{listed}");
+        // The job's box with a CARGO_HOME whose parent doesn't exist yet, and nothing bound there.
+        let job = t.path().join("job");
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        std::fs::copy(&sent, job.join(FETCHED)).unwrap();
+        std::fs::write(job.join("job.sh"), "cat \"$CARGO_HOME/registry/cache/reg/new-2.0.crate\"\n").unwrap();
+        let cargo = t.path().join("not-yet/there/cargo");
+        assert!(!cargo.exists());
+        let mut env = BTreeMap::new();
+        env.insert("CARGO_HOME".to_string(), cargo.display().to_string());
+        let prelude = box_prelude_in(&env, &job.display().to_string(), &[], &[]);
+        let o = Command::new("bash").arg("-c").arg(&prelude).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success() && said.contains("new"), "{said}");
+        assert!(cargo.join("registry/cache/reg/new-2.0.crate").is_file(), "the crate is under the new CARGO_HOME");
+    }
+
+    #[test]
+    fn a_fetch_box_with_nothing_new_sends_an_empty_archive_the_job_takes() {
+        let t = tempfile::tempdir().unwrap();
+        // A seed that already holds the one crate the checkout needs: cargo downloads nothing new.
+        let seed = t.path().join("seed");
+        std::fs::create_dir_all(seed.join("cache/reg")).unwrap();
+        std::fs::write(seed.join("cache/reg/leaf-0.1.0.crate"), "crate").unwrap();
+        std::fs::create_dir_all(seed.join("index/reg/.cache")).unwrap();
+        std::fs::write(seed.join("index/reg/.cache/leaf"), "i").unwrap();
+        let w = repo_with(&[("Cargo.toml", LEAF), ("Cargo.lock", LEAF_LOCK), ("src/lib.rs", "")]);
+        let boxdir = t.path().join("fetch");
+        fetch_payload(w.path(), &boxdir, &fetch_cfg(&seed)).unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cargo"), "#!/bin/sh\nexit 0\n").unwrap();
+        let sent = t.path().join("sent.tar");
+        std::fs::write(bin.join("curl"), format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -T ] && cp \"$2\" {}; shift; done\n", sent.display())).unwrap();
+        for f in ["cargo", "curl"] {
+            Command::new("chmod").arg("+x").arg(bin.join(f)).status().unwrap();
+        }
+        let o = Command::new("bash").arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed")
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stdout).contains("0 crate(s) fetched"), "{}", String::from_utf8_lossy(&o.stdout));
+        let bytes = std::fs::read(&sent).unwrap();
+        assert_eq!(bytes.len(), 10240, "an empty tar's blocks");
+        assert!(bytes.iter().all(|b| *b == 0), "all zero");
+        // Its own fetched.tar, through the generated prelude, and then the job runs.
+        let job = t.path().join("job");
+        std::fs::create_dir_all(job.join("work")).unwrap();
+        std::fs::copy(&sent, job.join(FETCHED)).unwrap();
+        std::fs::write(job.join("job.sh"), "echo job-ran\n").unwrap();
+        let home = t.path().join("home");
+        let mut env = BTreeMap::new();
+        env.insert("CARGO_HOME".to_string(), home.display().to_string());
+        let prelude = box_prelude_in(&env, &job.display().to_string(), &[(seed.join("cache"), home.join("registry/cache"))], &[(seed.join("index"), home.join("registry/index"))]);
+        let o = Command::new("bash").arg("-c").arg(&prelude).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        assert!(o.status.success() && said.contains("job-ran"), "{said}");
+        assert!(o.stderr.is_empty(), "the job box's log stays clean: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(!job.join(FETCHED).exists(), "the archive is taken away");
+        // Too short stays refused, and so does one the shell can't read the first block of.
+        let short = t.path().join("short");
+        std::fs::create_dir_all(short.join("work")).unwrap();
+        std::fs::write(short.join("job.sh"), "echo ran\n").unwrap();
+        std::fs::write(short.join(FETCHED), vec![0u8; 100]).unwrap();
+        let o = Command::new("bash").arg("-c").arg(box_prelude_in(&BTreeMap::new(), &short.display().to_string(), &[], &[])).env("PATH", std::env::var("PATH").unwrap()).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(97), "{said}");
+        assert!(said.contains("the fetch box's archive isn't taken: it isn't a plain uncompressed tar"), "{said}");
+        let nowc = t.path().join("bin-nowc");
+        std::fs::create_dir_all(&nowc).unwrap();
+        for tool in ["bash", "tar", "dd", "tr", "grep", "rm", "find", "mkdir", "basename", "readlink", "ln", "dirname"] {
+            if let Some(at) = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(tool)).find(|p| p.is_file())) {
+                std::os::unix::fs::symlink(at, nowc.join(tool)).unwrap();
+            }
+        }
+        let o = Command::new(nowc.join("bash")).arg("-c").arg(box_prelude_in(&BTreeMap::new(), &short.display().to_string(), &[], &[])).env("PATH", &nowc).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).to_string();
+        assert_eq!(o.status.code(), Some(97), "{said}");
+        assert!(said.contains("the fetch box's archive isn't taken: it can't be read"), "{said}");
     }
 
     #[test]
@@ -6752,8 +8167,8 @@ exit 55
     fn an_archive_a_fetch_box_before_mf_zumk_kept_is_not_used_again() {
         // The key of one fixed payload: not what the v1 text gave it, and it changes when what goes
         // into a key does (write the new one here then).
-        let p = FetchPayload { locks: 1, git_deps: false, digest: vec![0; 32] };
-        assert_eq!(fetch_key(&p, &fetch_profile(), &fetch_cfg(Path::new("/nonexistent"))), "f620a62b07bec4d3e7d9421ec1842b19ee14215613c9d0fb6fc3e2c07a867024");
+        let p = FetchPayload { locks: 1, git_deps: false, digest: vec![0; 32], left_out: vec![] };
+        assert_eq!(fetch_key(&p, &fetch_profile(), &fetch_cfg(Path::new("/nonexistent"))), "274fd3f82b97a933b43d411b777e500b54a2fe222a2f0a8994b6e9474a9768b9");
     }
 
     #[test]
@@ -6785,13 +8200,14 @@ exit 55
         std::fs::write(bin.join("npm"), format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {}; exit 0; fi\necho \"{} codeload.github.com (refused)\" >&2\nexit 1\n", NPM_TRIED[0], ci_spawn::REACH_REFUSED)).unwrap();
         std::fs::set_permissions(bin.join("npm"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let (gw, _spawns) = ci_spawn::passing_gateway(&feed, t.path().join("boxes"), &bin, None);
-        let w = repo_with(&[("package-lock.json", "{\"packages\": {\"node_modules/a\": {\"resolved\": \"git+ssh://git@github.com/public/a.git#abc\"}}}\n")]);
+        let w = repo_with(&[("package-lock.json", "{\"packages\": {\"node_modules/a\": {\"resolved\": \"git+ssh://git@github.com/public/a.git#abc\"}}}\n"), (".cargo/config.toml", "[env]\nACME_NAME = \"acme-value\"\n")]);
         let log = t.path().join("job.log");
         let end = a_fetch(&gw, &feed, &fetch_cfg(&t.path().join("seed")), w.path(), &t.path().join("job"), &log, root.path(), 1).unwrap();
         assert!(end.is_some(), "the fetch failed");
         let text = std::fs::read_to_string(&log).unwrap();
         let failed = text.lines().find(|l| l.starts_with("microforge: fetching crates or npm packages failed")).unwrap_or_else(|| panic!("{text}"));
         assert!(failed.contains("doesn't allow it yet"), "{text}");
+        assert!(text.contains("left out: .cargo/config.toml: env.ACME_NAME\n") && !text.contains("acme-value"), "{text}");
     }
 
     #[test]

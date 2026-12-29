@@ -503,6 +503,16 @@ mod tests {
         // A real file named with U+FFFD is that file, not a stand-in for the bytes.
         let real = put("agent/real", ".mf/workflows/b\u{fffd}d.yml".as_bytes());
         assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &real).unwrap(), vec![".mf/workflows/b\u{fffd}d.yml".to_string()]);
+        // A non-ASCII name that is UTF-8 is protected by its name as much as any other.
+        let uni = put("agent/uni", ".mf/workflows/b\u{fc}ild.yml".as_bytes());
+        assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &uni).unwrap(), vec![".mf/workflows/b\u{fc}ild.yml".to_string()]);
+        let before = super::protected_digest(&f.bare, main.as_deref(), &uni, &[".mf/workflows/b\u{fc}ild.yml".to_string()]).unwrap();
+        f.git(&["checkout", "-q", "-B", "agent/uni2", "agent/uni"]);
+        std::fs::write(f.d.path().join("w/.mf/workflows/b\u{fc}ild.yml"), "y\n").unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "changed"]);
+        let uni2 = f.publish("agent/uni2");
+        assert_ne!(before, super::protected_digest(&f.bare, main.as_deref(), &uni2, &[".mf/workflows/b\u{fc}ild.yml".to_string()]).unwrap());
         let docs = put("agent/docs", b"docs/b\xffd.md");
         assert_eq!(super::human_only_changes(&f.bare, main.as_deref(), &docs).unwrap(), Vec::<String>::new(), "not protected: no matter");
     }

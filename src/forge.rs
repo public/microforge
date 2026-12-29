@@ -2519,7 +2519,7 @@ impl Forge {
         const LOOK: usize = 200;
         let repo = self.repo(repo_name)?;
         let main = git::resolve(&repo, MAIN)?.ok_or_else(|| Error::NotFound("no main to tag".into()))?;
-        let signed = crate::ci_publish::signed_publishes(&repo);
+        let signed = self.signed_on_main(&repo)?;
         if signed.is_empty() {
             return Ok((main, Some("main's head".into())));
         }
@@ -2527,9 +2527,7 @@ impl Forge {
         for (i, sha) in git::rev_list(&repo, &main, None, LOOK)?.into_iter().enumerate() {
             // Signed, and (for a tag naming a version) that version's build (mf-wgx.13, Wicket).
             let built = signed.iter().all(|p| {
-                self.package_version(repo_name, &p.package, &p.version_for(&sha)).is_ok_and(|v| {
-                    !v.unfinished && v.files.iter().any(|f| f.name.ends_with(".sig")) && crate::policy::tag_version(name).is_none_or(|x| v.files.iter().filter(|f| f.name.ends_with(".sig")).all(|f| crate::policy::file_is_version(&f.name, x)))
-                })
+                self.releasable(repo_name, p, &sha).is_ok_and(|v| crate::policy::tag_version(name).is_none_or(|x| v.files.iter().filter(|f| f.name.ends_with(".sig")).all(|f| crate::policy::file_is_version(&f.name, x))))
             });
             if built {
                 let why = match i {
@@ -2565,17 +2563,9 @@ impl Forge {
         // sign each file's name and sha256, and the run that built it. A signed build exists only
         // if its whole run passed (mf-3mx), so only a green commit can be tagged.
         let mut releases = vec![];
-        for publish in crate::ci_publish::signed_publishes(&repo) {
+        for publish in self.signed_on_main(&repo)? {
             let built = publish.version_for(sha);
-            let v = match self.package_version(repo_name, &publish.package, &built) {
-                Ok(v) if !v.unfinished && v.files.iter().any(|f| f.name.ends_with(".sig")) => v,
-                _ => {
-                    return Err(Error::Refused(json!({
-                        "error": format!("{} has no signed {} build: tag a commit whose run passed (its build is signed and published only then)", &sha[..12.min(sha.len())], publish.package),
-                        "sha": sha,
-                    })));
-                }
-            };
+            let v = self.releasable(repo_name, &publish, sha).map_err(|why| Error::Refused(json!({ "error": why, "sha": sha })))?;
             // A tag naming a version releases only that version's build (mf-wgx.13, Wicket): tagging
             // v0.0.2 before the version bump would release a 0.0.1 binary as v0.0.2, for good.
             let off = crate::policy::tag_version(name).and_then(|x| v.files.iter().find(|f| f.name.ends_with(".sig") && !crate::policy::file_is_version(&f.name, x)).map(|f| (x, f)));
@@ -2611,14 +2601,55 @@ impl Forge {
         Ok(())
     }
 
-    /// Whether a release holds tag `name` (mf-wgx.13): its release package has a version so named.
-    /// Such a tag is locked, as GitHub's immutable releases lock theirs: never moved or deleted,
-    /// its name never reused.
+    /// The publish blocks a tag releases; refused where main's workflows can't be read.
+    fn signed_on_main(&self, repo: &Path) -> Result<Vec<crate::workflow::Publish>> {
+        crate::ci_publish::signed_publishes(repo).map_err(|e| Error::Refused(json!({ "error": format!("mf can't tell which builds main's workflows sign, so tags nothing: {e:#}") })))
+    }
+
+    /// The signed build of `sha` that a tag may release: whole, made by CI, and of this commit;
+    /// else why not. The one check of every way a tag releases.
+    fn releasable(&self, repo_name: &str, publish: &crate::workflow::Publish, sha: &str) -> std::result::Result<crate::packages::VersionInfo, String> {
+        let short = |s: &str| s[..12.min(s.len())].to_string();
+        let (package, built) = (&publish.package, publish.version_for(sha));
+        let no_build = || format!("{} has no signed {package} build: tag a commit whose run passed (its build is signed and published only then)", short(sha));
+        let v = match self.package_version(repo_name, package, &built) {
+            Ok(v) if !v.unfinished && v.files.iter().any(|f| f.name.ends_with(".sig")) => v,
+            Ok(_) => return Err(no_build()),
+            Err(Error::NotFound(_)) => return Err(no_build()),
+            Err(e) => return Err(format!("{package} {built} can't be read: {e}")),
+        };
+        if v.created_by != crate::ci::CI_PUBLISHER {
+            return Err(format!("{package} {built} was uploaded by {}, not built by CI: it is not released", v.created_by));
+        }
+        if let Some(of) = v.commit.as_deref().filter(|c| *c != sha) {
+            return Err(format!("{package} {built} is the build of commit {}, not of {}: a tag releases only its own commit's build", short(of), short(sha)));
+        }
+        Ok(v)
+    }
+
+    /// Whether a release holds tag `name` (mf-wgx.13): a release package has a version of CI's so
+    /// named, whatever main's workflows say now. Such a tag is locked, as GitHub's immutable
+    /// releases lock theirs: never moved or deleted, its name never reused. Locked too where the
+    /// packages can't be read.
     pub fn tag_locked(&self, repo_name: &str, name: &str) -> bool {
-        let Ok(repo) = self.repo(repo_name) else { return true };
-        // Every trigger's: a release made by a push holds its tag when the workflow changes.
-        let signed = crate::ci_publish::publishers(&repo).unwrap_or_else(|_| crate::ci_publish::signed_publishes(&repo));
-        signed.iter().filter(|p| !p.sign.is_empty()).any(|p| self.package_version(repo_name, &crate::ci_publish::release_package(&p.package), name).is_ok())
+        self.released_as(repo_name, name).unwrap_or_else(|e| {
+            eprintln!("mf: {repo_name}: reading whether a release holds tag {name}: {e:?}");
+            true
+        })
+    }
+
+    fn released_as(&self, repo_name: &str, name: &str) -> Result<bool> {
+        self.repo(repo_name)?;
+        // No version has such a name.
+        if !valid_name(name) {
+            return Ok(false);
+        }
+        for package in self.packages.packages(repo_name)?.iter().filter(|p| p.ends_with("-release")) {
+            if self.packages.version(repo_name, package, name)?.is_some_and(|v| v.created_by == crate::ci::CI_PUBLISHER) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Copies a planned tag's builds to their release packages (as CI, who alone makes their
@@ -2645,9 +2676,9 @@ impl Forge {
         let repo = self.repo(repo_name)?;
         // The tag exists now (git made it), so plan without that check: the rest holds as checked.
         let mut releases = vec![];
-        for publish in crate::ci_publish::signed_publishes(&repo) {
+        for publish in self.signed_on_main(&repo)? {
             let built = publish.version_for(sha);
-            let v = self.package_version(repo_name, &publish.package, &built)?;
+            let v = self.releasable(repo_name, &publish, sha).map_err(|why| Error::Refused(json!({ "error": why, "sha": sha })))?;
             let release = crate::ci_publish::release_package(&publish.package);
             releases.push(TagRelease { package: publish.package.clone(), built, release, version: v });
         }
