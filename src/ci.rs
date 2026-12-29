@@ -9055,6 +9055,169 @@ exit 55
         })
     }
 
+    /// A gateway for mf-4pra: a recorded job box that never fetched its payload and ended with
+    /// exit 97 (wicket's bootstrap). Its `children` answer has today's wicket shape: state and
+    /// status text `failed (exit status: 97)`, exit a JSON string with no code, ended_at set and no
+    /// node. `case` places the box's run_finished message relative to the adopted slot's setup:
+    /// "before" (held before the restart), "during" (arrives just as the slot is made) or "after"
+    /// (lost, as wicket refused pre-restart ends, so only children and the probe can say it ended).
+    fn unfetched_exit_97_gateway(feed: &ci_spawn::Feed, case: &'static str) -> (String, String, String) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let feed_port = feed.port;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let run = format!("run_01unfetched4pra{n}");
+        let name = format!("mf-ci-unfetched-{n}");
+        let r = run.clone();
+        let nm = name.clone();
+        let sent = Arc::new(AtomicBool::new(false));
+        let s = sent.clone();
+        let child_calls = Arc::new(AtomicUsize::new(0));
+        let cc = child_calls.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let tool = v["params"]["name"].as_str().unwrap();
+                if tool == "await_message" {
+                    let give = matches!((case, s.swap(true, Ordering::SeqCst)), ("before", false) | ("during", false));
+                    if case == "during" {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let text = if give {
+                        ci_spawn::real_end_message(&r, &nm, ci_spawn::RestartEnd::Failed(97))
+                    } else {
+                        std::thread::sleep(Duration::from_millis(30));
+                        "no message".to_string()
+                    };
+                    let resp = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                    req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+                    continue;
+                }
+                let text = match tool {
+                    "connect" => format!("linked: parent at 127.0.0.1:{feed_port}"),
+                    "expose" => format!("exposed {}", v["params"]["arguments"]["port"]),
+                    "children" => {
+                        // At the restart wicket lists the box running (so an old mf adopts it);
+                        // right after the slot is set up the box has ended with bootstrap exit 97,
+                        // and children reports today's real ended shape.
+                        if cc.fetch_add(1, Ordering::SeqCst) == 0 {
+                            serde_json::json!({ "children": [{
+                                "run": r, "name": nm, "kind": "program", "state": "running",
+                                "exit": serde_json::Value::Null, "meta": null,
+                                "started_at": 1797894000, "ended_at": null,
+                                "adopted_from": null, "survive_parent": null
+                            }] }).to_string()
+                        } else {
+                            let status = "failed (exit status: 97)";
+                            let exit = serde_json::json!({
+                                "status": status, "cause": null, "note": null, "seconds": 0,
+                                "model_requests": 0, "input_tokens": 0, "cache_read_input_tokens": 0,
+                                "cache_creation_input_tokens": 0, "input_tokens_total": 0,
+                                "output_tokens": 0, "model_spent": { "requests": 0, "input_tokens": 0, "output_tokens": 0 },
+                                "pending_requests": []
+                            }).to_string();
+                            serde_json::json!({ "children": [{
+                                "run": r, "name": nm, "kind": "program",
+                                "state": status, "status": status, "exit": exit,
+                                "meta": null, "started_at": 1797894000, "ended_at": 1797894300,
+                                "adopted_from": null, "survive_parent": null
+                            }] }).to_string()
+                        }
+                    }
+                    "spawn" => panic!("an unfetched recorded box should be settled, not spawned beside"),
+                    other => panic!("unexpected tool {other}"),
+                };
+                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": text }] } });
+                req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/mcp"), run, name)
+    }
+
+    #[test]
+    fn an_unfetched_box_that_ends_with_exit_97_right_after_a_restart_settles_in_bounded_time() {
+        // mf-4pra: a restarted mf finds a recorded job box that never fetched its payload and ends
+        // with wicket's bootstrap exit 97 right after adoption; its run_finished may be held before,
+        // arrive during the slot's setup, or be lost (wicket refused pre-restart ends, wk-et5bu),
+        // when only wicket's children reports the real end shape. The job must either run again in
+        // a new box (queued in the spool) or be recorded as an infrastructure failure, in bounded
+        // time, and a drain must see nothing still going. Red before mf-hg1.3, which stopped
+        // adopting an unfetched box and probed quickly enough for an ended one.
+        for case in ["before", "during", "after"] {
+            let f = crate::testfx::fx();
+            let feed = ci_spawn::Feed::shared(0).unwrap();
+            feed.offer_to_children("http://test/mcp").ok();
+            let _children = tempfile::tempdir().unwrap();
+            let (gw, run, name) = unfetched_exit_97_gateway(feed, case);
+            std::fs::write(
+                &f.forge.root.config,
+                format!(
+                    "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                    feed.port
+                ),
+            )
+            .unwrap();
+            let sha = f.commit_file("agent/mf-4pra", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+            let started = chrono::Utc::now().to_rfc3339();
+            let note: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+                "status": "running", "run": 42, "sha": sha, "ref": "refs/heads/agent/mf-4pra", "started": started,
+                "log": "mf ci log 42", "pushed_by": "alex", "worker": "old:gone",
+                "jobs": [{ "job": "ci/test", "runs_on": "default", "status": "running", "attempt": 1, "started": started }]
+            }))
+            .unwrap();
+            f.forge.write_ci_note(&f.bare, &note).unwrap();
+            let dirs = tempfile::tempdir().unwrap();
+            let log = log_file(&f.forge.root.logs_dir().join("r"), 42, Some("ci/test"));
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let row = crate::store::SpawnBox {
+                secret: format!("unfetched-{case}"),
+                worker: "old:gone".into(),
+                run_id: run.clone(),
+                name: Some(name),
+                fetched: false,
+                repo: "r".into(),
+                git_ref: "refs/heads/agent/mf-4pra".into(),
+                sha: sha.clone(),
+                run: 42,
+                job: "ci/test".into(),
+                log: log.display().to_string(),
+                timeout_s: 60,
+                started: chrono::Utc::now().timestamp(),
+                dir: dirs.path().join("box").display().to_string(),
+                tarball: None,
+                result: None,
+                out: None,
+                job_box: true,
+            };
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            crate::store::spawn_box_add(&c, &row).unwrap();
+            drop(c);
+            let forge = Arc::new(Forge::new(f.forge.root.clone()));
+            recover(&forge, chrono::Utc::now());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let settled = loop {
+                let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+                let requeued = note.status == "queued" && note.summary.as_deref() == Some(REQUEUED);
+                let infra = note.status == "error" && note.jobs.iter().all(|j| j.status != "running" && j.status != "queued");
+                let going = crate::ci_drain::drain(None).1.iter().any(|(r, s)| r == "r" && s == &sha);
+                if (requeued || infra) && !going {
+                    break note;
+                }
+                assert!(Instant::now() < deadline, "{case}: mf-4pra: the run is not settled in bounded time: {note:?}, still going: {going}");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            if settled.status == "queued" {
+                assert!(crate::store::spool_waiting(&c).unwrap().iter().any(|j| j.sha == sha), "{case}: the job is queued to run again in a new box: {settled:?}");
+            }
+            assert!(crate::store::spawn_boxes(&c).unwrap().iter().all(|b| b.sha != sha), "{case}: the old unfetched box is not left on record: {settled:?}");
+        }
+    }
+
     #[test]
     fn a_box_that_ended_nonzero_gives_the_job_a_failed_verdict() {
         let (f, holder, _children, _record, sha, _feed) = ended_box_case("echo failed-before-restart\nexit 7\n", ci_spawn::RestartEnd::Failed(7), "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
