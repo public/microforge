@@ -136,6 +136,25 @@ body.review code:not(.ma-id), body.review #sub code:not(.ma-id) { font-size: 1em
 #out { margin-top: var(--ma-lh); color: var(--ma-fg-2); }
 #out:empty { display: none; }
 
+/* The approval page (mf-up6x): the protected diff stays in the page's columns and wraps inside
+   itself, its lines use ma's role colours (which follow light and dark), and its answer sits at
+   the button where the person just pressed. Every rule is scoped to this page. */
+body.mf-approve #who { color: var(--ma-fg-2); font: var(--ma-weight) var(--ma-size-label) / var(--ma-lh) var(--ma-sans); overflow-wrap: anywhere; }
+body.mf-approve #review { min-width: 0; }
+body.mf-approve #review h2, body.mf-approve #review a { overflow-wrap: anywhere; }
+body.mf-approve #review pre, body.mf-approve #action { max-width: 100%; margin-block: var(--ma-h); }
+body.mf-approve #review > a { display: inline-block; margin-block: var(--ma-h); }
+body.mf-approve a:focus-visible { outline: 2px solid var(--ma-focus); outline-offset: 3px; }
+body.mf-approve #review .ma-facts { margin-block: var(--ma-h) 0; }
+body.mf-approve #review > .ma-callout, body.mf-approve #review > p { margin-block: var(--ma-h); overflow-wrap: anywhere; }
+body.mf-approve #review > p { color: var(--ma-fg-2); font: var(--ma-weight) var(--ma-size-label) / var(--ma-lh) var(--ma-sans); }
+body.mf-approve #diff .add { color: var(--ma-b-text); }
+body.mf-approve #diff .del { color: var(--ma-a-text); }
+body.mf-approve #out { display: block; margin-block: 0; }
+body.mf-approve #out:not(:empty) { margin-block: var(--ma-h) 0; color: var(--ma-fg); font: var(--ma-weight-strong) var(--ma-size-body) / var(--ma-lh) var(--ma-sans); overflow-wrap: anywhere; }
+body.mf-approve #onward { margin-block: var(--ma-h) 0; }
+body.mf-approve #out, body.mf-approve #go { scroll-margin-block: var(--ma-h); }
+
 /* What the machine says, in its voice: a command to approve, and a run's log, which is its own dark
    place (the log element carries ma-dark). */
 pre { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: var(--ma-lh); padding: var(--ma-lh) var(--ma-r3); background: var(--ma-raised); }

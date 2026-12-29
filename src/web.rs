@@ -1204,7 +1204,7 @@ mod tests {
         // mf-d5b: the re-vendored ma supplies the section heads, record lists, ids, quote and
         // form; mf's own table and phone CSS is gone, and its stylesheet got shorter.
         let css = include_str!("../assets/mf.css");
-        assert!(css.lines().count() < 150, "mf.css is {} lines, down from 164", css.lines().count());
+        assert!(css.lines().count() < 170, "mf.css is {} lines, still small", css.lines().count());
         assert!(!css.contains("table") && !css.contains("@media (max-width: 40rem)"), "rows wrap with ma's .ma-list, not mf's tables");
         let parts = include_str!("../assets/ma/styles/parts.css");
         for part in [".ma-section-head", ".ma-list", ".ma-row-actions", ".ma-id", ".ma-usage", ".ma-form"] {
@@ -1217,6 +1217,29 @@ mod tests {
             assert!(page.contains("copyIds()"), "ma-id buttons copy");
         }
         assert!(crate::passkeys::enrol_page().contains("class=\"ma-form\""), "the enrol form is on ma's subgrid");
+    }
+
+    #[test]
+    fn no_page_mf_serves_uses_inline_styles_the_csp_would_block() {
+        // mf-up6x: every page's response carries style-src 'self', so an inline <style> or style=
+        // attribute is blocked in the browser. This runs everywhere, including CI without Chromium.
+        let pages = [
+            ("ci", super::ci_page()),
+            ("packages", super::packages_page()),
+            ("queue", super::queue_page()),
+            ("branches", super::branches_page()),
+            ("needs", super::needs_page()),
+            ("review", super::review_page()),
+            ("enrol", crate::passkeys::enrol_page()),
+            ("approve", crate::passkeys::approve_page()),
+            ("signin", crate::passkeys::signin_page()),
+        ];
+        for (name, page) in pages {
+            let tight: String = page.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+            assert!(!tight.contains("<style"), "the {name} page has an inline <style>, blocked by style-src 'self'");
+            assert!(!tight.contains("style="), "the {name} page sets a style attribute (quoted or unquoted), blocked by style-src 'self'");
+            assert!(!tight.contains("setattribute('style'") && !tight.contains("setattribute(\"style\"") && !tight.contains("setattribute(`style`"), "the {name} page sets a style attribute from script, blocked by style-src 'self'");
+        }
     }
 
     /// A small DOM for running a page's own scripts in node (mf-7sx1): elements with children,

@@ -801,62 +801,106 @@ document.getElementById('go').onclick = async () => {{ try {{
 
 /// `GET /ui/approve/<id>`: shows the action and signs it. For a merge it shows the protected
 /// files' diff first and in full (mf-sxdi.2), then the branch's title, author and reviewer and
-/// links; it reads on a phone: the diff block wraps or scrolls inside itself, the page never does.
+/// links; it reads on a phone: the diff wraps in the page's columns, and the page never scrolls
+/// sideways. A failed load hides the action and button and says what happened.
 pub fn approve_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<style>
-body {{ overflow-x: hidden; }}
-#review pre, #action {{ max-width: 100%; box-sizing: border-box; margin: .5rem 0; padding: .5rem; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font-size: .85rem; background: rgba(127,127,127,.12); }}
-#review #diff {{ max-height: 70vh; overflow-y: auto; }}
-#review dl {{ display: grid; grid-template-columns: max-content 1fr; gap: .25rem .75rem; margin: .5rem 0; }}
-#review h2, #review a, #who {{ overflow-wrap: anywhere; }}
-#review dd {{ margin: 0; overflow-wrap: anywhere; min-width: 0; }}
-#review .warn {{ border: 2px solid #c33; padding: .5rem; overflow-wrap: anywhere; }}
-.add {{ color: #1a7f37; }} .del {{ color: #c33; }}
-</style>
-<h1>Approve</h1><p id="who"></p><div id="review"></div><pre id="action">…</pre><button id="go" disabled>Approve with my passkey</button><div id="out"></div>
+<script>document.body.classList.add('mf-approve');</script>
+<h1>Approve</h1><p id="who"></p><div id="review"></div><pre id="action">…</pre><div id="out" role="status" aria-live="polite" aria-atomic="true"></div><button id="go" disabled>Approve with my passkey</button><p id="onward"><a href="/ui/needs">What needs you</a></p>
 <script>
 const id = location.pathname.split('/').pop(); let o;
 function el(t, c, text) {{ const e = document.createElement(t); if (c) e.className = c; if (text != null) e.textContent = text; return e; }}
+function callout(text, tone) {{ const c = el('div', 'ma-callout', text); if (tone) c.dataset.tone = tone; return c; }}
 function showReview(r) {{
   const box = document.getElementById('review'); if (!r) return true;
-  if (r.problem) box.append(el('p', 'warn', r.problem));
+  if (r.problem) box.append(callout(r.problem, 'problem'));
   if (r.diff != null) {{
     box.append(el('h2', null, 'Protected files: ' + (r.paths || []).join(', ')));
-    const d = el('pre'); d.id = 'diff'; d.tabIndex = 0;
+    const d = el('pre'); d.id = 'diff';
     for (const line of r.diff.split('\n')) {{ const s = el('span', line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : null, line + '\n'); d.append(s); }}
     box.append(d);
     if (r.diff_cut) box.append(el('p', null, 'The diff is cut here: read the rest in the full diff.'));
   }}
-  const dl = el('dl');
-  for (const [k, v] of [['Branch', r.branch], ['Title', r.title], ['Author', r.author], ['Commit author', r.commit_author || ''], ['Pushed by', r.pushed_by || 'none recorded'], ['Co-authors', (r.co_authors || []).join(', ') || 'none'], ['Reviewer', r.reviewer || 'none recorded'], ['Commit', r.sha]]) {{ dl.append(el('dt', null, k), el('dd', null, v)); }}
+  const dl = el('dl', 'ma-facts');
+  for (const [k, v] of [['Branch', r.branch], ['Title', r.title], ['Author', r.author], ['Commit author', r.commit_author || ''], ['Pushed by', r.pushed_by || 'none recorded'], ['Co-authors', (r.co_authors || []).join(', ') || 'none'], ['Reviewer', r.reviewer || 'none recorded'], ['Commit', r.sha]]) {{
+    const exact = k === 'Branch' || k === 'Commit';
+    dl.append(el('dt', null, k), el('dd', exact ? 'ma-exact' : null, v));
+  }}
   box.append(dl);
   if (r.links) {{ const a = el('a', null, 'The whole diff and review'); a.href = r.links.review; box.append(a); }}
   return r.diff_ok;
 }}
-async function load() {{ try {{ const r = await fetch('/api/approvals/' + id + '/options'); o = await r.json(); if (!r.ok) throw new Error(o.error || r.status);
-  document.getElementById('who').textContent = 'Asked of ' + o.user + ':'; document.getElementById('action').textContent = o.action;
+function fail(text) {{
+  document.getElementById('who').hidden = true;
+  document.getElementById('action').hidden = true;
+  const go = document.getElementById('go'); go.hidden = true; go.disabled = true;
+  say(text);
+}}
+function revealAnswer() {{
+  const out = document.getElementById('out');
+  const said = out.textContent ? out : document.querySelector('#review .ma-callout');
+  const go = document.getElementById('go');
+  if (said) said.scrollIntoView({{block: 'nearest'}});
+  if (!go.hidden) go.scrollIntoView({{block: 'nearest'}});
+  if (said) said.scrollIntoView({{block: 'nearest'}});
+}}
+async function load() {{
+  let r, data;
+  try {{ r = await fetch('/api/approvals/' + id + '/options'); }} catch (e) {{
+    fail('mf could not be reached, so this approval did not load. Check the connection and reload the page.');
+    return false;
+  }}
+  try {{ data = await r.json(); }} catch (e) {{ data = null; }}
+  if (r.status === 404) {{ fail('No approval has this id. Check the link, or ask for a new approval.'); return false; }}
+  if (!r.ok || !data) {{
+    const said = data && data.error ? String(data.error) : 'HTTP ' + r.status;
+    fail('mf could not load this approval. Reload the page, or ask for a new approval. The server said: ' + said + (/[.!?]$/.test(said) ? '' : '.'));
+    return false;
+  }}
+  o = data;
+  const who = document.getElementById('who'), action = document.getElementById('action'), go = document.getElementById('go');
+  who.hidden = false; action.hidden = false; go.hidden = false;
+  who.textContent = 'Asked of ' + o.user + ':'; action.textContent = o.action;
   const box = document.getElementById('review'); box.replaceChildren();
-  if (o.message) box.append(el('p', 'warn', o.message));
+  if (o.message) box.append(callout(o.message, ['approved', 'merged'].includes(o.state) ? 'info' : ['parked', 'idle'].includes(o.state) ? null : 'problem'));
   if (o.note) box.append(el('p', null, o.note));
   if (o.current) {{ const a = el('a', null, 'The request that stands now'); a.href = o.current; box.append(a); }}
-  document.getElementById('go').disabled = !!o.message || !showReview(o.review);
+  go.disabled = !!o.message || !showReview(o.review);
   return true;
-}} catch (e) {{ say(e.message); return false; }} }}
+}}
 load();
 // Disabled while signing, so there is one get() at a time; load() enables it again only if the
-// request can still be signed.
-document.getElementById('go').onclick = async () => {{ document.getElementById('go').disabled = true; say(''); try {{
-  const s = await post('/api/approvals/' + id + '/challenge', {{action: o.action}});
-  const c = await navigator.credentials.get({{publicKey: {{challenge: unb64u(s.challenge), rpId: s.rpId, allowCredentials: s.allowCredentials.map(x => ({{...x, id: unb64u(x.id)}})), userVerification: 'required', timeout: s.timeout}}}});
-  await post('/api/approvals/' + id + '/finish', {{challenge_id: s.challenge_id, id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
-  say('Approved.');
-}} catch (e) {{
-  // The answer to finish can be lost after it approved: the request says which.
-  const known = await load();
-  say(!known ? 'Could not tell whether it was approved: reload the page. (' + e.message + ')' : o.state === 'approved' ? 'Approved.' : 'Not approved: ' + e.message);
-}} }};
+// request can still be signed. A held Enter must not start another signing when focus returns.
+document.getElementById('go').addEventListener('keydown', e => {{ if (e.repeat) e.preventDefault(); }});
+document.getElementById('go').onclick = async () => {{
+  const go = document.getElementById('go'); go.disabled = true; say('Waiting for your passkey…'); revealAnswer();
+  try {{
+    const s = await post('/api/approvals/' + id + '/challenge', {{action: o.action}});
+    const c = await navigator.credentials.get({{publicKey: {{challenge: unb64u(s.challenge), rpId: s.rpId, allowCredentials: s.allowCredentials.map(x => ({{...x, id: unb64u(x.id)}})), userVerification: 'required', timeout: s.timeout}}}});
+    await post('/api/approvals/' + id + '/finish', {{challenge_id: s.challenge_id, id: c.id, clientDataJSON: b64u(c.response.clientDataJSON), authenticatorData: b64u(c.response.authenticatorData), signature: b64u(c.response.signature)}});
+    say('Approved.');
+  }} catch (e) {{
+    // The browser's refusal says its own words and a web address; a cancelled or timed-out
+    // passkey says this instead, and no browser address ever reaches the page (mf-up6x).
+    const refusal = e && (e.name === 'NotAllowedError' || e.name === 'AbortError');
+    const plain = String((e && e.message) || '').replace(/\s*See:\s*https?:\/\/\S+/gi, '').replace(/https?:\/\/\S+/gi, '').trim() || 'the passkey failed.';
+    // The answer to finish can be lost after it approved: the request says which.
+    const known = await load();
+    if (!known) say('Could not tell whether it was approved: reload the page. (' + plain + ')');
+    else if (o.state === 'approved') {{ document.getElementById('review').replaceChildren(); say('Approved.'); }}
+    else if (o.message) {{
+      say('');
+      const c = document.querySelector('#review .ma-callout');
+      if (c) {{ c.tabIndex = -1; c.focus({{preventScroll: true}}); }}
+    }}
+    else {{
+      say(refusal ? 'Not approved: cancelled, or it took too long. Nothing was signed.' : 'Not approved: ' + plain);
+      if (!go.disabled) go.focus({{preventScroll: true}});
+    }}
+  }}
+  revealAnswer();
+}};
 </script>"#
     )
 }
@@ -1043,62 +1087,49 @@ mod review_tests {
     }
 
     #[test]
-    fn the_approval_page_puts_the_diff_first_and_keeps_the_page_from_scrolling_sideways() {
+    fn the_approval_page_uses_the_pages_stylesheet_and_puts_its_answer_at_the_button() {
         let page = approve_page();
-        let (review, action) = (page.find("id=\"review\"").unwrap(), page.find("id=\"action\"").unwrap());
-        assert!(review < action, "the diff block comes before the action text");
+        assert!(!page.contains("<style") && !page.contains("style="), "no inline style: the server's CSP allows only same-origin stylesheets");
+        assert!(!page.contains("#1a7f37") && !page.contains("#c33"), "no hard-coded colours in the page");
+        let css = include_str!("../assets/mf.css");
+        let rules = css.split("/* The approval page (mf-up6x)").nth(1).and_then(|s| s.split("/* What the machine says").next()).expect("the approval page's stylesheet block");
+        assert!(!rules.contains("overflow-x: hidden"), "the page is not masked by hiding overflow");
+        assert!(!rules.contains("#review #diff") && !rules.contains("max-height"), "the protected diff is not cut to a scrolling box");
+        for rule in [
+            "body.mf-approve #diff .add { color: var(--ma-b-text); }",
+            "body.mf-approve #diff .del { color: var(--ma-a-text); }",
+            "body.mf-approve #out { display: block;",
+            "body.mf-approve #out:not(:empty)",
+            "body.mf-approve a:focus-visible { outline: 2px solid var(--ma-focus); outline-offset: 3px; }",
+            "body.mf-approve #onward { margin-block: var(--ma-h) 0; }",
+        ] {
+            assert!(rules.contains(rule), "{rule}");
+        }
+        let (review, action, out, go) = (page.find("id=\"review\"").unwrap(), page.find("id=\"action\"").unwrap(), page.find("id=\"out\"").unwrap(), page.find("id=\"go\"").unwrap());
+        let onward = page.find("id=\"onward\"").unwrap();
+        assert!(review < action && action < out && out < go && go < onward, "the diff comes first, the answer sits just above the button, and the way on is last");
+        assert!(page.contains(r#"<p id="onward"><a href="/ui/needs">What needs you</a></p>"#), "a plain link onward");
+        assert!(page.contains(r#"id="out" role="status" aria-live="polite" aria-atomic="true""#), "the answer is a live region");
+        assert!(page.find("classList.add('mf-approve')").unwrap() < page.find("<h1>Approve").unwrap(), "the page's class is set before its content draws");
         let js = &page[page.find("function showReview").unwrap()..];
         assert!(js.find("r.diff").unwrap() < js.find("r.title").unwrap(), "the diff is drawn before the title, author and reviewer");
-        for css in ["overflow-x: hidden", "overflow-wrap: anywhere", "white-space: pre-wrap", "max-width: 100%", "width=device-width"] {
-            assert!(page.contains(css), "{css}");
-        }
-    }
-
-    /// The page in a real browser at phone width (390 px): the protected diff is the first thing in
-    /// the review, and the page has no sideways scroll. Runs where Chromium is (`CHROME_PATH`, or
-    /// chromium on PATH, as the web CI image has); elsewhere it says so and passes.
-    #[test]
-    fn at_phone_width_the_protected_diff_comes_first_and_the_page_does_not_scroll_sideways() {
-        let chrome = std::env::var("CHROME_PATH").ok().filter(|p| std::path::Path::new(p).exists()).or_else(|| ["chromium", "chromium-browser", "google-chrome"].iter().find(|b| std::process::Command::new(b).arg("--version").output().is_ok_and(|o| o.status.success())).map(|b| b.to_string()));
-        let Some(chrome) = chrome else {
-            eprintln!("no Chromium here (CHROME_PATH): the phone-width browser test is skipped");
-            return;
-        };
-        let (f, head) = protected();
-        let action = action_for(&f, &head);
-        let options = json!({
-            "user": "alex", "action": action, "challenge": "AAAA", "rpId": "localhost", "allowCredentials": [], "timeout": 1000,
-            "review": merge_review(&f.forge.root, &action),
-        });
-        let page = approve_page().replace("location.pathname.split('/').pop()", "'x'");
-        let long = "x".repeat(300);
-        let harness = format!(
-            r#"{page}
-<script>
-window.fetch = async () => ({{ ok: true, json: async () => ({options}) }});
-</script>"#
-        );
-        // The mocked fetch must be in place before the page's own script runs.
-        let html = harness.replacen("<script>\nconst id", &format!("<script>window.fetch = async () => ({{ ok: true, json: async () => ({options}) }});</script><script>\nconst id"), 1)
-            + &format!(
-                r#"<script>setTimeout(() => {{ const d = document.getElementById('diff'); const first = document.getElementById('review').firstElementChild;
-const p = document.createElement('meta'); p.name = 'probe';
-p.content = JSON.stringify({{ scrollW: document.documentElement.scrollWidth, innerW: window.innerWidth, diff: !!d, diffFirst: !!first && (first.id === 'diff' || first.tagName === 'H2') , diffTop: d ? d.getBoundingClientRect().top : -1, titleTop: document.querySelector('#review dl').getBoundingClientRect().top }});
-document.head.append(p); }}, 500); /* {long} */</script>"#
-            );
-        let d = tempfile::tempdir().unwrap();
-        let file = d.path().join("approve.html");
-        std::fs::write(&file, html).unwrap();
-        let out = std::process::Command::new(&chrome)
-            .args(["--headless", "--no-sandbox", "--disable-gpu", "--window-size=390,844", "--force-device-scale-factor=1", "--virtual-time-budget=4000", "--dump-dom"])
-            .arg(format!("file://{}", file.display()))
-            .output()
-            .unwrap();
-        let dom = String::from_utf8_lossy(&out.stdout);
-        let probe = dom.split("name=\"probe\" content=\"").nth(1).and_then(|s| s.split('"').next()).unwrap_or_default().replace("&quot;", "\"");
-        let v: Value = serde_json::from_str(&probe).unwrap_or_else(|e| panic!("no probe ({e}) in {dom}"));
-        assert!(v["scrollW"].as_i64().unwrap() <= v["innerW"].as_i64().unwrap(), "the page scrolls sideways at phone width: {v}");
-        assert_eq!(v["diff"], true, "{v}");
-        assert!(v["diffTop"].as_f64().unwrap() < v["titleTop"].as_f64().unwrap(), "the protected diff is above the title and author: {v}");
+        assert!(js.contains("el('dl', 'ma-facts')"), "the facts use ma's part");
+        assert!(js.contains("callout(r.problem, 'problem')"), "a problem uses ma's callout");
+        assert!(!js.contains("d.tabIndex"), "the diff does not scroll inside itself, so it is not a focus stop");
+        assert!(js.contains("say('Waiting for your passkey…')"), "the person sees that the passkey prompt is awaited");
+        assert!(js.contains("say('Waiting for your passkey…'); revealAnswer();"), "the waiting answer keeps the button in view");
+        assert!(js.contains("addEventListener('keydown', e => { if (e.repeat) e.preventDefault(); })"), "a held Enter does not sign again when focus returns");
+        assert!(js.contains("c.tabIndex = -1; c.focus({preventScroll: true})"), "an ended request focuses its callout");
+        assert!(js.contains("document.getElementById('review').replaceChildren(); say('Approved.')"), "the lost finish answer leaves one message");
+        assert!(js.contains("const said = data && data.error"), "a load failure keeps the server's own words");
+        assert!(js.contains("go.hidden = true; go.disabled = true;"), "a failed load hides the action and disables the button");
+        assert!(js.contains("No approval has this id. Check the link, or ask for a new approval."), "an unknown id says what to do");
+        assert!(js.contains("mf could not be reached, so this approval did not load. Check the connection and reload the page."), "an unreachable mf says what happened");
+        assert!(js.contains("go.focus({preventScroll: true})"), "focus returns to the button after a refusal");
+        assert!(js.contains("e.name === 'NotAllowedError' || e.name === 'AbortError'"), "only a cancelled or timed-out passkey gets the plain refusal");
+        assert!(js.contains("Not approved: cancelled, or it took too long. Nothing was signed."), "the exact refusal sentence");
+        assert!(js.contains("replace(/\\s*See:\\s*https?:\\/\\/\\S+/gi, '')") && js.contains("replace(/https?:\\/\\/\\S+/gi, '')"), "no web address of the browser's ever appears");
+        assert!(js.contains("else if (o.message) {"), "a refused or replaced request is said once, in its callout");
+        assert!(js.contains("revealAnswer();") && js.contains("scrollIntoView({block: 'nearest'})"), "the answer and button are brought into view without jumping");
     }
 }

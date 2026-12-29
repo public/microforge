@@ -8851,6 +8851,225 @@ fn release_verify_checks_given_claims_and_lists_omitted_ones_on_stderr() {
     assert!(err.lines().any(|l| l == "repo: microforge (not checked)"), "{err}");
 }
 
+/// The approval page as a browser gets it from a running mf server at phone width (mf-up6x): the
+/// server's real CSP header is in force, the 200-line protected diff has its own colours, is not
+/// cut to an inner scroll box, and its last line sits above the button; a real press shows
+/// "Waiting for your passkey…", succeeds with an enrolled virtual passkey, or cancels with focus
+/// back on the button; an unknown id and an unreachable mf hide the action and button and say
+/// different plain sentences. Runs where Chromium and Node are present; elsewhere it says so and
+/// passes. The plain test in src/web.rs checks every served page has no inline style in CI, where
+/// Chromium is not installed.
+#[test]
+fn at_phone_width_the_approval_page_from_a_running_server_has_colours_and_no_sideways_scroll() {
+    let chrome = std::env::var("CHROME_PATH").ok().filter(|p| Path::new(p).exists()).or_else(|| {
+        ["chromium", "chromium-browser", "google-chrome"]
+            .iter()
+            .find(|b| Command::new(b).arg("--version").output().is_ok_and(|o| o.status.success()))
+            .map(|b| b.to_string())
+    });
+    let Some(chrome) = chrome else {
+        eprintln!("SKIP: no Chromium here (CHROME_PATH): the running-server approval page browser test is skipped");
+        return;
+    };
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("SKIP: no node here: the Chromium approval page browser test is skipped");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let owner = token(&root, "alex", "owner");
+    let s = start_with(&root, "sandbox = \"none\"\n", false);
+    let port = s.url.rsplit(':').next().unwrap();
+    let origin = format!("http://localhost:{port}");
+    let conf = root.join("mf.toml");
+    std::fs::write(&conf, format!("{}\n[web]\norigin = \"{origin}\"\nrp_id = \"localhost\"\n", std::fs::read_to_string(&conf).unwrap())).unwrap();
+    // A passkey row so merge can ask for approval; the probe enrols its own passkey in Chromium.
+    {
+        let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        c.execute(
+            "INSERT INTO passkeys (id, user, x, y, sign_count, name, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params!["dGVzdA", "alex", vec![1u8; 32], vec![2u8; 32], 0i64, "test", "2026-12-28T00:00:00Z"],
+        )
+        .unwrap();
+    }
+    ok(&mf(&s, &owner, &["repo", "create", "ap"]));
+    let work = tmp.path().join("work");
+    let remote = format!("{}/git/ap.git", s.url.replace("http://", &format!("http://alex:{owner}@")));
+    ok(&Command::new("git").args(["clone", "-q", &remote]).arg(&work).env("GIT_TERMINAL_PROMPT", "0").output().unwrap());
+    std::fs::create_dir_all(work.join(".mf/workflows")).unwrap();
+    std::fs::write(work.join(".mf/policy.toml"), "human_only = [\".mf/workflows/**\"]\n").unwrap();
+    std::fs::write(work.join(".mf/workflows/build.yml"), "name: build\njobs:\n  build:\n    steps:\n      - run: echo building\n").unwrap();
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/seed-policy"]));
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "seed"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/seed-policy"]));
+    let ci = json(&mf(&s, &owner, &["-R", "ap", "ci", "wait", "agent/seed-policy", "--timeout", "120", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let held_id = |o: &Output| -> String {
+        let e = refused(o, "passkey approval");
+        e.split("/ui/approve/").nth(1).unwrap_or_else(|| panic!("no approval URL in: {e}")).split(|c: char| !c.is_ascii_hexdigit()).next().unwrap().to_string()
+    };
+    let id = held_id(&mf(&s, &owner, &["-R", "ap", "merge", "agent/seed-policy"]));
+    {
+        let c = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+        c.busy_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(c.execute("UPDATE approvals SET state = 'approved' WHERE id = ?1 AND state = 'waiting'", [&id]).unwrap(), 1);
+    }
+    ok(&mf(&s, &owner, &["-R", "ap", "merge", "agent/seed-policy"]));
+    // A protected change with more than 200 diff lines: the last line is the one to reach.
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/protected-change"]));
+    let mut long = String::from("name: build\njobs:\n  build:\n    steps:\n      - run: |\n");
+    for i in 1..=200 {
+        long.push_str(&format!("          echo step {i:03}\n"));
+    }
+    long.push_str("          echo LAST-PROTECTED-LINE\n");
+    std::fs::write(work.join(".mf/workflows/build.yml"), long).unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "change the build step"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/protected-change"]));
+    let ci = json(&mf(&s, &owner, &["-R", "ap", "ci", "wait", "agent/protected-change", "--timeout", "120", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let id = held_id(&mf(&s, &owner, &["-R", "ap", "merge", "agent/protected-change"]));
+    // A second pending protected change for the cancel press and the failed-load state.
+    ok(&git(&work, &["checkout", "-q", "agent/seed-policy"]));
+    ok(&git(&work, &["checkout", "-q", "-b", "agent/protected-cancel"]));
+    std::fs::write(work.join(".mf/workflows/build.yml"), "name: build\njobs:\n  build:\n    steps:\n      - run: echo building\n      - run: echo cancelling\n").unwrap();
+    ok(&git(&work, &["add", "-A"]));
+    ok(&git(&work, &["commit", "-q", "-m", "cancel this change"]));
+    ok(&git(&work, &["push", "-q", "origin", "agent/protected-cancel"]));
+    let ci = json(&mf(&s, &owner, &["-R", "ap", "ci", "wait", "agent/protected-cancel", "--timeout", "120", "--json"]));
+    assert_eq!(ci["ci"]["status"], "pass", "{ci}");
+    let cancel_id = held_id(&mf(&s, &owner, &["-R", "ap", "merge", "agent/protected-cancel"]));
+    let free_text = |action: &str| -> (String, String) {
+        let v = json(&mf(&s, &owner, &["passkey", "approve", action, "--json"]));
+        (v["id"].as_str().unwrap().to_string(), v["url"].as_str().unwrap().to_string())
+    };
+    let (ended_id, ended_url) = free_text("deploy the staging build");
+    let (lost_id, lost_url) = free_text("deploy the preview build");
+    let (held_id, held_url) = free_text("deploy the nightly build");
+    assert!(ended_id != lost_id && lost_id != held_id && ended_id != held_id, "each scenario has its own request");
+    let enrol = ok(&mf(&s, &owner, &["passkey", "enrol"]));
+    let enrol_url = enrol.lines().find(|l| l.trim().starts_with("http")).unwrap_or_else(|| panic!("no enrolment URL in: {enrol}")).trim().to_string();
+    assert!(enrol_url.contains("/ui/enrol?code="), "{enrol}");
+    let url = format!("{origin}/ui/approve/{id}");
+    let cancel_url = format!("{origin}/ui/approve/{cancel_id}");
+    let probe = tmp.path().join("probe.js");
+    std::fs::write(&probe, include_str!("approval_page_probe.js")).unwrap();
+    let profile = tmp.path().join("chrome-profile");
+    let out = Command::new("node").arg(&probe).arg(&url).arg(&chrome).arg(&profile).arg(&cancel_url).arg(&enrol_url).arg(&ended_url).arg(&lost_url).arg(&held_url).arg(root.join("mf.db")).output().unwrap();
+    assert!(out.status.success(), "browser probe failed\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("probe output is not JSON ({e}): {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(v["enrol"]["text"].as_str(), Some("Enrolled laptop for alex."), "{v}");
+    for theme in ["light", "dark"] {
+        let p = &v[theme];
+        assert_eq!(p["hasDiff"].as_bool(), Some(true), "{theme}: {p}");
+        assert!(p["scrollWidth"].as_i64().unwrap() <= p["clientWidth"].as_i64().unwrap(), "{theme}: the page scrolls sideways at 375px: {p}");
+        assert_eq!(p["addDiffers"].as_bool(), Some(true), "{theme}: the diff's added line is a different colour from its context: {p}");
+        assert_eq!(p["delDiffers"].as_bool(), Some(true), "{theme}: the diff's removed line is a different colour from its context: {p}");
+        assert_eq!(p["diffMaxHeight"].as_str(), Some("none"), "{theme}: the full diff has no height cap: {p}");
+        assert_eq!(p["diffOverflowY"].as_str(), Some("visible"), "{theme}: the full diff has no inner vertical scroll: {p}");
+        assert_eq!(p["diffOverflowX"].as_str(), Some("visible"), "{theme}: the full diff has no inner horizontal scroll: {p}");
+        assert!(p["diffScrollHeight"].as_i64().unwrap() <= p["diffClientHeight"].as_i64().unwrap(), "{theme}: the full diff is not clipped or scrolled inside itself: {p}");
+        assert_eq!(p["diffHasTabIndex"].as_bool(), Some(false), "{theme}: the full diff is not a focus stop: {p}");
+        assert!(p["diffLines"].as_i64().unwrap() > 200, "{theme}: the protected diff is long: {p}");
+        assert!(p["lastLineText"].as_str().unwrap_or_default().contains("LAST-PROTECTED-LINE"), "{theme}: the last diff line is in the page: {p}");
+        assert_eq!(p["lastLineAboveButton"].as_bool(), Some(true), "{theme}: the last diff line sits above the button on the page: {p}");
+        assert_eq!(p["outBeforeGo"].as_bool(), Some(true), "{theme}: the answer comes before the button: {p}");
+        assert_eq!((p["outRole"].as_str(), p["outLive"].as_str(), p["outAtomic"].as_str()), (Some("status"), Some("polite"), Some("true")), "{theme}: the answer is a polite live region: {p}");
+        assert_eq!(p["factsDisplay"].as_str(), Some("grid"), "{theme}: the facts use ma's dl.ma-facts: {p}");
+        assert_eq!(p["styleTags"].as_i64(), Some(0), "{theme}: no inline <style> in the served page: {p}");
+        assert_eq!(p["styleAttrs"].as_i64(), Some(0), "{theme}: no style attribute in the served page: {p}");
+        assert_eq!(p["needsLinkText"].as_str(), Some("What needs you"), "{theme}: the plain way on is at the end of the page: {p}");
+        assert_eq!(p["needsLinkHref"].as_str(), Some("/ui/needs"), "{theme}: the way on leads to What needs you: {p}");
+        assert_eq!(p["active"].as_str(), Some("BODY"), "{theme}: loading the page focuses nothing: {p}");
+    }
+    assert_ne!(v["light"]["addColor"], v["dark"]["addColor"], "the added-line colour follows light and dark tokens: {v}");
+    assert_ne!(v["light"]["delColor"], v["dark"]["delColor"], "the removed-line colour follows light and dark tokens: {v}");
+    let tabs = v["ring"]["tabs"].as_array().unwrap();
+    assert_eq!(tabs[0]["tag"].as_str(), Some("A"), "keyboard focus reaches the review link first: {tabs:?}");
+    assert_eq!(tabs[0]["text"].as_str(), Some("The whole diff and review"), "the review link is focused: {tabs:?}");
+    assert_eq!(tabs[1]["id"].as_str(), Some("go"), "the button is the next focus stop after the link: {tabs:?}");
+    for key in ["outlineWidth", "outlineStyle", "outlineColor", "outlineOffset"] {
+        assert_eq!(tabs[0][key], tabs[1][key], "the link gets the same focus ring as the button ({key}): {tabs:?}");
+    }
+    assert_eq!(tabs[0]["outlineWidth"].as_str(), Some("2px"), "{tabs:?}");
+    assert_eq!(tabs[0]["outlineStyle"].as_str(), Some("solid"), "{tabs:?}");
+    assert_eq!(tabs[0]["outlineOffset"].as_str(), Some("3px"), "{tabs:?}");
+    assert_ne!(tabs[0]["outlineColor"].as_str(), Some("rgba(0, 0, 0, 0)"), "{tabs:?}");
+    assert_eq!(v["waiting"]["text"].as_str(), Some("Waiting for your passkey…"), "the page says the passkey prompt is awaited: {}", v["waiting"]);
+    assert_eq!(v["waiting"]["disabled"].as_bool(), Some(true), "the button is off while waiting: {}", v["waiting"]);
+    assert_eq!(v["waiting"]["promptSeen"]["text"].as_str(), Some("Waiting for your passkey…"), "the waiting sentence is up when get() is called: {}", v["waiting"]);
+    assert_eq!(v["waiting"]["promptSeen"]["disabled"].as_bool(), Some(true), "the button is disabled when get() is called: {}", v["waiting"]);
+    assert_eq!(v["waiting"]["goVisible"].as_bool(), Some(true), "the waiting sentence keeps the button in view: {}", v["waiting"]);
+    let answer = &v["answer"];
+    assert_eq!(answer["text"].as_str(), Some("Approved."), "{answer}");
+    assert_eq!(answer["goDisabled"].as_bool(), Some(true), "the button stays off after success: {answer}");
+    assert_eq!(answer["outVisible"].as_bool(), Some(true), "the answer is in view: {answer}");
+    assert_eq!(answer["goVisible"].as_bool(), Some(true), "the button is in view: {answer}");
+    assert_eq!(answer["aboveButton"].as_bool(), Some(true), "the answer sits above the button: {answer}");
+    assert_eq!(answer["active"].as_str(), Some("BODY"), "after success the disabled button has dropped focus to the page: {answer}");
+    assert_eq!(answer["promptSeen"]["text"].as_str(), Some("Waiting for your passkey…"), "{answer}");
+    let lost = &v["lost"];
+    assert_eq!(lost["outText"].as_str(), Some("Approved."), "a lost finish answer says Approved. once: {lost}");
+    assert_eq!(lost["reviewChildren"].as_i64(), Some(0), "a lost finish answer empties the review box: {lost}");
+    assert_eq!(lost["reviewText"].as_str(), Some(""), "the already-approved callout is not left above Approved.: {lost}");
+    assert_eq!(lost["calloutText"], serde_json::Value::Null, "no callout stays in the review box: {lost}");
+    assert_eq!(lost["goDisabled"].as_bool(), Some(true), "the button stays off after a lost finish answer: {lost}");
+    let held = &v["held"];
+    assert_eq!(held["challenges"].as_i64(), Some(1), "holding Enter starts one challenge, not a repetition: {held}");
+    assert_eq!(held["activeId"].as_str(), Some("go"), "focus returns to the button after an immediate refusal: {held}");
+    assert_eq!(held["goDisabled"].as_bool(), Some(false), "the button is usable again after an immediate refusal: {held}");
+    assert_eq!(held["outText"].as_str(), Some("Not approved: the prompt was dismissed"), "other failures keep their plain words: {held}");
+    assert_eq!(v["cancelWaiting"]["text"].as_str(), Some("Waiting for your passkey…"), "the second press says it is waiting too: {}", v["cancelWaiting"]);
+    assert_eq!(v["cancelWaiting"]["promptSeen"]["text"].as_str(), Some("Waiting for your passkey…"), "{}", v["cancelWaiting"]);
+    let cancel = &v["cancel"];
+    assert_eq!(cancel["text"].as_str(), Some("Not approved: cancelled, or it took too long. Nothing was signed."), "a refused passkey says exactly this, with no browser words or address: {cancel}");
+    assert_eq!(cancel["w3InPage"].as_bool(), Some(false), "no web address of the browser's ever appears: {cancel}");
+    assert_eq!(cancel["activeTag"].as_str(), Some("BUTTON"), "after a refusal focus returns to the button: {cancel}");
+    assert_eq!(cancel["activeId"].as_str(), Some("go"), "after a refusal focus returns to the button: {cancel}");
+    assert_eq!(cancel["goDisabled"].as_bool(), Some(false), "the button is usable again after a refusal: {cancel}");
+    assert_eq!(cancel["outVisible"].as_bool(), Some(true), "the refusal answer is in view: {cancel}");
+    assert_eq!(cancel["goVisible"].as_bool(), Some(true), "the button is in view after a long refusal: {cancel}");
+    assert_eq!(cancel["bothVisible"].as_bool(), Some(true), "the answer and the button are both in view: {cancel}");
+    assert_eq!(cancel["aboveButton"].as_bool(), Some(true), "the refusal answer sits above the button: {cancel}");
+    assert!(cancel["calloutText"].is_null(), "a refusal is not repeated in a callout: {cancel}");
+    assert_eq!(cancel["reviewHasNotApproved"].as_bool(), Some(false), "a refusal is said once, not in the review box: {cancel}");
+    assert_eq!(cancel["noJump"].as_bool(), Some(true), "revealing an answer already in view does not move the page: {cancel}");
+    assert!(cancel["credentialsRemoved"].as_i64().unwrap() >= 1, "the virtual credential was removed to refuse: {cancel}");
+    let ended = &v["ended"];
+    assert_eq!(ended["outText"].as_str(), Some(""), "an ended request clears the waiting answer: {ended}");
+    assert!(ended["calloutText"].as_str().unwrap_or_default().starts_with("Withdrawn:"), "the ended request's message is in its callout: {ended}");
+    assert_eq!(ended["calloutTabIndexAttr"].as_str(), Some("-1"), "the callout can take focus: {ended}");
+    assert_eq!(ended["calloutFocused"].as_bool(), Some(true), "focus moves to the callout: {ended}");
+    assert_eq!(ended["activeTag"].as_str(), Some("DIV"), "the callout is focused: {ended}");
+    assert!(ended["activeClass"].as_str().unwrap_or_default().contains("ma-callout"), "the focused element is the callout: {ended}");
+    let unknown = &v["unknown"];
+    assert!(unknown["outText"].as_str().unwrap_or_default().starts_with("No approval has this id."), "{unknown}");
+    assert!(!unknown["outText"].as_str().unwrap_or_default().contains("no approval no-such-request"), "the raw API error is not shown: {unknown}");
+    assert_eq!((unknown["actionHidden"].as_bool(), unknown["goHidden"].as_bool()), (Some(true), Some(true)), "an unknown id hides the action box and button: {unknown}");
+    assert_eq!(unknown["goDisabled"].as_bool(), Some(true), "an unknown id leaves no usable button: {unknown}");
+    assert_eq!(unknown["reviewChildren"].as_i64(), Some(0), "an unknown id shows no empty review box: {unknown}");
+    let failed = &v["failed"];
+    assert!(failed["outText"].as_str().unwrap_or_default().starts_with("mf could not be reached"), "{failed}");
+    assert_ne!(failed["outText"], unknown["outText"], "unreachable mf and an unknown id say different things: {failed}");
+    assert_eq!((failed["actionHidden"].as_bool(), failed["goHidden"].as_bool()), (Some(true), Some(true)), "a failed load hides the action box and button: {failed}");
+    assert_eq!(failed["goDisabled"].as_bool(), Some(true), "a failed load leaves no usable button: {failed}");
+    let server_error = &v["serverError"];
+    let server_text = server_error["outText"].as_str().unwrap_or_default();
+    let plain_at = server_text.find("mf could not load this approval.");
+    let words_at = server_text.find("the approval belongs to another person");
+    assert_eq!(plain_at, Some(0), "a server refusal starts with the plain sentence: {server_error}");
+    assert!(words_at.is_some_and(|w| w > plain_at.unwrap()), "the server's own words follow the plain sentence: {server_error}");
+    assert_eq!((server_error["actionHidden"].as_bool(), server_error["goHidden"].as_bool()), (Some(true), Some(true)), "a server refusal hides the action box and button: {server_error}");
+    assert_eq!(server_error["goDisabled"].as_bool(), Some(true), "a server refusal leaves no usable button: {server_error}");
+    for line in v["logs"].as_array().unwrap() {
+        let l = line.as_str().unwrap_or_default();
+        let lower = l.to_ascii_lowercase();
+        // Chromium 156 says "Applying inline style violates the following Content Security Policy directive".
+        assert!(!(lower.contains("content security policy") || lower.contains("style-src") || lower.contains("violates the following content security policy directive") || lower.contains("applying inline style") || lower.contains("violates") || lower.contains("refused to apply")), "the browser logged a blocked-by-policy message: {l}");
+    }
+}
+
 #[test]
 fn archive_cli_archives_restores_lists_in_main_and_keeps_the_host_pass() {
     let tmp = tempfile::tempdir().unwrap();
