@@ -211,7 +211,8 @@ pub fn big_blob(repo: &Path, tips: &[String], limit: u64) -> Result<Option<(Stri
     }
     let mut args = vec!["rev-list", "--objects"];
     args.extend(tips.iter().map(String::as_str));
-    args.extend(["--not", "--all"]);
+    let exclude = format!("--exclude={}", crate::git::PRIVATE_NOTES_GLOB);
+    args.extend(["--not", &exclude, "--all"]);
     let listed = git(repo, &args)?;
     let mut ids = vec![];
     let mut paths = std::collections::HashMap::new();

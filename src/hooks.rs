@@ -131,7 +131,8 @@ fn added_objects(repo: &Path, old: &str, new: &str) -> std::result::Result<Vec<(
     let mut c = std::process::Command::new("git");
     c.arg("--git-dir").arg(repo).args(["rev-list", "--objects"]);
     if is_null(old) {
-        c.arg(new).args(["--not", "--all"]);
+        let exclude = format!("--exclude={}", crate::git::PRIVATE_NOTES_GLOB);
+        c.arg(new).args(["--not", &exclude, "--all"]);
     } else {
         c.arg(format!("{old}..{new}"));
     }

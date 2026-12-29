@@ -97,6 +97,15 @@
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     }
 
+    /// A loose ref pointing at an object the repo does not hold: what a ref being deleted can
+    /// look like to another git process, and what mf's private notes refs are excluded from walks.
+    fn bad_ref(f: &crate::testfx::Fx, repo: &str, refname: &str) {
+        let bare = f.forge.repo(repo).unwrap();
+        let path = bare.join(refname);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{}\n", "1".repeat(40))).unwrap();
+    }
+
     fn del_ref(f: &crate::testfx::Fx, repo: &str, refname: &str) {
         let bare = f.forge.repo(repo).unwrap();
         let o = std::process::Command::new("git").arg("--git-dir").arg(&bare).args(["update-ref", "-d", refname]).output().unwrap();
@@ -1144,6 +1153,45 @@
         assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid));
         assert_eq!(l.held("r", &kept_oid).unwrap(), Some(kept.len() as u64));
         assert_eq!(l.held("r", &gone_oid).unwrap(), None);
+    }
+
+    #[test]
+    fn a_private_notes_ref_does_not_break_a_pass_or_keep_garbage() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("on a live branch\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("unreferenced beside a private ref\n");
+        let gone_oid = upload(&l, "r", &gone);
+        bad_ref(&f, "r", "refs/notes/mf-tmp/1-x");
+        let did = l.gc_at(later(15), false).unwrap();
+        assert_eq!(did.objects.iter().map(|o| o.oid.as_str()).collect::<Vec<_>>(), [gone_oid.as_str()], "{}", did.text());
+        assert!(!has_manifest(&s3, &gone_oid) && !has_chunk(&s3, &gone_oid) && l.held("r", &gone_oid).unwrap().is_none());
+        assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid) && l.held("r", &kept_oid).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_ref_walk_is_an_error_and_deletes_nothing() {
+        let f = crate::testfx::fx();
+        let s3 = crate::testfx::fake_s3();
+        let l = lfs(&f, &s3, 1 << 20);
+        let kept = large("on a live branch\n");
+        let kept_oid = upload(&l, "r", &kept);
+        let sha = pointer_commit(&f, &kept);
+        put_ref(&f, "r", "refs/heads/live", &sha);
+        let gone = large("would be garbage if the walk had said nothing is in use\n");
+        let gone_oid = upload(&l, "r", &gone);
+        bad_ref(&f, "r", "refs/heads/broken");
+        for dry_run in [true, false] {
+            let e = l.gc_at(later(15), dry_run).unwrap_err();
+            assert!(format!("{e:#}").contains("refs/heads/broken"), "{e:#}");
+            assert!(has_manifest(&s3, &gone_oid) && has_chunk(&s3, &gone_oid) && l.cache_path(&gone_oid).exists());
+            assert_eq!(l.held("r", &gone_oid).unwrap(), Some(gone.len() as u64));
+            assert!(has_manifest(&s3, &kept_oid) && has_chunk(&s3, &kept_oid) && l.held("r", &kept_oid).unwrap().is_some());
+        }
     }
 
     #[test]

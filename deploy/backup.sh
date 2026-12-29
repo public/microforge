@@ -59,6 +59,79 @@ scratch="$tmp/.scratch"
 mkdir -p "$scratch"
 [ -z "$refs_out" ] || mkdir -p "$refs_out/repos"
 
+# mf's private scratch note refs (refs/notes/mf-tmp/*) may vanish mid-walk and are never part of a
+# backup: exclude them from every walk and from the refs listing (mf-8ggc).
+private='refs/notes/mf-tmp/*'
+# non_private: a repo's refs listing without mf's scratch note refs.
+non_private() {
+  awk '$2 !~ /^refs\/notes\/mf-tmp\//'
+}
+# list_refs R OUT: for-each-ref into a file (checked), then filter private note refs into OUT.
+# A failing git call must fail the backup, never read as an empty repository or empty listing.
+list_refs() {
+  if ! git --git-dir="$1" for-each-ref --format='%(objectname) %(refname)' > "$scratch/refs.raw"; then
+    echo "backup: $(basename "$1" .git): listing refs failed" >&2
+    exit 1
+  fi
+  if ! non_private < "$scratch/refs.raw" > "$2"; then
+    echo "backup: $(basename "$1" .git): filtering refs failed" >&2
+    exit 1
+  fi
+}
+# bundle_heads R BUNDLE OUT: list-heads into a file (checked), then drop HEAD into OUT.
+bundle_heads() {
+  if ! git --git-dir="$1" bundle list-heads "$2" > "$scratch/heads.raw"; then
+    echo "backup: $(basename "$1" .git): listing bundle heads failed" >&2
+    exit 1
+  fi
+  if ! awk '$2 != "HEAD" { print $1, $2 }' "$scratch/heads.raw" > "$3"; then
+    echo "backup: $(basename "$1" .git): filtering bundle heads failed" >&2
+    exit 1
+  fi
+}
+# verify_bundle R BUNDLE BASE: git bundle verify walks the repository's refs (and so reads a
+# vanished private ref); verify in a fresh bare repo of the SAME object format that sees only R's
+# objects through an alternate, and whose refs are the base backup's commits (the bundle's
+# prerequisites). Newer git also asks the alternate repo for its refs in that connectivity walk,
+# which reads R's private refs; core.alternateRefsCommand=true lists no alternate refs. Use
+# prefixed names so the caller's loop variables (r, base, ...) are not overwritten.
+verify_bundle() {
+  vb_r=$1 vb_bundle=$2 vb_base=$3
+  vb_fmt=$(git --git-dir="$vb_r" rev-parse --show-object-format) || {
+    echo "backup: $(basename "$vb_r" .git): reading object format failed" >&2
+    exit 1
+  }
+  case "$vb_fmt" in
+    sha1|sha256) ;;
+    *) echo "backup: $(basename "$vb_r" .git): unsupported object format $vb_fmt" >&2; exit 1 ;;
+  esac
+  vb_vr="$scratch/verify-$vb_fmt.git"
+  rm -rf "$vb_vr"
+  git init -q --bare --object-format="$vb_fmt" "$vb_vr" || exit 1
+  vb_abs=$(cd "$vb_r" && pwd) || exit 1
+  : > "$scratch/verify.refs"
+  if [ -n "$vb_base" ] && [ -f "$vb_base" ]; then
+    vb_n=0
+    while read -r oid rest; do
+      [ -n "$oid" ] || continue
+      vb_n=$((vb_n+1))
+      if git --git-dir="$vb_r" cat-file -e "$oid^{commit}" 2>/dev/null; then
+        printf 'create refs/verify-base/%s %s\n' "$vb_n" "$oid" >> "$scratch/verify.refs"
+      fi
+    done < "$vb_base"
+  fi
+  if [ -s "$scratch/verify.refs" ]; then
+    if ! GIT_ALTERNATE_OBJECT_DIRECTORIES="$vb_abs/objects" git --git-dir="$vb_vr" update-ref --stdin < "$scratch/verify.refs"; then
+      echo "backup: $(basename "$vb_r" .git): preparing bundle verification failed" >&2
+      exit 1
+    fi
+  fi
+  if ! GIT_ALTERNATE_OBJECT_DIRECTORIES="$vb_abs/objects" git -c core.alternateRefsCommand=true --git-dir="$vb_vr" bundle verify -q "$vb_bundle" >/dev/null; then
+    echo "backup: $(basename "$vb_r" .git): verifying bundle failed" >&2
+    exit 1
+  fi
+}
+
 # The objects carried by the bundle's advertised heads and the base backup's refs, computed once
 # per repo (a sorted oid file) only when a ref is neither advertised nor unchanged from the base
 # (a live server moved or created one between making the bundle and listing refs).
@@ -75,8 +148,18 @@ write_carried() {
     done < "$list"
   done
   if [ -s "$tips" ]; then
-    git --git-dir="$r" rev-list --objects --stdin < "$tips" 2>/dev/null |
-      awk '{ print $1 }' | sort -u > "$out"
+    if ! git --git-dir="$r" rev-list --objects --stdin < "$tips" > "$scratch/carried.raw"; then
+      echo "backup: $(basename "$r" .git): listing carried objects failed" >&2
+      exit 1
+    fi
+    if ! awk '{ print $1 }' "$scratch/carried.raw" > "$scratch/carried.ids"; then
+      echo "backup: $(basename "$r" .git): filtering carried objects failed" >&2
+      exit 1
+    fi
+    if ! sort -u "$scratch/carried.ids" > "$out"; then
+      echo "backup: $(basename "$r" .git): sorting carried objects failed" >&2
+      exit 1
+    fi
   else
     : > "$out"
   fi
@@ -85,8 +168,10 @@ for r in "$ROOT"/repos/*.git; do
   [ -d "$r" ] || continue
   repo=$(basename "$r" .git)
   refs="$tmp/$name/repos/$repo.refs"
+  now="$scratch/$repo.now"
   if [ -n "$base_dir" ]; then base="$base_dir/repos/$repo.refs"; else base=; fi
-  if [ -z "$(git --git-dir="$r" for-each-ref --format='%(objectname)' | head -n 1)" ]; then
+  list_refs "$r" "$now"
+  if [ ! -s "$now" ]; then
     : > "$tmp/$name/repos/$repo.empty"
     : > "$refs"
     [ -z "$refs_out" ] || cp "$refs" "$refs_out/repos/$repo.refs"
@@ -98,8 +183,9 @@ for r in "$ROOT"/repos/*.git; do
   : > "$heads"
   if [ "$full" = 1 ]; then
     bundle="$tmp/$name/repos/$repo.bundle"
-    if ! git --git-dir="$r" bundle create -q "$bundle" --all; then
-      if [ -z "$(git --git-dir="$r" for-each-ref --format='%(objectname)' | head -n 1)" ]; then
+    if ! git --git-dir="$r" bundle create -q "$bundle" "--exclude=$private" --all; then
+      list_refs "$r" "$now"
+      if [ ! -s "$now" ]; then
         rm -f "$bundle"
         : > "$tmp/$name/repos/$repo.empty"
         : > "$refs"
@@ -109,12 +195,13 @@ for r in "$ROOT"/repos/*.git; do
       echo "backup: $repo: bundling failed" >&2
       exit 1
     fi
-    git --git-dir="$r" bundle verify -q "$bundle" >/dev/null
-    git --git-dir="$r" bundle list-heads "$bundle" | awk '$2 != "HEAD" { print $1, $2 }' > "$heads"
+    verify_bundle "$r" "$bundle" ""
+    bundle_heads "$r" "$bundle" "$heads"
   else
-    # Positive: every current ref (`--all`). Negative: every ref of the base backup whose commit
-    # is still in this repo (cat-file -e filters a pruned or missing one, which can't be a prereq).
-    set -- --all
+    # Positive: every current ref (`--all`), except mf's scratch notes refs. Negative: every ref of
+    # the base backup whose commit is still in this repo (cat-file -e filters a pruned or missing
+    # one, which can't be a prereq).
+    set -- "--exclude=$private" --all
     if [ -n "$base" ] && [ -f "$base" ]; then
       while read -r oid rest; do
         [ -n "$oid" ] || continue
@@ -125,14 +212,18 @@ for r in "$ROOT"/repos/*.git; do
     fi
     # Unchanged refs or a deletion need no bundle objects: the refs listing restores them.
     inc="$tmp/$name/repos/$repo.inc.bundle"
-    if [ -n "$(git --git-dir="$r" rev-list --objects "$@" 2>/dev/null | head -n 1)" ]; then
+    new="$scratch/$repo.new"
+    if ! git --git-dir="$r" rev-list --objects "$@" > "$new"; then
+      echo "backup: $repo: listing new objects failed" >&2
+      exit 1
+    fi
+    if [ -s "$new" ]; then
       git --git-dir="$r" bundle create -q "$inc" "$@"
-      git --git-dir="$r" bundle verify -q "$inc" >/dev/null
-      git --git-dir="$r" bundle list-heads "$inc" | awk '$2 != "HEAD" { print $1, $2 }' > "$heads"
+      verify_bundle "$r" "$inc" "$base"
+      bundle_heads "$r" "$inc" "$heads"
     fi
   fi
-  now="$scratch/$repo.now"
-  git --git-dir="$r" for-each-ref --format='%(objectname) %(refname)' > "$now"
+  list_refs "$r" "$now"
   : > "$refs"
   while IFS=' ' read -r oid ref; do
     [ -n "$oid" ] || continue
@@ -160,6 +251,11 @@ for r in "$ROOT"/repos/*.git; do
     fi
     if grep -qxF "$oid" "$carried"; then
       printf '%s %s\n' "$oid" "$ref" >> "$refs"
+    elif [ -n "$base_oid" ]; then
+      # The ref moved after the bundle/list step and its new commit is not carried; its commit in
+      # the base listing is carried by the base chain, so keep the ref at that older moment
+      # instead of dropping it from the listing (mf-8ggc).
+      printf '%s %s\n' "$base_oid" "$ref" >> "$refs"
     else
       echo "backup: $repo: leaving out $ref ($oid): its object is not in this backup's bundle or base" >&2
     fi

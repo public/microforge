@@ -26,6 +26,26 @@
     }
 
     #[test]
+    fn a_private_notes_ref_pointing_at_a_missing_object_does_not_break_a_new_refs_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r.git");
+        assert!(std::process::Command::new("git").args(["init", "-q", "--bare"]).arg(&repo).status().unwrap().success());
+        let bad = repo.join("refs/notes/mf-tmp/1-x");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, format!("{}\n", "1".repeat(40))).unwrap();
+        let blob = crate::git::write_blob(&repo, b"new\n").unwrap();
+        let tree = crate::git::mktree_one(&repo, "f", &blob).unwrap();
+        let head = crate::git::commit_tree(&repo, &tree, None, "new").unwrap();
+        let added = added_objects(&repo, ZERO, &head).unwrap();
+        assert!(added.iter().any(|(oid, _)| *oid == head), "the new commit is still listed beside the private ref");
+        assert!(crate::git::refs(&repo).unwrap().iter().all(|(r, _)| !r.starts_with("refs/notes/mf-tmp/")), "a private notes ref is not listed as a repo ref");
+        // A commit that really is missing is still an error, never an empty answer.
+        let missing = "2".repeat(40);
+        let e = added_objects(&repo, ZERO, &missing).unwrap_err();
+        assert!(e.contains(&missing), "{e}");
+    }
+
+    #[test]
     fn any_token_pushes_any_branch_but_main() {
         let a = Some(Role::Agent);
         assert!(check_push(a, "refs/heads/agent/mf-1-x", None).is_ok());

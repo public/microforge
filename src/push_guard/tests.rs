@@ -107,6 +107,19 @@ fn a_git_error_refuses_and_never_lets_through() {
 }
 
 #[test]
+fn a_private_notes_ref_pointing_at_a_missing_object_does_not_break_the_big_blob_walk() {
+    let h = hist();
+    let bad = h.repo.join("refs/notes/mf-tmp/1-x");
+    std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    std::fs::write(&bad, format!("{}\n", "1".repeat(40))).unwrap();
+    let tip = commit(&h.repo, "tip", &[&h.d_new]);
+    let seen = big_blob(&h.repo, std::slice::from_ref(&tip), 0).unwrap();
+    assert!(seen.is_some(), "the walk still sees the new tip's blobs beside the private ref");
+    // A tip that really is missing is still an error, so the push is refused.
+    assert!(big_blob(&h.repo, &["2".repeat(40)], 0).is_err());
+}
+
+#[test]
 fn the_frontier_is_per_repo_and_one_that_doesnt_read_refuses_only_its_repo() {
     let h = hist();
     let ups = |sha: &str| vec![Update { new: sha.into(), refname: "refs/heads/agent/x".into() }];

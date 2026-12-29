@@ -358,6 +358,7 @@ pub fn refs(repo: &Path) -> Result<Vec<(String, String)>> {
     Ok(out
         .lines()
         .filter_map(|l| l.split_once('\t').map(|(r, s)| (r.to_string(), s.to_string())))
+        .filter(|(r, _)| !r.starts_with(PRIVATE_NOTES_PREFIX))
         .collect())
 }
 
@@ -467,6 +468,12 @@ pub const CAS_TRIES: usize = 50;
 pub fn cas_backoff() {
     std::thread::sleep(std::time::Duration::from_millis(5 + u64::from(rand::random::<u8>() % 45)));
 }
+
+/// mf's private refs under `refs/notes/mf-tmp/`: one note write's scratch ref (see `note_update`),
+/// removed however the write ends. Never a ref anyone wants to see, and gone at any moment, so a
+/// walk over all refs must leave it out or it can trip over the ref as it disappears (mf-8ggc).
+pub const PRIVATE_NOTES_PREFIX: &str = "refs/notes/mf-tmp/";
+pub const PRIVATE_NOTES_GLOB: &str = "refs/notes/mf-tmp/*";
 
 /// Read-modify-write `sha`'s note by compare-and-swap (mf-chb.2): `f` gets the note as it is
 /// at the notes ref's tip and returns the new body (None: leave it). The change is made on a

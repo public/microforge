@@ -1129,7 +1129,20 @@ fn run_backup_script(root: &Root, c: &BackupConfig, full: bool, base: Option<&st
     if !out.status.success() {
         bail!("{} failed: {}", c.script.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
+    for line in script_warnings(&out.stderr) {
+        eprintln!("mf backup: {line}");
+    }
     Ok(())
+}
+
+/// The backup script's warning lines mf logs when the backup succeeds (its "leaving out" lines:
+/// a ref it could not carry in this backup's listing).
+fn script_warnings(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|l| l.contains("leaving out"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Makes the newest backup tarball zstd-compressed in-process (a wicket box has no zstd(1)).
@@ -3352,6 +3365,401 @@ mod tests {
         assert!(n3.lines().any(|l| l.ends_with("/repos/r.refs")) && !n3.contains(".inc.bundle"), "no new objects: no incremental bundle: {n3}");
         let refs3 = std::fs::read_to_string(s3.path().join("repos/r.refs")).unwrap();
         assert!(refs3.contains(&format!("{main2} refs/tags/v1")), "{refs3}");
+    }
+
+    #[test]
+    fn full_and_incremental_backups_ignore_a_vanished_private_ref() {
+        // mf-8ggc: a note write removes its refs/notes/mf-tmp/* ref while the backup walks; a ref
+        // that points at a missing object must not fail a full backup or hide a moved branch from
+        // a daily listing (restore.sh deletes every ref a listing lacks). The private ref is not
+        // in the backup's refs listing either.
+        let f = crate::testfx::fx();
+        let root = &f.forge.root.dir;
+        let bin = stand_in_mf_exe(f.d.path());
+        let private_ref = f.bare.join("refs/notes/mf-tmp/1-x");
+        let add_private_ref = || {
+            std::fs::create_dir_all(private_ref.parent().unwrap()).unwrap();
+            std::fs::write(&private_ref, format!("{}\n", "ab".repeat(20))).unwrap();
+        };
+        let run = |full: bool, base: Option<&Path>, refs_out: &Path| -> (PathBuf, String) {
+            let backups = tempfile::tempdir().unwrap().keep();
+            let mut cmd = Command::new("sh");
+            cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .env("MF_ROOT", root)
+                .env("MF", &bin)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_KEEP", "2")
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env("MF_BACKUP_FULL", if full { "1" } else { "0" })
+                .env("MF_BACKUP_REFS_OUT", refs_out)
+                .env_remove("MF_BACKUP_DEST");
+            if let Some(b) = base {
+                cmd.env("MF_BACKUP_BASE_DIR", b);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "backup.sh (full={full}): {}", String::from_utf8_lossy(&out.stderr));
+            let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+            let names = String::from_utf8(Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+            let refs = std::fs::read_to_string(refs_out.join("repos/r.refs")).unwrap();
+            assert!(!refs.contains("refs/notes/mf-tmp"), "a scratch ref is not in the listing: {refs}");
+            (tarball, names)
+        };
+        let _first = f.commit("main", None, "first");
+        add_private_ref();
+        let full_refs = tempfile::tempdir().unwrap();
+        let (_full, names1) = run(true, None, full_refs.path());
+        assert!(names1.lines().any(|l| l.ends_with("/repos/r.bundle")) && names1.lines().any(|l| l.ends_with("/repos/r.refs")), "{names1}");
+        // Move main, then a daily backup beside the private ref whose object is missing. (A push's
+        // own connectivity check refuses while the bad ref exists, so it is gone for the commit.)
+        std::fs::remove_file(&private_ref).unwrap();
+        let main2 = f.commit("main", Some("main"), "second");
+        add_private_ref();
+        let inc_refs = tempfile::tempdir().unwrap();
+        let (_inc, names2) = run(false, Some(full_refs.path()), inc_refs.path());
+        assert!(names2.lines().any(|l| l.ends_with("/repos/r.inc.bundle")) && names2.lines().any(|l| l.ends_with("/repos/r.refs")), "{names2}");
+        let refs2 = std::fs::read_to_string(inc_refs.path().join("repos/r.refs")).unwrap();
+        assert!(refs2.contains(&format!("{main2} refs/heads/main")), "the moved branch is in the daily listing: {refs2}");
+    }
+
+    #[test]
+    fn a_ref_moved_after_the_bundle_stays_at_its_base_commit_and_restores() {
+        // mf-8ggc second way: an unchanged ref is not advertised by the incremental bundle; if it is
+        // moved between the bundle/list step and the refs listing, its new commit is carried by
+        // neither bundle nor base, and dropping it from the listing made restore delete the ref.
+        // It is listed at the base listing's commit instead (the backup is a moment older for that
+        // ref); only a ref new since the base may be left out, and mf logs that line.
+        use std::os::unix::fs::PermissionsExt;
+        let real_git = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+        let bare_ref = |repo: &std::path::Path, args: &[&str]| -> String {
+            let o = Command::new("git").arg("--git-dir").arg(repo).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let make_dangling = |f: &crate::testfx::Fx| -> String {
+            let sha = f.commit("tmp-move", Some("main"), "m2");
+            bare_ref(&f.bare, &["update-ref", "-d", "refs/heads/tmp-move"]);
+            sha
+        };
+        let wrapper = |d: &std::path::Path| -> std::path::PathBuf {
+            let bin = d.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let p = bin.join("git");
+            std::fs::write(&p, format!("#!/bin/sh\ncase \" $* \" in\n  *\" for-each-ref \"*)\n    n=$(cat \"$MOVE_COUNT\" 2>/dev/null || echo 0)\n    n=$((n+1)); echo \"$n\" > \"$MOVE_COUNT\"\n    if [ \"$n\" = 2 ]; then\n      \"{real_git}\" --git-dir=\"$REPO\" update-ref refs/heads/main \"$MOVE_TO\"\n      [ -z \"${{CREATE_BRANCH:-}}\" ] || \"{real_git}\" --git-dir=\"$REPO\" update-ref \"$CREATE_BRANCH\" \"$MOVE_TO\"\n    fi ;;\nesac\nexec \"{real_git}\" \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let run = |f: &crate::testfx::Fx, full: bool, base: Option<&std::path::Path>, refs_out: &std::path::Path, moving: Option<(&std::path::Path, &str, Option<&str>)>| -> (PathBuf, String, String, String) {
+            let backups = tempfile::tempdir().unwrap().keep();
+            let bin = stand_in_mf_exe(f.d.path());
+            let mut cmd = Command::new("sh");
+            cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .env("MF_ROOT", &f.forge.root.dir)
+                .env("MF", &bin)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_KEEP", "3")
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env("MF_BACKUP_FULL", if full { "1" } else { "0" })
+                .env("MF_BACKUP_REFS_OUT", refs_out)
+                .env_remove("MF_BACKUP_DEST")
+                .env_remove("MF_BACKUP_BASE_DIR");
+            if let Some(b) = base {
+                cmd.env("MF_BACKUP_BASE_DIR", b);
+            }
+            if let Some((count, moved_to, create)) = moving {
+                let wdir = count.parent().unwrap();
+                let bin = wrapper(wdir);
+                cmd.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                    .env("MOVE_COUNT", count)
+                    .env("REPO", &f.bare)
+                    .env("MOVE_TO", moved_to)
+                    .env("CREATE_BRANCH", create.unwrap_or(""));
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "backup.sh (full={full}): {}", String::from_utf8_lossy(&out.stderr));
+            let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+            let names = String::from_utf8(Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+            let refs = std::fs::read_to_string(refs_out.join("repos/r.refs")).unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (tarball, refs, stderr, names)
+        };
+
+        // With an incremental bundle (another branch is new since the base), main moves after it.
+        let f = crate::testfx::fx();
+        let m1 = bare_ref(&f.bare, &["rev-parse", "refs/heads/main"]);
+        let full_refs = tempfile::tempdir().unwrap();
+        let (full, _, _, names1) = run(&f, true, None, full_refs.path(), None);
+        assert!(names1.lines().any(|l| l.ends_with("/repos/r.bundle")), "{names1}");
+        let other = f.commit("agent/other", Some("main"), "other");
+        let m2 = make_dangling(&f);
+        assert_ne!(m1, m2);
+        let inc_refs = tempfile::tempdir().unwrap();
+        let count = tempfile::tempdir().unwrap();
+        let (daily, refs, stderr, names2) = run(&f, false, Some(full_refs.path()), inc_refs.path(), Some((&count.path().join("n"), &m2, None)));
+        assert!(names2.lines().any(|l| l.ends_with("/repos/r.inc.bundle")), "{names2}");
+        assert!(refs.contains(&format!("{m1} refs/heads/main")), "main is listed at its base commit, not dropped: {refs}");
+        assert!(refs.contains(&format!("{other} refs/heads/agent/other")), "{refs}");
+        assert!(!refs.contains(&m2), "the moved commit is not in this backup's listing: {refs}");
+        assert!(!stderr.contains("leaving out"), "{stderr}");
+
+        // Restore full + daily with the real restore.sh: main is there at its base commit.
+        let restore_dir = tempfile::tempdir().unwrap();
+        let rd = restore_dir.path();
+        std::fs::copy(&full, rd.join("full.tar.gz")).unwrap();
+        std::fs::copy(&daily, rd.join("daily.tar.gz")).unwrap();
+        std::fs::write(rd.join("full.tar.gz.manifest"), b"").unwrap();
+        std::fs::write(rd.join("daily.tar.gz.manifest"), b"").unwrap();
+        let fake_mf = rd.join("mf");
+        std::fs::write(&fake_mf, "#!/bin/sh\ncase \"$1 $2\" in\n  \"backup verify\") echo verified ;;\n  \"backup chain\") echo full.tar.gz; echo daily.tar.gz ;;\n  \"hook install\") : ;;\n  *) : ;;\nesac\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_mf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let restored = restore_dir.path().join("restored");
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/restore.sh"))
+            .arg(rd.join("daily.tar.gz"))
+            .arg(&restored)
+            .env("MF_BIN", &fake_mf)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "restore.sh: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(bare_ref(&restored.join("repos/r.git"), &["rev-parse", "refs/heads/main"]), m1, "restore has main at the base commit");
+        assert_eq!(bare_ref(&restored.join("repos/r.git"), &["rev-parse", "refs/heads/agent/other"]), other);
+
+        // No incremental bundle was made (nothing new at bundle time); moving main still lists it.
+        let f = crate::testfx::fx();
+        let m1 = bare_ref(&f.bare, &["rev-parse", "refs/heads/main"]);
+        let full_refs = tempfile::tempdir().unwrap();
+        run(&f, true, None, full_refs.path(), None);
+        let m2 = make_dangling(&f);
+        let inc_refs = tempfile::tempdir().unwrap();
+        let count = tempfile::tempdir().unwrap();
+        let (_, refs, _, names) = run(&f, false, Some(full_refs.path()), inc_refs.path(), Some((&count.path().join("n"), &m2, None)));
+        assert!(!names.contains(".inc.bundle"), "no new objects: no incremental bundle: {names}");
+        assert!(refs.contains(&format!("{m1} refs/heads/main")), "main still listed at its base commit: {refs}");
+
+        // A branch created in that window (new since the base) may be left out, with the line mf logs.
+        let f = crate::testfx::fx();
+        let full_refs = tempfile::tempdir().unwrap();
+        run(&f, true, None, full_refs.path(), None);
+        let m2 = make_dangling(&f);
+        let inc_refs = tempfile::tempdir().unwrap();
+        let count = tempfile::tempdir().unwrap();
+        let (_, refs, stderr, _) = run(&f, false, Some(full_refs.path()), inc_refs.path(), Some((&count.path().join("n"), &m2, Some("refs/heads/new"))));
+        assert!(!refs.contains("refs/heads/new"), "the new branch could not be carried: {refs}");
+        assert!(stderr.contains("backup: r: leaving out refs/heads/new"), "{stderr}");
+        assert_eq!(script_warnings(stderr.as_bytes()).len(), 1, "mf logs the leaving-out line: {stderr}");
+        assert_eq!(script_warnings(b"backup: r: other warning\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn full_and_daily_backups_handle_sha1_and_sha256_repos_and_restore_both() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = crate::testfx::fx();
+        let root = &f.forge.root.dir;
+        let real_git = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+        let git_run = |args: &[&str], cwd: Option<&std::path::Path>| -> String {
+            let mut c = Command::new(&real_git);
+            if let Some(d) = cwd {
+                c.arg("-C").arg(d);
+            }
+            let o = c.args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        // A sha256 repo beside the fixture's sha1 one.
+        let s_bare = root.join("repos/s.git");
+        git_run(&["init", "-q", "--bare", "--object-format=sha256", s_bare.to_str().unwrap()], None);
+        let sw = f.d.path().join("s-work");
+        git_run(&["init", "-q", "--object-format=sha256", sw.to_str().unwrap()], None);
+        std::fs::write(sw.join("file"), "s1").unwrap();
+        git_run(&["add", "-A"], Some(&sw));
+        git_run(&["commit", "-q", "-m", "s1"], Some(&sw));
+        let s1 = git_run(&["rev-parse", "HEAD"], Some(&sw));
+        git_run(&["--git-dir", s_bare.to_str().unwrap(), "fetch", "-q", sw.to_str().unwrap(), "HEAD:refs/heads/main"], None);
+        let bin = stand_in_mf_exe(f.d.path());
+        let run = |full: bool, base: Option<&std::path::Path>, refs_out: &std::path::Path| -> (PathBuf, String) {
+            let backups = tempfile::tempdir().unwrap().keep();
+            let mut cmd = Command::new("sh");
+            cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .env("MF_ROOT", root)
+                .env("MF", &bin)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_KEEP", "3")
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env("MF_BACKUP_FULL", if full { "1" } else { "0" })
+                .env("MF_BACKUP_REFS_OUT", refs_out)
+                .env_remove("MF_BACKUP_DEST")
+                .env_remove("MF_BACKUP_BASE_DIR");
+            if let Some(b) = base {
+                cmd.env("MF_BACKUP_BASE_DIR", b);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "backup.sh (full={full}): {}", String::from_utf8_lossy(&out.stderr));
+            let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+            let names = String::from_utf8(Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+            (tarball, names)
+        };
+        let full_refs = tempfile::tempdir().unwrap();
+        let (full, names1) = run(true, None, full_refs.path());
+        assert!(names1.lines().any(|l| l.ends_with("/repos/r.bundle")) && names1.lines().any(|l| l.ends_with("/repos/s.bundle")), "{names1}");
+        // New commits in both repos: a daily incremental for both.
+        let r2 = f.commit("main", Some("main"), "r2");
+        std::fs::write(sw.join("file"), "s2").unwrap();
+        git_run(&["add", "-A"], Some(&sw));
+        git_run(&["commit", "-q", "-m", "s2"], Some(&sw));
+        let s2 = git_run(&["rev-parse", "HEAD"], Some(&sw));
+        git_run(&["--git-dir", s_bare.to_str().unwrap(), "fetch", "-q", sw.to_str().unwrap(), "HEAD:refs/heads/main"], None);
+        let inc_refs = tempfile::tempdir().unwrap();
+        let (daily, names2) = run(false, Some(full_refs.path()), inc_refs.path());
+        assert!(names2.lines().any(|l| l.ends_with("/repos/r.inc.bundle")) && names2.lines().any(|l| l.ends_with("/repos/s.inc.bundle")), "{names2}");
+        assert_ne!(s1, s2);
+        // Restore full + daily with the real restore.sh: both repos come back with their new main.
+        let rd = tempfile::tempdir().unwrap();
+        std::fs::copy(&full, rd.path().join("full.tar.gz")).unwrap();
+        std::fs::copy(&daily, rd.path().join("daily.tar.gz")).unwrap();
+        std::fs::write(rd.path().join("full.tar.gz.manifest"), b"").unwrap();
+        std::fs::write(rd.path().join("daily.tar.gz.manifest"), b"").unwrap();
+        let fake_mf = rd.path().join("mf");
+        std::fs::write(&fake_mf, "#!/bin/sh\ncase \"$1 $2\" in\n  \"backup verify\") echo verified ;;\n  \"backup chain\") echo full.tar.gz; echo daily.tar.gz ;;\n  *) : ;;\nesac\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_mf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let restored = rd.path().join("restored");
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/restore.sh"))
+            .arg(rd.path().join("daily.tar.gz"))
+            .arg(&restored)
+            .env("MF_BIN", &fake_mf)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "restore.sh: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(git_run(&["--git-dir", restored.join("repos/r.git").to_str().unwrap(), "rev-parse", "refs/heads/main"], None), r2);
+        assert_eq!(git_run(&["--git-dir", restored.join("repos/s.git").to_str().unwrap(), "rev-parse", "refs/heads/main"], None), s2);
+    }
+
+    #[test]
+    fn a_failing_for_each_ref_fails_the_backup_at_each_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let real_git = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+        let run = |fail_foreach_at: &str, fail_bundle: bool, fail_heads: bool| -> std::process::Output {
+            let f = crate::testfx::fx();
+            let d = f.d.path();
+            let bin = d.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let p = bin.join("git");
+            std::fs::write(&p, format!("#!/bin/sh\ncase \" $* \" in\n  *\" for-each-ref \"*)\n    n=$(cat \"$COUNT\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"$COUNT\"\n    if [ \"$n\" = \"$FAIL_FOREACH_AT\" ]; then echo \"fatal: simulated for-each-ref failure\" >&2; exit 128; fi ;;\nesac\ncase \" $* \" in\n  *\" bundle create \"*) if [ \"${{FAIL_BUNDLE:-}}\" = 1 ]; then echo \"fatal: simulated bundle create failure\" >&2; exit 128; fi ;;\nesac\ncase \" $* \" in\n  *\" bundle list-heads \"*) if [ \"${{FAIL_HEADS:-}}\" = 1 ]; then echo \"fatal: simulated list-heads failure\" >&2; exit 128; fi ;;\nesac\nexec \"{real_git}\" \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let backups = d.join("backups");
+            let count = d.join("count");
+            let mf = stand_in_mf_exe(d);
+            let mut cmd = Command::new("sh");
+            cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                .env("MF_ROOT", &f.forge.root.dir)
+                .env("MF", &mf)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env("MF_BACKUP_FULL", "1")
+                .env("COUNT", &count)
+                .env("FAIL_FOREACH_AT", fail_foreach_at)
+                .env("FAIL_BUNDLE", if fail_bundle { "1" } else { "0" })
+                .env("FAIL_HEADS", if fail_heads { "1" } else { "0" })
+                .env_remove("MF_BACKUP_DEST");
+            cmd.output().unwrap()
+        };
+        // First place: the empty-repo check.
+        let o = run("1", false, false);
+        assert!(!o.status.success(), "first for-each-ref failure must fail the backup: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("listing refs failed"), "{}", String::from_utf8_lossy(&o.stderr));
+        // Second place: the fallback check after a failed bundle create.
+        let o = run("2", true, false);
+        assert!(!o.status.success(), "fallback for-each-ref failure must fail, not look empty: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("listing refs failed"), "{}", String::from_utf8_lossy(&o.stderr));
+        // Third place: the final refs listing.
+        let o = run("2", false, false);
+        assert!(!o.status.success(), "final for-each-ref failure must fail the backup: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("listing refs failed"), "{}", String::from_utf8_lossy(&o.stderr));
+        // A failing bundle list-heads is not read as empty either.
+        let o = run("0", false, true);
+        assert!(!o.status.success(), "list-heads failure must fail the backup: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("listing bundle heads failed"), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn bundle_verify_does_not_read_an_alternate_repos_private_refs() {
+        // Newer git's bundle verify walks alternate refs too; with a vanished private ref in the
+        // real repo that walk dies unless core.alternateRefsCommand=true is passed.
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        let real_git = String::from_utf8(Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+        let f = crate::testfx::fx();
+        let bare = &f.bare;
+        f.commit("main", Some("main"), "second");
+        let old = {
+            let o = Command::new(&real_git).arg("--git-dir").arg(bare).args(["rev-parse", "refs/heads/main~1"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let bad = bare.join("refs/notes/mf-tmp/1-x");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, format!("{}\n", "ab".repeat(20))).unwrap();
+        // The same connectivity walk, in an alternate-only verify repo with a prerequisite ref.
+        let v = tempfile::tempdir().unwrap();
+        let vs = v.path().join("v.git");
+        let o = Command::new(&real_git).args(["init", "-q", "--bare", vs.to_str().unwrap()]).output().unwrap();
+        assert!(o.status.success());
+        let alt = format!("{}", bare.join("objects").display());
+        let o = Command::new(&real_git).arg("--git-dir").arg(&vs).args(["update-ref", "refs/verify-base/1", &old]).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let walk = |with_setting: bool| -> std::process::Output {
+            let mut c = Command::new(&real_git);
+            if with_setting {
+                c.args(["-c", "core.alternateRefsCommand=true"]);
+            }
+            let mut ch = c.arg("--git-dir").arg(&vs).args(["rev-list", "--objects", "--stdin", "--not", "--all", "--quiet", "--alternate-refs"]).env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alt).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            use std::io::Write as _;
+            ch.stdin.take().unwrap().write_all(format!("{old}\n").as_bytes()).unwrap();
+            ch.wait_with_output().unwrap()
+        };
+        let no = walk(false);
+        assert!(!no.status.success(), "without the setting the alternate private ref breaks the walk: {}", String::from_utf8_lossy(&no.stderr));
+        let yes = walk(true);
+        assert!(yes.status.success(), "with core.alternateRefsCommand=true the walk passes: {}", String::from_utf8_lossy(&yes.stderr));
+
+        // And backup.sh's own bundle verify carries the setting (a git wrapper fails without it,
+        // so this test is red locally if the flag is dropped).
+        let bin = f.d.path().join("bin-verify");
+        std::fs::create_dir_all(&bin).unwrap();
+        let w = bin.join("git");
+        let seen = f.d.path().join("verify-seen");
+        std::fs::write(&w, format!("#!/bin/sh\ncase \" $* \" in\n  *\" bundle verify \"*)\n    echo 1 >> \"$VERIFY_SEEN\"\n    case \" $* \" in *\" core.alternateRefsCommand=true \"*) ;; *) echo \"fatal: bundle verify without core.alternateRefsCommand=true\" >&2; exit 128 ;; esac ;;\nesac\nexec \"{real_git}\" \"$@\"\n")).unwrap();
+        std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mf = stand_in_mf_exe(f.d.path());
+        let run = |full: bool, base: Option<&Path>, refs_out: &Path| -> std::process::Output {
+            let backups = tempfile::tempdir().unwrap().keep();
+            let mut cmd = Command::new("sh");
+            cmd.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default()))
+                .env("VERIFY_SEEN", &seen)
+                .env("MF_ROOT", &f.forge.root.dir)
+                .env("MF", &mf)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env("MF_BACKUP_FULL", if full { "1" } else { "0" })
+                .env("MF_BACKUP_REFS_OUT", refs_out)
+                .env_remove("MF_BACKUP_DEST")
+                .env_remove("MF_BACKUP_BASE_DIR");
+            if let Some(b) = base {
+                cmd.env("MF_BACKUP_BASE_DIR", b);
+            }
+            cmd.output().unwrap()
+        };
+        let full_refs = tempfile::tempdir().unwrap();
+        let o = run(true, None, full_refs.path());
+        assert!(o.status.success(), "full backup: {}", String::from_utf8_lossy(&o.stderr));
+        // A new commit since the full base needs an incremental bundle (and its verify).
+        std::fs::remove_file(&bad).unwrap();
+        f.commit("main", Some("main"), "third");
+        std::fs::write(&bad, format!("{}\n", "ab".repeat(20))).unwrap();
+        let o = run(false, Some(full_refs.path()), tempfile::tempdir().unwrap().path());
+        assert!(o.status.success(), "daily backup: {}", String::from_utf8_lossy(&o.stderr));
+        let seen = std::fs::read_to_string(&seen).unwrap_or_default();
+        assert!(seen.lines().count() >= 2, "bundle verify was called by backup.sh for full and incremental bundles: {seen:?}");
     }
 
     #[test]
