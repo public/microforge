@@ -1098,7 +1098,7 @@ pub fn queued_or_merged_on_head(root: &Root, repo: &str, git_ref: &str, sha: &st
 /// Take a request back, only if it is still the same head's.
 fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Result<Option<WhenGreen>> {
     let c = db(forge)?;
-    let tx = c.unchecked_transaction()?;
+    let tx = crate::store::write_tx(&c)?;
     let w = tx
         .query_row(
             "SELECT repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3",
@@ -1106,6 +1106,8 @@ fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Resul
             when_green_row,
         )
         .optional()?;
+    #[cfg(test)]
+    tests::between_taking_a_when_green_request();
     if w.is_some() {
         tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", rusqlite::params![repo, git_ref, sha])?;
         clear_when_green_unreadable(&tx, repo, git_ref)?;

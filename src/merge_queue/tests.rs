@@ -6001,6 +6001,39 @@ pub(super) fn note_when_green_checked(sha: &str) {
     CHECKED.lock().unwrap().insert(sha.to_string());
 }
 
+type Between = Box<dyn FnOnce()>;
+
+thread_local! {
+    /// Run once by this thread's `take_when_green`, after its read and before its write.
+    static BETWEEN_TAKE: std::cell::RefCell<Option<Between>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn between_taking_a_when_green_request() {
+    if let Some(run) = BETWEEN_TAKE.take() {
+        run();
+    }
+}
+
+#[test]
+fn a_write_by_another_connection_cant_come_between_taking_a_when_green_requests_read_and_write() {
+    // mf-xhe0: in a deferred transaction that write succeeded, and the request's delete was then
+    // refused at once with "database is locked", as the ci-evidence thread's writes did.
+    let f = fx();
+    let sha = f.commit("agent/wg", Some("main"), "wg");
+    add_when_green(&f.forge, &f.owner, "r", &["agent/wg".to_string()]).unwrap();
+    let other = crate::store::open(&f.forge.root.dir).unwrap();
+    // No waiting for the lock: it is held by this very thread.
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let wrote = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = wrote.clone();
+    BETWEEN_TAKE.set(Some(Box::new(move || {
+        seen.set(Some(crate::store::identity_set(&other, "alex", crate::wake::WICKET, "spiffe://t/z/a/a/alex").is_ok()));
+    })));
+    let taken = take_when_green(&f.forge, "r", "refs/heads/agent/wg", &sha).unwrap();
+    assert!(taken.is_some(), "the request was taken");
+    assert_eq!(wrote.get(), Some(false), "the other connection's write waits for the take");
+}
+
 #[test]
 fn a_when_green_request_is_taken_only_under_the_queues_lock() {
     // mf-elq1: between its row going and its entry being written, the branch must not look held

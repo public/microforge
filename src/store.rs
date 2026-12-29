@@ -580,6 +580,13 @@ pub fn revoke(c: &mut Connection, prefix: &str) -> Result<TokenEntry> {
     Ok(gone)
 }
 
+/// A transaction that will write, holding the write lock from its start (mf-xhe0). A deferred one
+/// that reads first is refused at once, whatever the busy timeout, when another connection wrote
+/// between its read and its write. Not while this thread holds one on another connection.
+pub fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+}
+
 /// A consistent copy of the database at `out` (for backup.sh), while the server runs.
 pub fn snapshot(root: &Path, out: &Path) -> Result<()> {
     if out.exists() {
