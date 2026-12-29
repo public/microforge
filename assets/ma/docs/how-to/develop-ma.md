@@ -14,6 +14,13 @@ You need Node.js 22 or later, and Chrome or Chromium for the tests.
 npm install
 ```
 
+Light ink comes from the `wet-ink` package, pinned in `package.json` to a commit of
+[Wet Ink](https://github.com/public/pen). The pin is the full id of a commit on `main` of
+[public/pen](https://github.com/public/pen) on GitHub. It keeps installing while that `main` contains the
+commit, however far `main` moves on. Don't pin another copy of the repository: it uses SHA-256 object names,
+and npm fails to fetch (`mismatched algorithms`) a commit that only a ref other than a branch or tag points
+at, as some copies add to each merged commit.
+
 The Storybook has its own `package.json`; install it only when you need it (see below).
 
 ## Type check
@@ -102,22 +109,53 @@ npm run site
 ```
 
 This builds `dist/`, then `scripts/site.mjs` writes the homepage, the docs (the example pages and
-these Markdown pages) and the Storybook into `dist-site/`, with every page's script bundled so it
-can be served under a strict CSP. It needs the Storybook installed; leave the Storybook out with:
+these Markdown pages) and the Storybook into `dist-site/`, with every page's script bundled and a
+strict CSP in every page. ma's own pages also opt in to view transitions in an inline `<style>`,
+which the CSP allows by its hash. It needs the Storybook installed; leave the Storybook out with:
 
 ```sh
 npm run site -- --no-storybook
 ```
 
 The build stops with an error if a page in `site/` or `docs/` has an inline script or a `style`
-attribute. To look at the result, serve `dist-site/` from its root, because the pages link
-`/src/ma.css`:
+attribute. To look at the result, serve `dist-site/` with any static server:
 
 ```sh
 npx web-dev-server --root-dir dist-site
 ```
 
-How the site goes live from main is in `deploy/site/README.md`.
+The site's own links are relative, so it works at a host's root and below a path. Check the built
+site (with the Storybook in it) with:
+
+```sh
+npm run check:site
+```
+
+It fails on a link to `/` or out of the site, a link to a file that isn't there, a page without
+its CSP, and a page that doesn't opt in to view transitions (ma's own pages inline, under a CSP that
+allows it).
+
+```sh
+npm run check:width
+```
+
+This one opens every page of the built site's docs in Chromium (`CHROME_PATH`) 320px wide, and
+305px wide, what a classic scrollbar leaves of a 320px window. It fails on a page that scrolls sideways and on a
+corridor that cuts off a link.
+
+## How the site goes live
+
+A push to main runs `.github/workflows/pages.yml` on GitHub, which builds the site, checks it and
+publishes it at https://public.github.io/ma/. It can also be run by hand there.
+
+GitHub Pages sends no headers of ours, so the CSP is a `<meta>` tag that `scripts/site.mjs` writes
+into each page. Without headers:
+
+- a meta tag can't say `frame-ancestors`, so any site may frame these pages;
+- there is no `X-Content-Type-Options: nosniff`;
+- the hashed files get no long cache;
+- `'self'` means all of `public.github.io`, not only `/ma/`, and the pages share that origin's
+  storage.
 
 ## CI
 
@@ -132,14 +170,17 @@ npm run check:reference
 npm run check:type
 npm run check:package
 npm test
+(cd storybook && npm ci --offline --ignore-scripts)
+node scripts/site.mjs
+npm run check:site
+npm run check:width
 ```
 
 `check:reference` fails if docs/reference/components.md leaves out a component or anything one
 declares (an attribute or property, slot, CSS part or custom property). `check:package` packs a
 fresh copy of the checkout and fails unless `dist/` and every exported path, `ma/ma.css` among
 them, are in the package, with the [guide to building with ma](build-a-screen.md), the design review
-skill, [use ma in an app](use-ma-in-an-app.md) and everything they link. Run the same commands before you push. A merge to main also runs
-`.mf/workflows/site.yml`, which builds the site and publishes it.
+skill, [use ma in an app](use-ma-in-an-app.md) and everything they link. Run the same commands before you push.
 
 ## Check it worked
 

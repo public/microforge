@@ -48,6 +48,10 @@ The baseline.
 | `--ma-lh` | `var(--ma-r4)` | The baseline: the line height of body text (1.618rem at the defaults). |
 | `--ma-h` | `calc(var(--ma-lh) / 2)` | The half-baseline, the vertical unit. Line heights, gaps, paddings and control heights are whole numbers of it. |
 
+A second font or size set inside a line of text (a mono id in a title, `<code>` in a sentence) takes
+`line-height: 1`: with `--ma-lh` its box doesn't sit on the line's baseline, so the line grows by a few
+pixels and leaves the rhythm.
+
 ### `.ma-scale`
 
 The series and the baseline are declared on `:root, .ma-scale`. A custom property is computed where
@@ -79,14 +83,14 @@ redeclared there and keep their `:root` values.
 
 ## Voices
 
-The three font stacks. Fraunces and Instrument Sans are self-hosted by `src/styles/fonts.css` (see
-[CSS: fonts](css.md#fonts)).
+The three font stacks. Their first faces are self-hosted by `src/styles/fonts.css`, which also declares
+the stand-ins named after them (see [CSS: fonts](css.md#fonts)).
 
 | Token | Default | Voice |
 |---|---|---|
-| `--ma-serif` | `Fraunces, Georgia, serif` | A person wrote this. Body text, `.ma-quote`, `<ma-headline>`. |
-| `--ma-sans` | `"Instrument Sans", system-ui, sans-serif` | You operate this. Controls, labels, parts. |
-| `--ma-mono` | `ui-monospace, SFMono-Regular, Menlo, Consolas, monospace` | The machine reports this. Inputs, counts, figures, `.ma-exact`, `.ma-meta-line`. |
+| `--ma-serif` | `"IBM Plex Serif", "ma serif Georgia", "ma serif Times", "ma serif Noto", Georgia, serif` | A person wrote this. Body text, `.ma-quote`, `<ma-headline>`. |
+| `--ma-sans` | `"IBM Plex Sans", "ma sans Arial", "ma sans Roboto", system-ui, sans-serif` | You operate this. Controls, labels, parts. |
+| `--ma-mono` | `"IBM Plex Mono", "ma mono Menlo", "ma mono Consolas", "ma mono Courier", ui-monospace, monospace` | The machine reports this. Inputs, counts, figures, `.ma-exact`, `.ma-meta-line`. |
 
 ## Colour roles
 
@@ -218,9 +222,12 @@ Components have no breakpoints of their own; they read these tokens.
 
 | Token | Default | Wide (min-width: 56rem) | Read by | Controls |
 |---|---|---|---|---|
-| `--ma-display-1-size` | `var(--ma-r5)` | `var(--ma-r7)` | `<ma-headline>` | Font size of a size 1 headline. |
+| `--ma-display-1-size` | `--ma-r5` × `--ma-display-scale` | `--ma-r7` × `--ma-display-scale` | `<ma-headline>` | Font size of a size 1 headline. A value you set is used as it is. |
 | `--ma-display-1-lines` | `2` | `4` | `<ma-headline>` | Line height of a size 1 headline, in baselines. |
-| `--ma-display-weight` | `380` | `380` | `<ma-headline>`, the docs' page titles | Weight of display type. Its optical size is not set: it follows the type's size (`font-optical-sizing: auto`). |
+| `--ma-display-1-spacing` | `-.02em` | `-.02em` | `<ma-headline>` | Letter spacing of a size 1 headline. |
+| `--ma-display-2-spacing` | `-.02em` | `-.02em` | `<ma-headline size="2">`, the docs' page titles | Letter spacing of a size 2 headline. |
+| `--ma-display-scale` | `.88` | `.88` | the two display size tokens' defaults | The defaults are this times their scale step; line heights don't change. It takes effect where the sizes are defined (`:root`): to change it on part of a page, set the display sizes there too. |
+| `--ma-display-weight` | `400` | `400` | `<ma-headline>`, the docs' page titles | Weight of display type. |
 | `--ma-weight` | `400` | `400` | every part | Weight of running text and the machine voice. |
 | `--ma-weight-medium` | `500` | `500` | controls, labels | Weight of interface labels and controls. |
 | `--ma-weight-strong` | `600` | `600` | emphasis, buttons, headings in parts | Weight for emphasis. |
@@ -234,12 +241,12 @@ Components have no breakpoints of their own; they read these tokens.
 | `--ma-size-small` | unit × ratio^(−3/steps), 0.835 | same | the machine voice's ids, secondary text, code | Size of secondary text. |
 | `--ma-size-micro` | unit × ratio^(−4/steps), 0.786 | same | small machine labels | Size of the smallest labels. |
 | `--ma-size-tiny` | unit × ratio^(−6/steps), 0.697 | same | key caps | Size of key caps. |
-| `--ma-display-2-size` | `var(--ma-r5)` | `var(--ma-r6)` | `<ma-headline size="2">` | Font size of a size 2 headline. |
+| `--ma-display-2-size` | `--ma-r5` × `--ma-display-scale` | `--ma-r6` × `--ma-display-scale` | `<ma-headline size="2">` | Font size of a size 2 headline. A value you set is used as it is. |
 | `--ma-display-2-lines` | `2` | `3` | `<ma-headline size="2">` | Line height of a size 2 headline, in baselines. |
 | `--ma-break-column` | `2 / -2` | `2 / 12` | `<ma-headline break>` in `.ma-grid` | `grid-column` of a headline with `break`: the content columns on phones. |
 | `--ma-row-id` | `2 / 4` | `2 / 3` | `<ma-row>` | `grid-column` of the id slot. |
-| `--ma-row-main` | `4 / 10` | `3 / 10` | `<ma-row>` | `grid-column` of the name and the sub line. |
-| `--ma-row-end` | `10 / 13` | | `<ma-row>` | `grid-column` of the end slot and the progress word. |
+| `--ma-row-main` | `4 / 10` (`4 / 9` under 22.5rem) | `3 / 10` | `<ma-row>` | `grid-column` of the name and the sub line. |
+| `--ma-row-end` | `10 / 13` (`9 / 13` under 22.5rem) | | `<ma-row>` | `grid-column` of the end slot and the progress word. |
 | `--ma-row-wide` | `4 / -1` | `3 / -1` | `<ma-row>` | `grid-column` of the conflict line. |
 | `--ma-list-id` | `2 / 7` | `2 / 3` | `.ma-list` | `grid-column` of a row's id: sharing the first line with its state on phones. |
 | `--ma-list-end` | `7 / 13` | `10 / 13` | `.ma-list` | `grid-column` of a row's state or time, at the end. |
@@ -281,7 +288,9 @@ Read by `nav.ma-nav` (see [CSS: place nav](css.md#place-nav)).
 | `--ma-nav-position` | `fixed` | `static` | `position`: a bar fixed to the bottom, or in the flow. |
 | `--ma-nav-inset` | `auto 0 0 0` | `auto` | `inset`. |
 | `--ma-nav-justify` | `space-around` | `flex-start` | `justify-content` of the links. |
-| `--ma-nav-gap` | `var(--ma-r2)` | `var(--ma-r4)` | The gap between the links: small on a phone, so the bar's places fit its width. |
+| `--ma-nav-gap` | `0` | `var(--ma-r4)` | The gap between the links: none on a phone, where each link's padding and the shared free space part them. |
+| `--ma-nav-pad` | `0` | `var(--ma-r3)` | The bar's left and right padding. |
+| `--ma-nav-wrap` | `wrap` | `nowrap` | `flex-wrap`: on a phone, links that don't fit one row go on a second. |
 
 ## Component tokens
 
@@ -345,7 +354,8 @@ Set and read inside ma. They are not configuration; overriding them is not suppo
 
 | Condition | Where | Changes |
 |---|---|---|
-| `min-width: 56rem` | `tokens.css` | The one layout breakpoint: `--ma-margin`, `--ma-gutter`, `--ma-display-*`, `--ma-break-column`, `--ma-row-id`, `--ma-row-main`, `--ma-row-wide`, `--ma-list-*`, `--ma-form-*`, `--ma-history-*`, `--ma-sheet-*`, `--ma-nav-*` (see the Wide columns above). |
+| `width < 22.5rem` | `tokens.css` | The narrowest phones: `--ma-row-main`, `--ma-row-end`, so a list row's end takes a column from its name. |
+| `min-width: 56rem` | `tokens.css` | The layout breakpoint: `--ma-margin`, `--ma-gutter`, `--ma-display-*`, `--ma-break-column`, `--ma-row-id`, `--ma-row-main`, `--ma-row-wide`, `--ma-list-*`, `--ma-form-*`, `--ma-history-*`, `--ma-sheet-*`, `--ma-nav-*` (see the Wide columns above). |
 | `min-width: 64rem` | `tokens.css` | `--ma-root-size: 112.5%`, which `base.css` sets as `html`'s font size: every rem-based value, and so the whole scale, grows by an eighth. A size step, not a layout one: nothing moves between columns here. |
 | `pointer: coarse` | `tokens.css` | `--ma-control: 4`, `--ma-chip: calc(var(--ma-h) * 4)`. |
 | `prefers-color-scheme: dark` | `tokens.css` | Dark surface values on `:root:not(.ma-light)`. |

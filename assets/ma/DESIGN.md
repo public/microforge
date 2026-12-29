@@ -22,29 +22,32 @@ colors:
   dark-raised: "#1b1b22"
 typography:
   authored:
-    fontFamily: 'Fraunces, Georgia, serif'
+    fontFamily: '"IBM Plex Serif", "ma serif Georgia", "ma serif Times", "ma serif Noto", Georgia, serif'
     fontSize: '1rem'
     fontWeight: 400
   interface:
-    fontFamily: '"Instrument Sans", system-ui, sans-serif'
+    fontFamily: '"IBM Plex Sans", "ma sans Arial", "ma sans Roboto", system-ui, sans-serif'
     fontSize: '0.9416rem'
     fontWeight: 500
   machine:
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+    fontFamily: '"IBM Plex Mono", "ma mono Menlo", "ma mono Consolas", "ma mono Courier", ui-monospace, monospace'
     fontSize: '0.8349rem'
     fontWeight: 400
   display-r5:
-    fontFamily: 'Fraunces, Georgia, serif'
-    fontSize: '2.6179rem'
-    fontWeight: 380
+    fontFamily: '"IBM Plex Serif", "ma serif Georgia", "ma serif Times", "ma serif Noto", Georgia, serif'
+    fontSize: '2.3038rem'
+    fontWeight: 400
+    letterSpacing: '-.02em'
   display-r6:
-    fontFamily: 'Fraunces, Georgia, serif'
-    fontSize: '4.2358rem'
-    fontWeight: 380
+    fontFamily: '"IBM Plex Serif", "ma serif Georgia", "ma serif Times", "ma serif Noto", Georgia, serif'
+    fontSize: '3.7275rem'
+    fontWeight: 400
+    letterSpacing: '-.02em'
   display-r7:
-    fontFamily: 'Fraunces, Georgia, serif'
-    fontSize: '6.8535rem'
-    fontWeight: 380
+    fontFamily: '"IBM Plex Serif", "ma serif Georgia", "ma serif Times", "ma serif Noto", Georgia, serif'
+    fontSize: '6.0311rem'
+    fontWeight: 400
+    letterSpacing: '-.02em'
   size-tiny:
     fontSize: '0.6971rem'
   size-micro:
@@ -98,8 +101,8 @@ npx impeccable detect --json <your styles>
 ```
 
 Put this file at the app's root (or in its `docs/`): the detector looks for a DESIGN.md above the
-files it checks. Its `overused-font` rule flags ma's default serif, Fraunces: that's ma's
-configuration, not a finding, so tell it once with
-`npx impeccable ignores add-value overused-font Fraunces` (written to `.impeccable/config.json`).
+files it checks. If its `overused-font` rule flags one of ma's default faces, that's ma's configuration, not a
+finding: tell it once with `npx impeccable ignores add-value overused-font "<the font>"` (written
+to `.impeccable/config.json`).
 
 How to judge a screen on ma is in `skills/ma-design-review/SKILL.md`.

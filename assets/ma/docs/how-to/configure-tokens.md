@@ -38,7 +38,8 @@ Every token is listed, with its default, in the [tokens reference](../reference/
    ```
 
 ma's own `@font-face` rules stay in `ma.css`, but the browser only downloads a font that something
-on the page uses, so Fraunces and Instrument Sans are no longer fetched.
+on the page uses, so the IBM Plex files are no longer fetched. ma's own fonts have a 700 only in the serif; give
+your serif a bold if your text uses `<b>` or `<strong>`.
 
 ## Set the colour roles
 

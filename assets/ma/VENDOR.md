@@ -1,8 +1,8 @@
 # ma, vendored
 
 ma is Alex's design system (repo `ma` on this forge). This folder is a copy of it, unchanged and in
-ma's own layout, from ma's main at a97874845ccf74f749c06f1c991fea676a4d6577: `ma.css` and the styles
-it imports, the two typefaces with their licences (SIL Open Font License 1.1, in `fonts/`), and, for
+ma's own layout, from ma's main at a8a9320ef0cd48113ef297a7372f3bd933471d5b: `ma.css` and the styles
+it imports, the three typefaces and their licence (SIL Open Font License 1.1, in `fonts/`), and, for
 whoever builds a screen, ma's `docs/`, design review skill (`skills/`), `LICENSE` and `DESIGN.md`.
 No components or JavaScript: mf's pages use ma's tokens, base, layout, controls and parts as CSS,
 and mf's web server serves only the stylesheets and fonts. mf's own look (its colours, and what ma's

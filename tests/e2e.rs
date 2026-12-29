@@ -1452,7 +1452,7 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     let page = signin.into_string().unwrap();
     assert!(page.contains("navigator.credentials.get"));
     assert!(page.contains("/ui/static/ma/ma.css") && page.contains("/ui/static/mf.css") && !page.contains("<style"), "{page}");
-    for (path, kind) in [("mf.css", "text/css"), ("ma/ma.css", "text/css"), ("ma/styles/tokens.css", "text/css"), ("ma/fonts/InstrumentSans.woff2", "font/woff2")] {
+    for (path, kind) in [("mf.css", "text/css"), ("ma/ma.css", "text/css"), ("ma/styles/tokens.css", "text/css"), ("ma/fonts/IBMPlexSans-Regular-Latin1.woff2", "font/woff2")] {
         let r = ureq::get(&format!("{}/ui/static/{path}", s.url)).call().unwrap();
         assert!(r.content_type().starts_with(kind), "{path}: {}", r.content_type());
     }

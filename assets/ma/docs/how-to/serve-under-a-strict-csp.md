@@ -4,11 +4,14 @@ Serve an app built on ma with a Content Security Policy that allows no inline sc
 style, and load nothing from other sites. At the end the browser reports no CSP violations and the
 page looks and behaves as it does on the development server.
 
-This is the policy ma's own site is served with:
+This is the policy ma's own site uses:
 
 ```text
 default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
 ```
+
+ma's site adds one hash to `style-src`, for the inline opt-in to
+[page transitions](move-between-pages.md#before-you-start).
 
 ## What ma needs from the policy
 
@@ -19,6 +22,8 @@ default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; f
   `<ma-row mark>`) are shown as PNG or SVG data URLs, and light ink (`ma/ink/lite`) draws each mark
   from an SVG data URL. An ink renderer's SVG carries its styling as attributes, so it needs no
   `style-src` either. Allow `img-src 'self' data:`.
+- **Light ink's worker from your own origin.** Light ink's canvas output makes its pictures in a
+  module worker served beside its code; `script-src 'self'` covers it (or `worker-src 'self'`).
 - **Nothing for the components' styles.** Lit applies component styles as constructable
   stylesheets, and components set custom properties through `element.style.setProperty()`.
   Neither is blocked by `style-src 'self'`.
@@ -79,12 +84,14 @@ a `<style>` element and a `style="…"` attribute.
    }
    ```
 
-   ma's site uses the same policy; its full Caddy file is `deploy/site/ma.caddy` in ma's
-   repository.
+   If your host sends no headers of yours, put the policy in
+   `<meta http-equiv="Content-Security-Policy" content="…">` at the start of each `<head>`, without
+   `frame-ancestors`, which a meta tag ignores. ma's site does this (`scripts/site.mjs` in ma's
+   repository).
 
 5. **Give a Storybook its own, looser policy, if you serve one.** Storybook's generated pages need
-   inline scripts and styles and frame each other. ma's site matches `/storybook/*` separately and
-   allows `'unsafe-inline'` there only:
+   inline scripts and styles and frame each other. ma's site gives `/storybook/` pages a policy that
+   allows `'unsafe-inline'`, there only. With headers:
 
    ```caddy
    @app not path /storybook/*

@@ -2,14 +2,19 @@
 
 Light ink is an ink renderer for ma's hand-drawn marks: the coachmarks' strokes (`ma-coachmark`),
 the highlighter band (`ma-mark`) and a row's progress stroke (`ma-row mark`). It is made of SVG
-filters, with no WebGL, and answers with pixels from a 2D canvas (the default) or with SVG. No ma component imports it. An app installs it once, for
-every mark on the page:
+filters, with no WebGL, and answers with pixels from a 2D canvas (the default) or with SVG. It is
+the light ink of [Wet Ink](https://github.com/public/pen) (the `wet-ink` package, MIT, a dependency
+of ma), set to ma's marks: bands and progress strokes are only ever their finished picture. No ma
+component imports it. An app installs it once, for every mark on the page:
 
 ```js
 import { setInkRenderer } from 'ma/core/ink-renderer.js';
 import { inkLite } from 'ma/ink/lite';
 setInkRenderer(inkLite());
 ```
+
+`ma/ink/lite` imports `wet-ink/svg`. A bundler resolves it from `node_modules`; a page that loads ma through an
+import map must map it too, to the installed package's `src/renderer/svg/lite.js`.
 
 It implements `MaInkRenderer` (see [Core: ink-renderer](core.md#ink-renderer)), so any renderer an
 app has can hand a mark to it instead, for example when its own needs a GPU the page does not have.
@@ -56,8 +61,9 @@ thin line under its text. With reduced motion ma asks only for the finished mark
 Both outputs draw the same picture (one builder makes it) and reveal and settle it the same way;
 they differ in where the work is done:
 
-- **`'canvas'`**: the mark's SVG, at the frame's device-pixel size, goes through an `<img>` into a
-  canvas once, which is kept. Each reveal frame masks that picture to the part of each stroke the
+- **`'canvas'`**: the mark's SVG is made in a worker (on the main thread where there is none), and,
+  at the frame's device-pixel size, goes through an `<img>` (a `data:` URL) into a canvas once,
+  which is kept. Each reveal frame masks that picture to the part of each stroke the
   pen has reached, on a canvas, and multiplies the wet ink in pixel by pixel. The browser only shows
   the finished pixels.
 - **`'svg'`**: every frame is SVG and no canvas is made. Each stroke's picture is an `<image>` of its
@@ -76,7 +82,9 @@ The returned renderer also has `output`, `timings(mark)`, how long the mark's pi
 
 ## Cost
 
-Measured in headless Chrome 158 on a desktop (a GTX 1060 for WebGL; the page itself was rasterised
+Measured on ma's own light ink before it became Wet Ink's, and not measured again since, so take
+them as a guide: Wet Ink's draws more of each picture's detail, and makes the `'canvas'` output's
+picture in a worker rather than on the main thread. In headless Chrome 158 on a desktop (a GTX 1060 for WebGL; the page itself was rasterised
 and composited in software, which is what headless Chrome does here even with GPU flags), at dpr 1
 and 2, light and dark, on a coachmark's loop (172 by 56 CSS px) and a two-line strike:
 
@@ -99,15 +107,19 @@ surface), and on a light surface the wet ink draws it again once per wetness, wh
 GPU raster was not measured. Use `'svg'` where a canvas is not wanted (SVG all the way through) and
 marks are mostly still.
 
-`timeout` is 3000 ms. The first mark on a page takes longer while the browser warms up. With
+`timeout` is 3000 ms. The pictures are made one after another, and the time starts again as each arrives, so a page
+of many marks fills in as they are made; a mark fails only when light ink has answered nothing for 3000 ms. Before its first answer, which waits for the
+worker file to download and start, it has 60 s. The first mark on a page takes longer while the browser warms up. With
 software rendering a large mark can take several times as long.
 
 ## Content Security Policy
 
-Light ink needs `img-src data:` and nothing else: the picture is a `data:` image, drawn into a
-canvas (`'canvas'`) or shown as an SVG `<image>` (`'svg'`, which uses no `style` attributes).
-Images from `data:` URLs do not taint a canvas, so ma's `inkImage` (which the band uses) can read
-it. See [Serve under a strict CSP](../how-to/serve-under-a-strict-csp.md).
+Light ink needs `img-src data:`: the picture is a `data:` image, drawn into a canvas
+(`'canvas'`) or shown as an SVG `<image>` (`'svg'`, which uses no `style` attributes). Images from
+`data:` URLs do not taint a canvas, so ma's `inkImage` (which the band uses) can read it. The
+`'canvas'` output's worker is a script from the page's own origin (`worker-src`, or else `script-src`, `'self'`); a
+bundler must copy `wet-ink/svg/mark-worker.js` beside the bundled code (ma's site does), and where
+the worker cannot load, the pictures are made on the main thread. See [Serve under a strict CSP](../how-to/serve-under-a-strict-csp.md).
 
 ## Limits
 

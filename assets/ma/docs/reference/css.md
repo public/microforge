@@ -50,17 +50,27 @@ selectors written after the `:where()` add specificity: for example
 
 ## Fonts
 
-`fonts.css` self-hosts two typefaces as Latin subsets, all with `font-display: swap`. Both are under
-the SIL Open Font Licence. `scripts/fonts.sh` rebuilds the files.
+`fonts.css` self-hosts one typeface family in three cuts, one for each voice, all with
+`font-display: swap`. The files in `src/fonts` are IBM's own, unaltered, from the `@ibm/plex-serif`,
+`@ibm/plex-sans` and `@ibm/plex-mono` npm packages; `scripts/fonts.sh` fetches them. They are under
+the SIL Open Font Licence (`src/fonts/IBMPlex-OFL.txt`) with the Reserved Font Name "Plex": a file you
+cut or otherwise change must not keep the name.
 
-| `font-family` | File | Weights | Style |
-|---|---|---|---|
-| `Fraunces` | `src/fonts/Fraunces.woff2` | 300 to 700 | normal |
-| `Fraunces` | `src/fonts/Fraunces-Italic.woff2` | 300 to 700 | italic |
-| `Instrument Sans` | `src/fonts/InstrumentSans.woff2` | 400 to 700 | normal |
+| `font-family` | Faces (file: `src/fonts/IBMPlex<family>-<name>-Latin1.woff2`) | Also |
+|---|---|---|
+| `IBM Plex Serif` | 400 `Regular`, 400 italic `Italic`, 700 `Bold` | `IBMPlexSerif-Regular-Pi.woff2` |
+| `IBM Plex Sans` | 400 `Regular`, 500 `Medium`, 600 `SemiBold` | `IBMPlexSans-Regular-Pi.woff2` |
+| `IBM Plex Mono` | 400 `Regular`, 500 `Medium`, 600 `SemiBold` | `IBMPlexMono-Regular-Pi.woff2` |
 
-Fraunces has an optical size axis (9 to 144). The voices that use them are `--ma-serif` and
-`--ma-sans` ([Tokens: voices](tokens.md#voices)).
+A browser fetches a file only for text that needs it (`unicode-range`). "Latin1" is the text. "Pi"
+is arrows and other signs; it comes in Regular only and is declared for every weight and style, so an
+arrow is never a faked bold or slant. No file has ▸ (U+25B8), which comes from the device, nor
+accented letters beyond Latin-1 (Polish, Czech, Vietnamese), which do too. The voices are
+`--ma-serif`, `--ma-sans` and `--ma-mono` ([Tokens: voices](tokens.md#voices)).
+
+`fonts.css` also declares stand-ins (`ma serif Georgia`, `ma sans Arial`, `ma mono Menlo` and so on):
+fonts a device has, scaled to Plex's width, ascent and descent. The tokens list them after Plex, so
+text waiting for a file, or left without one, breaks and sits nearly as it will.
 
 ### Serving the fonts
 
@@ -77,7 +87,7 @@ the browser downloads them once.
 |---|---|
 | `*, *::before, *::after` | `box-sizing: border-box`. |
 | `html` | `-webkit-text-size-adjust: 100%`; `scrollbar-gutter: stable`, so the page does not shift sideways between long and short views. `font-size: var(--ma-root-size)`: 100%, and 112.5% from `min-width: 64rem`. |
-| `body` | No margin; `--ma-bg` background, `--ma-fg` text; `var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-serif)`; `font-optical-sizing: auto`; `text-wrap: var(--ma-wrap-text)` (pretty), which every element inherits, into components too. |
+| `body` | No margin; `--ma-bg` background, `--ma-fg` text; `var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-serif)`; `text-wrap: var(--ma-wrap-text)` (pretty), which every element inherits, into components too. |
 | `.ma-dark`, `.ma-light` | `--ma-bg` background and `--ma-fg` text, so a forced surface paints itself. |
 | `:where(html, .ma-dark, .ma-light)` | `caret-color: var(--ma-caret)`, `accent-color: var(--ma-accent)`, `scrollbar-color: var(--ma-scrollbar) transparent`, on each surface, so a dark part of a light page has dark ones. |
 | `::selection`, `::placeholder` | Selected text in `--ma-selection-bg` and `--ma-selection-fg`; placeholders in `--ma-placeholder` at full opacity. The `base` fragment repeats both inside components. |
@@ -164,6 +174,20 @@ No button variant takes colour A.
 <a class="ma-btn" href="/runs/new">New run</a>
 <button class="ma-link">Show all</button>
 ```
+
+#### A label that may wrap
+
+A button's label is one line. Add `.ma-wrap` (on [`<ma-button>`](components.md#ma-button), the `wrap`
+attribute) where it may be longer than a phone is wide, such as a label with a name in it; a shorter
+label is the first choice. CSS can't tell how much room a button has, so the app says.
+
+A marked button is at least `8rem` wide and no wider than its container. Its label wraps, centred,
+and a word too long for a line breaks; the button is at least a control tall, and two lines are two
+baselines (with three or more, the height is rounded up to whole half-baselines where the browser
+has `calc-size()`). A label with markup of its own (a name in `code`, a count) goes in one `span`,
+or each part wraps as a column of its own. Other content beside it can squeeze it down to `8rem`, so
+a label longer than that may wrap while there looks to be room; in a container narrower than `8rem`,
+set `min-width: 0` as well. `.ma-wrap` does nothing on a filter, a row action or a `.ma-link`.
 
 ### `label.ma-label`
 
@@ -299,7 +323,8 @@ A line of metadata: flex, wrapping, `--ma-r3` apart, mono 400 at `--ma-size-micr
 
 Label and value lines in two columns: `dt` in sans 500 at `--ma-size-micro` and `--ma-fg-2`, `dd` in sans 400
 at `--ma-size-body`. `dd.ma-exact` is a value the machine reports exactly (an id, a hash, a command), in mono 400
-at `--ma-size-small`. A `div` wrapping a `dt` and its `dd` is `display: contents`, so it does not affect the
+at `--ma-size-small`. A label stands on its value's baseline; its own line is half a baseline, so a row is its
+value's height and a label is one line. A `div` wrapping a `dt` and its `dd` is `display: contents`, so it does not affect the
 columns.
 
 ```html
@@ -325,18 +350,30 @@ means a state that isn't the default. A tone adds its tint and padding.
 
 Shapes take the chip's text colour.
 
+A chip is a baseline tall, so in a line of running text it can make the line a few pixels taller and
+take what follows off the half-baseline. Give such a chip the class `ma-in-text` (in a paragraph, a
+list item, a quote, a callout or a banner, also inside a link, emphasis or another inline wrapper
+there): the line stays a baseline and the chip's word sits on the text's baseline. Leave it off a
+chip that is a flex or grid item (in a meta line, a section head, a row or a layout of your own):
+the class would move it up.
+
+```html
+<p>The deploy is <span class="ma-chip ma-in-text" data-tone="problem" data-shape="triangle">Stale</span> since noon.</p>
+```
+
 ```html
 <span class="ma-chip" data-tone="problem" data-shape="triangle">Pushes code</span>
 ```
 
-On a card, callout or banner tinted with the same tone, a toned chip takes no tint of its own: the surface already says it, and two tints stacked would take the chip's words under their contrast floor. Its shape and word stay.
+On a tinted surface (any `.ma-callout` or `.ma-banner`, and a toned `.ma-card`) a toned chip takes no tint of its own, whatever the two tones: two tints stacked would take the chip's words under their contrast floor. Its shape, word and colour stay; with no tint it takes no padding. There a chip is told by its shape and word, so one that must stand out on a tinted surface takes a `data-shape`.
 
 ### `.ma-callout` and `.ma-banner`
 
 A callout is a tinted panel that says what happened and what to do: sans 400 at `--ma-size-label`, a faint
 `--ma-fg` tint and a 3px `--ma-fg-2` stripe at the left. A banner is the same across the page, for
 the state of the whole page (stale, offline): it is sticky at the top (`z-index: 20`) and ruled
-below; untoned it has no stripe. A tone sets the stripe's colour (`--ma-stripe`), so a toned
+below; untoned it has no stripe. A banner is opaque, its tint mixed into `--ma-bg`, so nothing of the
+page that scrolls under it shows; a callout isn't, its tint lets through what it sits on. A tone sets the stripe's colour (`--ma-stripe`), so a toned
 banner has its stripe and its rule.
 
 | Attribute | Effect |
@@ -356,6 +393,13 @@ banner has its stripe and its rule.
 in the flow (in the top bar). The `--ma-nav-*` tokens place it
 ([Tokens: place nav](tokens.md#place-nav)). It has `z-index: 25`, the `--ma-bg` background, a rule
 above, and padding for the bottom safe area.
+
+Keep the bottom bar to what fits one row of a 320px phone. A link takes about 12px, 7.5px a letter
+and 32px a count: four links of about seven letters each, at most 27 together, two of them counted,
+just fit. Links that don't fit go on a second row, so none is cut off; that also happens to such a full bar in a 320px
+window that keeps room for a scrollbar, or in a wider fallback font. The page has to leave the room
+under its content: one row is a control tall (about 39px with a fine pointer, 52px with a coarse one),
+two rows are twice that (78px, 104px), plus the bottom safe area in each case.
 
 | Selector | Styles |
 |---|---|

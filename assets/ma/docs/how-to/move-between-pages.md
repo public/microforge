@@ -13,6 +13,18 @@ movement means is in [motion](../explanation/motion.md#moving-between-pages).
 
 - The pages are on the same origin. Cross-document transitions need a browser with cross-document
   view transitions (Chromium-based browsers, today); other browsers navigate as usual.
+- A transition needs both pages to opt in, which `rooms.css` does. Chromium (seen in 156) logs
+  `InvalidStateError: … ViewTransition opt-in disabled` in the page a link leads to when that page,
+  on the same origin, doesn't opt in, and also skips the transition with that error when the page's
+  stylesheet arrives late. Where a stylesheet can arrive late, or a page doesn't load `rooms.css`,
+  put the opt-in inline in its `<head>`:
+
+  ```html
+  <style>@view-transition{navigation:auto}</style>
+  ```
+
+  A [strict CSP](serve-under-a-strict-csp.md) allows exactly that text by its hash:
+  `style-src 'self' 'sha256-SREix9zPMZHrSuo8zRSjb672r1gsHIh96MJuaZq6iJo='`.
 - Reduced motion needs nothing from you: ma's tokens make the transition almost instant.
 
 ## Between separate pages

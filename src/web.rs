@@ -6,14 +6,38 @@ use crate::passkeys::PAGE_HEAD;
 /// The nav's start (mf-gs3): a small inline wordmark, home to what needs the person.
 const NAV_LOGO: &str = r#"<a class="mf-logo" href="/ui/needs" aria-label="microforge"><svg viewBox="0 0 30 16" width="30" height="16" aria-hidden="true" focusable="false"><text x="0" y="13" font-size="16" font-weight="700" fill="currentColor">mf</text></svg></a>"#;
 
+/// ma's font files we serve (mf-pftq): every woff2 in `assets/ma/fonts`, and only those. ma's
+/// `styles/fonts.css` names each; a test holds the three to each other.
+macro_rules! ma_fonts {
+    ($($f:literal),* $(,)?) => {
+        #[cfg(test)]
+        pub(crate) const FONTS: &[&str] = &[$($f),*];
+        fn ma_font(name: &str) -> Option<(&'static [u8], &'static str)> {
+            const FONT: &str = "font/woff2";
+            Some(match name {
+                $($f => (include_bytes!(concat!("../assets/ma/fonts/", $f)), FONT),)*
+                _ => return None,
+            })
+        }
+    };
+}
+ma_fonts![
+    "IBMPlexMono-Medium-Latin1.woff2", "IBMPlexMono-Regular-Latin1.woff2", "IBMPlexMono-Regular-Pi.woff2",
+    "IBMPlexMono-SemiBold-Latin1.woff2", "IBMPlexSans-Medium-Latin1.woff2", "IBMPlexSans-Regular-Latin1.woff2",
+    "IBMPlexSans-Regular-Pi.woff2", "IBMPlexSans-SemiBold-Latin1.woff2", "IBMPlexSerif-Bold-Latin1.woff2",
+    "IBMPlexSerif-Italic-Latin1.woff2", "IBMPlexSerif-Regular-Latin1.woff2", "IBMPlexSerif-Regular-Pi.woff2",
+];
+
 /// `GET /ui/static/<path>` (mf-v5v): the pages' stylesheets and fonts, compiled in: ma's (Alex's
 /// design system, vendored unchanged in `assets/ma`, see its VENDOR.md) and mf's own look,
 /// `assets/mf.css`. Served without a token: the sign-in page needs them too, and nothing in them is
 /// private.
 pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     const CSS: &str = "text/css; charset=utf-8";
-    const FONT: &str = "font/woff2";
     const JS: &str = "text/javascript; charset=utf-8";
+    if let Some(f) = path.strip_prefix("ma/fonts/") {
+        return ma_font(f);
+    }
     Some(match path {
         "mf.css" => (include_bytes!("../assets/mf.css"), CSS),
         "highlight.js" => (include_bytes!("../assets/highlight.js"), JS),
@@ -25,9 +49,6 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "ma/styles/controls.css" => (include_bytes!("../assets/ma/styles/controls.css"), CSS),
         "ma/styles/parts.css" => (include_bytes!("../assets/ma/styles/parts.css"), CSS),
         "ma/styles/rooms.css" => (include_bytes!("../assets/ma/styles/rooms.css"), CSS),
-        "ma/fonts/Fraunces.woff2" => (include_bytes!("../assets/ma/fonts/Fraunces.woff2"), FONT),
-        "ma/fonts/Fraunces-Italic.woff2" => (include_bytes!("../assets/ma/fonts/Fraunces-Italic.woff2"), FONT),
-        "ma/fonts/InstrumentSans.woff2" => (include_bytes!("../assets/ma/fonts/InstrumentSans.woff2"), FONT),
         _ => return None,
     })
 }
@@ -1365,7 +1386,7 @@ later(() => {
         let css = |path: &str| String::from_utf8(super::asset(path).unwrap().0.to_vec()).unwrap();
         let font = |f: &str| format!("url(\"data:font/woff2;base64,{}\")", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, super::asset(&format!("ma/fonts/{f}")).unwrap().0));
         let mut fonts = css("ma/styles/fonts.css");
-        for f in ["Fraunces.woff2", "Fraunces-Italic.woff2", "InstrumentSans.woff2"] {
+        for &f in super::FONTS {
             fonts = fonts.replace(&format!("url(\"../fonts/{f}\")"), &font(f));
         }
         let ma = ["tokens", "base", "layout", "controls", "parts"].map(|f| css(&format!("ma/styles/{f}.css"))).join("\n");
@@ -1734,5 +1755,18 @@ later(() => {
             let style_or_font = f == "ma.css" || (f.starts_with("styles/") && f.ends_with(".css")) || (f.starts_with("fonts/") && f.ends_with(".woff2"));
             assert_eq!(super::asset(&format!("ma/{f}")).is_some(), style_or_font, "served: {f}");
         }
+        // mf-pftq: every font ma's css names is served, and none is left over in either direction.
+        let fonts = include_str!("../assets/ma/styles/fonts.css");
+        let named: std::collections::BTreeSet<&str> = fonts.split("url(\"../fonts/").skip(1).filter_map(|s| s.split('"').next()).collect();
+        let in_dir: std::collections::BTreeSet<&str> = all.iter().filter_map(|f| f.strip_prefix("fonts/")).filter(|f| f.ends_with(".woff2")).collect();
+        let served: std::collections::BTreeSet<&str> = super::FONTS.iter().copied().collect();
+        assert_eq!(named, in_dir, "fonts.css names exactly the woff2 files in assets/ma/fonts");
+        assert_eq!(served, in_dir, "we serve exactly those fonts");
+        for f in &named {
+            let (bytes, kind) = super::asset(&format!("ma/fonts/{f}")).unwrap_or_else(|| panic!("served: {f}"));
+            assert_eq!(kind, "font/woff2");
+            assert_eq!(bytes, std::fs::read(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/ma/fonts")).join(f)).unwrap());
+        }
+        assert!(super::asset("ma/fonts/Fraunces.woff2").is_none(), "the old fonts are gone");
     }
 }

@@ -21,7 +21,7 @@ body > nav a:hover, body > nav a[aria-current] { color: var(--ma-fg); }
 body > nav a[aria-current] { box-shadow: inset 0 -2px var(--ma-fg); }
 body > nav { view-transition-name: ma-corridor; }
 
-body > h1 { margin-block: calc(var(--ma-lh) * 2) var(--ma-h); font: var(--ma-weight-strong) var(--ma-r4) / calc(var(--ma-lh) * 2) var(--ma-sans); letter-spacing: -.01em; overflow-wrap: anywhere; }
+body > h1 { margin-block: calc(var(--ma-lh) * 2) var(--ma-h); font: var(--ma-display-weight) calc(var(--ma-r4) * var(--ma-display-scale)) / calc(var(--ma-lh) * 2) var(--ma-sans); letter-spacing: var(--ma-display-2-spacing); overflow-wrap: anywhere; }
 body > h1:first-child { margin-top: calc(var(--ma-lh) * 3); }
 body > p { margin-block: 0 var(--ma-h); }
 #sub { color: var(--ma-fg-2); }
@@ -96,7 +96,7 @@ a { color: var(--ma-fg); text-underline-offset: .2em; }
 .th-head code:not(.ma-id), .meta code:not(.ma-id) { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 .msgs { list-style: none; margin: 0; padding: 0; }
 .meta { font-size: var(--ma-size-small); color: var(--ma-fg-2); }
-.meta .who { color: var(--ma-fg); font-weight: var(--ma-weight-strong); }
+.meta .who { color: var(--ma-fg); font-weight: 700; } /* Plex Serif's bold file; a serif at 600 would be made up */
 .said { margin: 0 0 var(--ma-h); font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-serif); white-space: pre-wrap; overflow-wrap: anywhere; }
 pre.snippet { margin: var(--ma-h) 0; padding: var(--ma-h) var(--ma-r3); }
 #reason { margin-block: 0 var(--ma-h); }
@@ -123,7 +123,7 @@ body.review code:not(.ma-id), body.review #sub code:not(.ma-id) { font-size: 1em
 /* A vendored highlighter's tokens (mf-mn8): colours from ma's roles, text always text. */
 .hl-k { color: var(--ma-b-text); font-weight: var(--ma-weight-strong); }
 .hl-s { color: var(--ma-a-text); }
-.hl-c { color: var(--ma-fg-2); font-style: italic; }
+.hl-c { color: var(--ma-fg-2); } /* Plex Mono ships no italic: nothing slanted */
 .hl-n { color: var(--ma-live-text); }
 .hl-t { color: var(--ma-b-text); }
 .dl.add { background: color-mix(in srgb, var(--ma-b) 10%, transparent); }

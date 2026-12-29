@@ -58,14 +58,22 @@ Something you can act on: a button whose height is `--ma-control` half-baselines
 - Class: `MaButton`
 - Import: `ma/elements/ma-button.js` (registers `ma-button`), `ma/components/ma-button.js` (class)
 
-**Form participation.** `MaButton` is form-associated (`static formAssociated = true`) and renders
-a native `<button>` in its shadow root. The shadow root delegates focus. On a click, when the host
-is in a form and not disabled, `type="submit"` calls `form.requestSubmit()` and `type="reset"` calls
-`form.reset()`; `type="button"` does nothing to the form. A submit button with a `name` sends
-`name=value` with the submission it makes (through `ElementInternals.setFormValue()`, for that
-submission only), as a native submit button does. The submit event's `submitter` is `null`: a custom
-element cannot be one, so tell submit buttons apart by name and value. A disabled `<fieldset>`
-around it disables it too (`formDisabledCallback`), without setting its `disabled` attribute.
+**Form participation.** `MaButton` is form-associated (`static formAssociated = true`) and renders a
+native `<button>` in its shadow root. The shadow root delegates focus. When the host is in a form
+and not disabled, a click with `type="submit"` calls `form.requestSubmit()` and one with
+`type="reset"` calls `form.reset()`; `type="button"` does nothing to the form. It acts when a native
+button would: after every `click` listener, and not at all if one of them, on the `ma-button`, an
+ancestor, the form, the `document` or the `window`, has called `preventDefault()`. Stopping
+propagation alone doesn't stop it. `click()` from a script and a click on a `<label for>` it count
+as they do on a native button. After a label's click, or a `click` event a script dispatches on the
+element itself, it acts one task later, not before `dispatchEvent()` or `label.click()` returns. A
+submit button with a `name` sends `name=value` with the submission it makes (through
+`ElementInternals.setFormValue()`, for that submission only), as a native submit button does. The
+submit event's `submitter` is `null`: a custom element cannot be one, so tell submit buttons apart
+by name and value. For the same reason a form with `method="dialog"` closes its dialog with an empty
+`returnValue`: read the name and value in the `submit` event. Enter in a native field doesn't count it
+as a submit button either: see Enter under [ma-field](#ma-field). A disabled `<fieldset>` around it
+disables it too (`formDisabledCallback`), without setting its `disabled` attribute.
 
 ### Attributes and properties
 
@@ -75,6 +83,7 @@ around it disables it too (`formDisabledCallback`), without setting its `disable
 | `type` | `type` | `'button' \| 'submit' \| 'reset'` | `'button'` | yes | What a click does to the owning form. |
 | `name` | `name` | `string \| undefined` | `undefined` | yes | With `type="submit"`, the name of the entry it sends. |
 | `value` | `value` | `string \| undefined` | `undefined` | no | With `type="submit"` and a `name`, the entry's value (`''` when unset). |
+| `wrap` | `wrap` | `boolean` | `false` | yes | Lets the label wrap, as [`.ma-wrap`](css.md#a-label-that-may-wrap) does on a native button; `--ma-control` is then the least height. |
 | `disabled` | `disabled` | `boolean` | `false` | yes | Disables the native button and ignores clicks. Filled or quiet, it is drawn as a disabled button: `--ma-disabled-bg`, a 1.5px `--ma-disabled-edge` outline and a `--ma-disabled-fg` label, with no hover or press. |
 
 ### Slots
@@ -141,7 +150,10 @@ anchor). The native input receives `type`, `required`, `pattern`, `name` and `di
 
 When the form validates the field and it is invalid, the host's `invalid` event calls
 `refuse()` and cancels the event, so the browser shows no validation bubble beside the field's own
-message; if the field is the first invalid control of its form (or has no form) it takes focus. The
+message; if the field is the first invalid control of its form (or has no form) it takes focus, before
+`ma-refused` fires, so a listener may move the focus on. The browser still focuses the first invalid
+*native* control, after a submit or `form.reportValidity()`: one that follows the field takes focus
+from it. The
 message is chosen in this order:
 
 1. Value missing: `message-missing`, else "`<label>` is needed" (or "This is needed" with no label).
@@ -152,6 +164,30 @@ On form reset (`formResetCallback`) `value` returns to the `value` attribute (`'
 any refusal is cleared. Typing clears a refusal. A disabled `<fieldset>` around it disables it
 (`formDisabledCallback`) without setting its `disabled` attribute; disabled either way, it is not
 submitted and not validated.
+
+**Enter.** Enter in the field does what it does in a native input of the same form (the browser's own
+implicit submission can't reach into the shadow root, so the field does it):
+
+- The form's first submit button in tree order, a `<button>`, `<input type="submit">` or
+  `type="image"`, or `<ma-button type="submit">`, is clicked, so its `name` and `value` are sent. If
+  it is disabled, by itself or by a fieldset, nothing happens.
+- With no submit button, the form is submitted (`requestSubmit()`, no submitter) only if it has no
+  more than one field that blocks implicit submission. Native inputs and `ma-field`s count alike, by
+  type (`text`, `search`, `url`, `tel`, `email`, `password`, `number`, `date`, `month`, `week`,
+  `time`, `datetime-local`), disabled or not. Enter in a native input doesn't count `ma-field`s, so a
+  form that mixes the two should have a native submit button.
+- The form validates as for a click on the button, and `novalidate` and `formnovalidate` count.
+- To stop it, call `preventDefault()` on `keydown`, on the field, its form or the document. A
+  `keypress` listener runs too late. With a submit button, `preventDefault()` on the `click` it gets
+  stops it too.
+- Nothing happens while an input method is composing, outside a form, or for the types Enter leaves to
+  the control (`button`, `submit`, `reset`, `file`, `color`, `image`). A held Enter repeats.
+
+With an `ma-button`, as for any click on it, the submit event's `submitter` is `null`.
+
+The browser doesn't count an `ma-button` as a submit button, so in a form with several native text
+fields and only an `ma-button`, Enter in a native field does nothing. Use a native submit button
+there: `<button class="ma-btn">`.
 
 ### Attributes and properties
 
@@ -390,14 +426,50 @@ registered) calls `place()` on its moiré on the next frame.
 | Slot | Content | Placement |
 | --- | --- | --- |
 | (default) | The name. | `--ma-row-main`, first line; truncated with an ellipsis. |
-| `id` | A short identifier. | `--ma-row-id`, first line. |
-| `sub` | A second line under the name. | `--ma-row-main`, second line. |
-| `end` | A value at the end of the row (a duration, a time). | `--ma-row-end`, first line, aligned to the end. |
+| `id` | A short identifier. | `--ma-row-id`, first line; whole (see Long values below). |
+| `sub` | A second line under the name. | `--ma-row-main`, second line; truncated with an ellipsis, except on a failed row. |
+| `end` | A value at the end of the row (a duration, a time). | `--ma-row-end`, first line, aligned to the end; whole. |
+
+**Long values.** An id and an end are exact values, so they are never cut: each may reach three
+quarters of the way into the gap beside its column, and a longer one breaks (anywhere, if it has
+no space) onto further lines, the row growing by a baseline a line. Keep them short: a short hash
+or number, a short time (`3 min`, not `3 minutes ago`). On one line, with ma's sizes and a system
+mono face, in a row across the content columns:
+
+| Window | `id` | `end` |
+| --- | --- | --- |
+| 320px | 5 characters | 10 |
+| 360px | 6 (barely) | 9 |
+| 390px | 6 | 10 |
+
+Under 22.5rem the end takes a column from the name (`--ma-row-main: 4 / 9`, `--ma-row-end:
+9 / 13`). An app whose values are longer sets the `--ma-row-*` tokens itself: `--ma-row-main` and
+`--ma-row-end` together, since the two meet.
+
+**A failure's reason.** On a `failed` row the `sub` line wraps instead, half a baseline a line, so
+it is read in full: to the row's end, or to the word `held` where the row shows one.
 
 ### CSS parts
 
 Style them from outside with `ma-row::part(<name>)`. The columns clip their text (`overflow`), so a
-part that should reach out of its column needs `overflow: visible`.
+part that should reach out of its column needs `overflow: visible` (`end` doesn't clip). A font set
+on `::part(id)` or `::part(end)` doesn't reach their text, which is in the machine voice
+(`--ma-mono`, `--ma-size-small`); style the slotted element for that.
+
+What you put there keeps its own box: a chip, a count, an id, a link, a small button, a `span` of
+your own. A row it fits stays its usual height, and a `div` or `p` is laid out inline. The text
+takes a half-baseline line height (the row's own lines stay a baseline), so a component or element
+of yours in `id` or `end`, nested or not, sets a `line-height` (or a height) where its box has to be
+taller than half a baseline. A whole baseline of its own (ma's usual `font` shorthand) is fine where
+the browser has `calc-size()`; without it, such a span or a chip makes the row up to 2px taller. A
+value too long for such a box wraps on half baselines and the row grows with it, the name level with
+its last line in an `inline-block`. What can't wrap (a chip, a button) is cut at the edge of `id`,
+which is narrow on a phone: put it in `end`.
+
+A button there (with `parts.css`) takes the first line and hangs the rest under it, so the row stays
+its height. Where the row writes under its end (a failed row's reason, a conflict's, `held` or
+`overrun`: also any `estimate`), a button in `end` takes two baselines of its own instead, and the
+row grows by one.
 
 | Part | Element |
 | --- | --- |
@@ -528,9 +600,10 @@ None.
 
 | Property | Use |
 | --- | --- |
-| `--ma-display-weight` | Weight of the headline; its optical size follows its size. |
+| `--ma-display-weight` | Weight of the headline. |
 | `--ma-display-1-size`, `--ma-display-1-lines` | Font size and height in baselines for `size="1"`. |
 | `--ma-display-2-size`, `--ma-display-2-lines` | Font size and height in baselines for `size="2"`. |
+| `--ma-display-1-spacing`, `--ma-display-2-spacing` | Letter spacing for each size. |
 | `--ma-break-column` | `grid-column` with `break` set, as a child of `.ma-grid`. |
 | `--ma-mark-blend` | The `organic` band's blend mode (default `multiply`). |
 
@@ -766,7 +839,7 @@ hidden, and the host still takes clicks on what it wraps.
 | --- | --- | --- |
 | `loop` | The whole value: the text's extent, all its lines, plus padding. Never crosses it. | Wrap the value: `<ma-coachmark shape="loop">users.legacy_email</ma-coachmark>`. Leave a half-baseline above and below (the facts list's `padding-block: var(--ma-h)` does). |
 | `strike` | Each line of the text, through its middle, a little past both ends; the text stays readable. One stroke per line, up to five lines. | Wrap the text. |
-| `under` | The target's box: the whole width, along its bottom edge, a little past both ends. | Wrap the text, or put it empty beside what it underlines and name it with `for`. In a row, underline the words that say why, not the whole row: `<ma-row>…<span slot="sub" id="t4-why">new · first failure</span><ma-coachmark shape="under" for="t4-why"></ma-coachmark></ma-row>` (it sits over the row, so the sub cell's clipping does not cut it). |
+| `under` | The target's box: the whole width, along its bottom edge, a little past both ends. | Wrap the text, or put it empty beside what it underlines and name it with `for`. In a row, underline the words that say why, not the whole row: `<ma-row>…<span slot="sub" id="t4-why">new · first failure</span><ma-coachmark shape="under" for="t4-why"></ma-coachmark></ma-row>` (it sits over the row, so the sub cell's clipping does not cut its ends; where the cell truncates the words, the line stops with them). |
 | `tick` | A square as tall as the target, less three-eighths of `--ma-h` above and below. | In the line, where it is put: it makes room for itself (the tick's width, about 1.15 times its height) and takes no content. In a row, `<ma-coachmark slot="end" shape="tick">`: as tall as the row. Give the end column room for it. |
 
 The target, in order: the `target` property (an element, or a box relative to the coachmark's own
@@ -775,6 +848,13 @@ its parent element. An empty `loop`, `strike` or `under` takes no room: it is ab
 positioned, so it sits over the nearest positioned ancestor (an `<ma-row>` is one) and is not
 clipped by a row's name or sub cell. Its geometry is measured from its own box and the target's,
 so it may be anywhere in the same positioned container as its target.
+
+**A target cut off at a side.** Where a box between the target and the mark cuts it off
+(`overflow: hidden` or `clip`, as a row's truncated name or sub line does), a `loop`, `strike` or
+`under` fits only the part that shows: its ends and overshoot still reach past that part. A target
+wholly cut off gets no mark (`draw()` still resolves and `ma-drawn` still fires); it appears when the
+target shows again. A box that scrolls doesn't trim a mark, and nor does any box around it: it is
+fitted to the whole target, so it doesn't shrink or jump with the scrolling. Only a `tick` ignores cutting: it stands where it is put.
 
 **Drawn once, on an event.** On connect the mark appears finished, with no reveal (a page that
 loads shows what was already done). It is revealed when its event happens: when `draw()` is called,

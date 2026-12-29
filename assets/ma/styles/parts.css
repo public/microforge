@@ -60,11 +60,13 @@
 
   /* Facts: label and value lines. Values in the interface voice; .ma-exact for one the machine
      reports exactly (an id, a hash, a command), in its voice.
+     A label stands on its value's baseline. Its own line is half a baseline, so it adds nothing to the
+     row: the value's line is the row's height, and a label is one line.
        <dl class="ma-facts"><dt>Branch</dt><dd>main</dd><dt>Commit</dt><dd class="ma-exact">4e1d0c3</dd></dl> */
-  :where(dl.ma-facts) { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0 var(--ma-r3); margin: 0; }
+  :where(dl.ma-facts) { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 0 var(--ma-r3); margin: 0; }
   :where(dl.ma-facts) > :where(div) { display: contents; }
-  :where(dl.ma-facts) :where(dt) { font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); }
-  :where(dl.ma-facts) :where(dd) { margin: 0; font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-sans); overflow-wrap: anywhere; }
+  :where(dl.ma-facts) :where(dt) { font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-h) var(--ma-sans); color: var(--ma-fg-2); }
+  :where(dl.ma-facts) :where(dd) { margin: 0; min-height: var(--ma-lh); font: var(--ma-weight) var(--ma-size-body) / var(--ma-lh) var(--ma-sans); overflow-wrap: anywhere; }
   :where(dl.ma-facts) :where(dd.ma-exact) { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); }
 
   /* Chips: a state or a risk, always as a word and a shape, never colour alone. Only a state that
@@ -77,15 +79,19 @@
     font: var(--ma-weight-strong) var(--ma-size-micro) / 1 var(--ma-sans); white-space: nowrap; color: var(--ma-fg);
     border-radius: var(--ma-r1); corner-shape: squircle;
   }
+  /* .ma-in-text, on a chip in a line of running text: it counts as half a baseline in its line, so its
+     word stays on the text's baseline and the box, a line tall, never pushes the line off the
+     half-baseline. The author marks it: CSS can't tell text from an app's own flex or grid box,
+     where the chip's height is its own */
+  :where(.ma-chip.ma-in-text) { margin-block: calc(var(--ma-lh) / -4); }
   :where(.ma-chip[data-tone]) { padding: 0 var(--ma-r2); }
   :where(.ma-chip[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 14%, transparent); color: var(--ma-a-text); }
   :where(.ma-chip[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 12%, transparent); color: var(--ma-b-text); }
   :where(.ma-chip[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 22%, transparent); }
-  /* on a surface already tinted with its tone, a chip takes no tint of its own: the surface says it,
-     and two tints stacked would take its words under their contrast floor */
-  :where(.ma-card, .ma-callout, .ma-banner):where([data-tone="problem"]) :where(.ma-chip[data-tone="problem"]),
-  :where(.ma-card, .ma-callout, .ma-banner):where([data-tone="live"]) :where(.ma-chip[data-tone="live"]),
-  :where(.ma-card, .ma-callout, .ma-banner):where([data-tone="info"]) :where(.ma-chip[data-tone="info"]) { background: none; }
+  /* on a tinted surface (a callout, a banner, a toned card) a toned chip takes no tint of its own:
+     two tints stacked take its words under their contrast floor. Its shape and word stay, and with no
+     tint it takes no padding */
+  :where(.ma-callout, .ma-banner, .ma-card:is([data-tone="problem"], [data-tone="live"], [data-tone="info"])) :where(.ma-chip[data-tone]) { background: none; padding: 0; }
   :where(.ma-chip[data-shape])::before { content: ""; width: .6rem; height: .6rem; flex: none; background: currentColor; }
   :where(.ma-chip[data-shape="circle"])::before { border-radius: 50%; }
   :where(.ma-chip[data-shape="ring"])::before { border-radius: 50%; background: none; box-shadow: inset 0 0 0 1.5px currentColor; }
@@ -93,25 +99,28 @@
   :where(.ma-chip[data-shape="check"])::before { width: .32rem; height: .58rem; margin: 0 .14rem .1rem; background: none; rotate: 45deg; box-shadow: inset -2px -2px 0 currentColor; }
 
   /* Callouts: a tinted panel that says what happened and what to do. Banners: the same, across the
-     page, for the state of the whole page (stale, offline). */
+     page, for the state of the whole page (stale, offline). A banner stays at the top while the page
+     scrolls under it, so its tint is mixed into the page's ground; a callout's lets through what it
+     sits on. */
   :where(.ma-callout, .ma-banner) {
-    --ma-stripe: var(--ma-fg-2);
+    --ma-stripe: var(--ma-fg-2); --ma-under: transparent;
     padding: var(--ma-h) var(--ma-r3); font: var(--ma-weight) var(--ma-size-label) / var(--ma-lh) var(--ma-sans);
-    background: color-mix(in srgb, var(--ma-fg) 6%, transparent); box-shadow: inset 3px 0 var(--ma-stripe);
+    background: color-mix(in srgb, var(--ma-fg) 6%, var(--ma-under)); box-shadow: inset 3px 0 var(--ma-stripe);
   }
   /* a banner is ruled below; only a toned one is striped too. Tones set the stripe's colour, not the
      shadow, so a banner keeps its rule whatever its tone */
-  :where(.ma-banner) { --ma-stripe: transparent; position: sticky; top: 0; z-index: 20; box-shadow: inset 3px 0 var(--ma-stripe), inset 0 -1px var(--ma-rule); }
-  :where(.ma-callout[data-tone="problem"], .ma-banner[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 10%, transparent); --ma-stripe: var(--ma-a-text); }
-  :where(.ma-callout[data-tone="live"], .ma-banner[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 18%, transparent); --ma-stripe: var(--ma-live-text); }
-  :where(.ma-callout[data-tone="info"], .ma-banner[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 9%, transparent); --ma-stripe: var(--ma-b-text); }
+  :where(.ma-banner) { --ma-stripe: transparent; --ma-under: var(--ma-bg); position: sticky; top: 0; z-index: 20; box-shadow: inset 3px 0 var(--ma-stripe), inset 0 -1px var(--ma-rule); }
+  :where(.ma-callout[data-tone="problem"], .ma-banner[data-tone="problem"]) { background: color-mix(in srgb, var(--ma-a) 10%, var(--ma-under)); --ma-stripe: var(--ma-a-text); }
+  :where(.ma-callout[data-tone="live"], .ma-banner[data-tone="live"]) { background: color-mix(in srgb, var(--ma-live) 16%, var(--ma-under)); --ma-stripe: var(--ma-live-text); }
+  :where(.ma-callout[data-tone="info"], .ma-banner[data-tone="info"]) { background: color-mix(in srgb, var(--ma-b) 9%, var(--ma-under)); --ma-stripe: var(--ma-b-text); }
 
   /* The place nav: places with counts. A bar at the bottom of a phone, within reach of the thumb;
-     in the top bar on wide screens (placed by --ma-nav-* tokens).
+     in the top bar on wide screens (placed by --ma-nav-* tokens). On a phone the links that don't
+     fit one row go on a second, so none is cut off; the free space is shared between and outside them.
        <nav class="ma-nav"><a href="#runs" aria-current="page">Runs <span class="ma-count">3</span></a> … */
   :where(nav.ma-nav) {
-    position: var(--ma-nav-position); inset: var(--ma-nav-inset); z-index: 25; display: flex; justify-content: var(--ma-nav-justify);
-    gap: 0 var(--ma-nav-gap); padding: 0 var(--ma-r3) env(safe-area-inset-bottom); background: var(--ma-bg); box-shadow: inset 0 1px var(--ma-rule);
+    position: var(--ma-nav-position); inset: var(--ma-nav-inset); z-index: 25; display: flex; flex-wrap: var(--ma-nav-wrap); justify-content: var(--ma-nav-justify);
+    gap: 0 var(--ma-nav-gap); padding: 0 var(--ma-nav-pad) env(safe-area-inset-bottom); background: var(--ma-bg); box-shadow: inset 0 1px var(--ma-rule);
     font: var(--ma-weight-medium) var(--ma-size-label) / 1 var(--ma-sans);
   }
   :where(nav.ma-nav) :where(a) {
@@ -239,6 +248,15 @@
   }
   :where(button.ma-id):hover:not(:disabled) { background: none; color: var(--ma-fg); }
   :where(button.ma-id):active:not(:disabled) { transform: none; }
+  /* in an <ma-row> the value's line is half a baseline: the button keeps a whole one to aim at */
+  :where(ma-row) > :where(button.ma-id) { padding-block: calc(var(--ma-h) / 2); margin-block: calc(var(--ma-h) / -2); }
+  :where(ma-row) > :where(button.ma-id[slot="id"]):focus-visible { outline-offset: -2px; }  /* the id's column clips at its sides */
+  /* a small button is a baseline and a half (two for fingers): in an <ma-row>'s id or end it takes the
+     first line only and the rest hangs under it, adding nothing to the row */
+  :where(ma-row) > :where(button:not(.ma-id), .ma-btn, ma-button):where([slot="id"], [slot="end"]) { vertical-align: top; margin-block-end: calc(var(--ma-h) * (2 - var(--ma-control))); }
+  /* but where the row writes under its end (a failed row's reason, a conflict's, "held", "overrun"),
+     the end's button takes two baselines of its own, over them */
+  :where(ma-row:is([state="failed"], [conflict], [progress-kind="held"], [progress-kind="estimate"])) > :where(button:not(.ma-id), .ma-btn, ma-button):where([slot="end"]) { margin-block-end: calc(var(--ma-h) * (4 - var(--ma-control))); }
   :where(.ma-id[data-ma-copied])::after { content: " copied"; font-family: var(--ma-sans); color: var(--ma-fg-2); text-decoration: none; display: inline-block; }
   :where(.ma-id[data-ma-copied="failed"])::after { content: " not copied"; }
 

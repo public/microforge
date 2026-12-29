@@ -21,6 +21,10 @@ components (`<ma-row>` and the rest) need the install. In a clone of ma at the c
 - `docs/reference/`, `docs/how-to/`, `docs/tutorials/`, `docs/explanation/*.md`, `skills/`,
   `LICENSE` and `DESIGN.md` to the same places as in ma.
 
+An app that copies ma's built files and uses light ink (`ma/ink/lite`) must also copy Wet Ink's `src/` folder
+and `LICENSE`, from `node_modules/wet-ink/` to a folder of their own, and map `wet-ink/svg` (in its import map or
+bundler) to that folder's `src/renderer/svg/lite.js`.
+
 Write down the commit you copied (`git rev-parse HEAD`). To see how far the copy is behind, in an
 up-to-date clone of ma:
 

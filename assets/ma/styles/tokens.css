@@ -29,17 +29,20 @@
     --ma-measure: none;                        /* a page's maximum width (.ma-grid); none: the window's */
 
     /* placement and size: components read these instead of having breakpoints of their own */
-    --ma-display-1-size: var(--ma-r5); --ma-display-1-lines: 2;
+    --ma-display-1-size: calc(var(--ma-r5) * var(--ma-display-scale)); --ma-display-1-lines: 2; --ma-display-1-spacing: -.02em;
     /* type weights by role, so a typeface swapped in is tuned here once; no part of ma sets a weight
-       or a variation axis of its own, and optical size always follows the type's size */
+       or a variation axis of its own. Display type's letter spacing is a token for each display size */
     --ma-weight: 400; --ma-weight-medium: 500; --ma-weight-strong: 600;
-    --ma-display-weight: 380;
+    --ma-display-weight: 400;
+    /* the display size tokens' defaults are their scale step times this; line heights stay whole baselines. .88 because
+       IBM Plex sets wide: the largest at which the headlines break into as few lines as ma was laid out for */
+    --ma-display-scale: .88;
     /* type sizes by role, on eighth-steps of the ratio: unit x ratio^(n / --ma-steps). Every
        --ma-steps-th step is a whole step of the ratio scale, so text sizes and the r scale are one
        family; a different ratio, unit or step count retunes them all. No part of ma sets a size. The
        sizes themselves are with the scale below, so .ma-scale retunes them too. */
     --ma-steps: 8;
-    --ma-display-2-size: var(--ma-r5); --ma-display-2-lines: 2;
+    --ma-display-2-size: calc(var(--ma-r5) * var(--ma-display-scale)); --ma-display-2-lines: 2; --ma-display-2-spacing: -.02em;
     --ma-break-column: 2 / -2;                 /* a headline with [break] in .ma-grid: the content columns; on wide screens it reaches out */
     --ma-row-id: 2 / 4; --ma-row-main: 4 / 10; --ma-row-end: 10 / 13; --ma-row-wide: 4 / -1;
     /* a .ma-list row's places: on phones its id and state share the first line and its name, facts and
@@ -60,15 +63,15 @@
     --ma-sheet-inset: auto 0 0 0; --ma-sheet-width: 100%; --ma-sheet-height: auto; --ma-sheet-max-height: 85dvh;
     --ma-sheet-radius: var(--ma-r4) var(--ma-r4) 0 0; --ma-sheet-from: 0 100%; --ma-sheet-handle: block;
     /* the place nav: a bar at the bottom, in reach of the thumb, on phones; in the top bar on wide screens */
-    --ma-nav-position: fixed; --ma-nav-inset: auto 0 0 0; --ma-nav-justify: space-around; --ma-nav-gap: var(--ma-r2);
+    --ma-nav-position: fixed; --ma-nav-inset: auto 0 0 0; --ma-nav-justify: space-around; --ma-nav-gap: 0; --ma-nav-pad: 0; --ma-nav-wrap: wrap;
     /* a heading's history field (<ma-history>): a one-line band under the heading on phones, where
        there is no room beside the words; behind the heading, reaching half a line above it, on wide screens */
     --ma-history-inset: calc(100% - var(--ma-lh)) 0 0 0; --ma-history-space: var(--ma-lh);
 
     /* three voices: a person wrote this / you operate this / the machine reports this */
-    --ma-serif: Fraunces, Georgia, serif;
-    --ma-sans: "Instrument Sans", system-ui, sans-serif;
-    --ma-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --ma-serif: "IBM Plex Serif", "ma serif Georgia", "ma serif Times", "ma serif Noto", Georgia, serif;
+    --ma-sans: "IBM Plex Sans", "ma sans Arial", "ma sans Roboto", system-ui, sans-serif;
+    --ma-mono: "IBM Plex Mono", "ma mono Menlo", "ma mono Consolas", "ma mono Courier", ui-monospace, monospace;
 
     /* colour roles: A needs you, B informs, live means running */
     --ma-a: #ff48b0; --ma-a-ink: #c2006f; --ma-a-light: #ff7cc8;
@@ -133,20 +136,25 @@
 
   @media (pointer: coarse) { :root { --ma-control: 4; --ma-chip: calc(var(--ma-h) * 4); } }
 
+  /* the narrowest phones: a list row's end takes a column from its name, so it stays on one line */
+  @media (width < 22.5rem) {
+    :root { --ma-row-main: 4 / 9; --ma-row-end: 9 / 13; }
+  }
+
   /* the one layout breakpoint: everything that changes in layout on wide screens changes here. (The
      root size steps up once more, at 64rem, at the end of this file: a size, not a layout.) */
   @media (min-width: 56rem) {
     :root {
       --ma-margin: var(--ma-r5); --ma-gutter: var(--ma-r4);
-      --ma-display-1-size: var(--ma-r7); --ma-display-1-lines: 4;
-      --ma-display-2-size: var(--ma-r6); --ma-display-2-lines: 3;
+      --ma-display-1-size: calc(var(--ma-r7) * var(--ma-display-scale)); --ma-display-1-lines: 4;
+      --ma-display-2-size: calc(var(--ma-r6) * var(--ma-display-scale)); --ma-display-2-lines: 3;
       --ma-break-column: 2 / 12;
       --ma-row-id: 2 / 3; --ma-row-main: 3 / 10; --ma-row-wide: 3 / -1;
       --ma-list-id: 2 / 3; --ma-list-name: 3 / 10; --ma-list-end: 10 / 13; --ma-list-sub: 3 / 10; --ma-list-actions: 10 / 13; --ma-list-actions-justify: flex-end;
       --ma-form-label: 1 / 3; --ma-form-field: 3 / 10; --ma-form-beside: 1;
       --ma-sheet-inset: 0 calc(100% - 100vw) 0 auto;   /* out over the scrollbar's gutter, to the window's edge */ --ma-sheet-width: 480px; --ma-sheet-height: 100dvh; --ma-sheet-max-height: 100dvh;
       --ma-sheet-radius: 0; --ma-sheet-from: 100% 0; --ma-sheet-handle: none;
-      --ma-nav-position: static; --ma-nav-inset: auto; --ma-nav-justify: flex-start; --ma-nav-gap: var(--ma-r4);
+      --ma-nav-position: static; --ma-nav-inset: auto; --ma-nav-justify: flex-start; --ma-nav-gap: var(--ma-r4); --ma-nav-pad: var(--ma-r3); --ma-nav-wrap: nowrap;
       --ma-history-inset: calc(var(--ma-h) * -1) 0 0 0; --ma-history-space: 0px;
     }
   }

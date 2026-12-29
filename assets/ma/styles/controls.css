@@ -35,6 +35,19 @@
   }
   :where(button.ma-link:disabled) { background: none; box-shadow: none; color: var(--ma-disabled-fg); }
 
+  /* .ma-wrap: opt-in, for a label that may be longer than a phone is wide; CSS can't tell how much room
+     a button has, so the app says. The lines leave the leading in whole pixels, the rest is padding:
+     one line paints as an unmarked button's, two are two baselines. min-width keeps a short label on
+     one line beside text */
+  :where(button, .ma-btn):where(.ma-wrap:not(.ma-link, .ma-filter, .ma-row-actions > *)) {
+    height: fit-content; min-height: calc(var(--ma-h) * var(--ma-control)); min-width: 8rem; max-width: 100%;
+    padding-block: calc(var(--ma-lh) - 1em - round(down, var(--ma-lh) - 1em, 2px)); line-height: calc(1em + round(down, var(--ma-lh) - 1em, 2px));
+    white-space: normal; overflow-wrap: anywhere; text-align: center;
+  }
+  /* three lines and more onto whole half-baselines, where the browser can */
+  @supports (height: calc-size(fit-content, size)) { :where(button, .ma-btn):where(.ma-wrap:not(.ma-link, .ma-filter, .ma-row-actions > *)) { height: calc-size(fit-content, round(up, size, var(--ma-h))); } }
+  :where(.ma-wrap) > :where(svg, img) { flex: none; }
+
   /* a label around a control: its words on one baseline line, the control under it */
   :where(label.ma-label) { display: grid; font: var(--ma-weight-medium) var(--ma-size-micro) / var(--ma-lh) var(--ma-sans); color: var(--ma-fg-2); letter-spacing: .02em; }
 
