@@ -62,6 +62,9 @@ struct Reader {
     /// The repo's packs when it opened (`pack_stamp`): a reader keeps the packs it mapped, so
     /// one opened before a repack would hold deleted packs' disk until it closed.
     packs: u64,
+    /// The git it runs. The pool is the whole process's while a test's other git is one
+    /// thread's, so a reader is only handed to a caller who would have opened the same (mf-6mqm).
+    program: String,
 }
 
 /// A stamp of `repo`'s packs: objects/pack's time and inode and the names in it (a few stat
@@ -103,7 +106,7 @@ impl Reader {
                 }
             }
         });
-        Ok(Reader { child, stdin, out, buf: vec![], packs })
+        Ok(Reader { child, stdin, out, buf: vec![], packs, program: program.to_string() })
     }
 
     /// More of what it wrote, until `until`.
@@ -193,12 +196,13 @@ pub fn ask(repo: &Path, what: &str, name: &str) -> Result<Obj> {
         bail!("not an object name: {name:?}");
     }
     let packs = pack_stamp(repo);
-    let mut pooled = take(repo, packs);
+    let program = program(repo);
+    let mut pooled = take(repo, packs, &program);
     loop {
         let from_pool = pooled.is_some();
         let mut r = match pooled.take() {
             Some(r) => r,
-            None => Reader::open(&program(repo), repo, packs)?,
+            None => Reader::open(&program, repo, packs)?,
         };
         match r.ask(what, name) {
             Ok(o) => {
@@ -213,14 +217,15 @@ pub fn ask(repo: &Path, what: &str, name: &str) -> Result<Obj> {
     }
 }
 
-/// An idle reader of `repo` opened on its packs as they are now (`packs`); the repo's readers
-/// opened before its packs changed are closed (mf-mobl: they kept a repack's deleted packs).
-fn take(repo: &Path, packs: u64) -> Option<Reader> {
+/// An idle reader of `repo` running `program`, opened on its packs as they are now (`packs`). The
+/// repo's readers opened before its packs changed are closed (mf-mobl: they kept a repack's
+/// deleted packs), and so are those running another program.
+fn take(repo: &Path, packs: u64, program: &str) -> Option<Reader> {
     let stale;
     let r = {
         let mut idle = IDLE.lock().unwrap_or_else(PoisonError::into_inner);
         let v = idle.get_or_insert_with(HashMap::new).get_mut(repo)?;
-        stale = if v.iter().any(|r| r.packs != packs) { std::mem::take(v) } else { vec![] };
+        stale = if v.iter().any(|r| r.packs != packs || r.program != program) { std::mem::take(v) } else { vec![] };
         v.pop()
     };
     drop(stale);
@@ -510,6 +515,19 @@ pub(crate) mod tests {
             FAKE.with(|f| f.borrow_mut().remove(&self.repo));
             forget(&self.repo);
         }
+    }
+
+    #[test]
+    fn a_tests_git_is_not_answered_by_a_reader_another_thread_pooled() {
+        // mf-6mqm: the ci-evidence thread read a test's repo after the stall was set up, and left
+        // a reader running plain git in the pool; the test's own thread took it and never stalled.
+        let (_d, repo, head) = repo();
+        let _k = kill_readers_on_contents(&repo);
+        let spec = format!("{head}:f");
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(blob(&repo, &spec).unwrap().is_some(), "another thread reads through git"));
+        });
+        assert!(blob(&repo, &spec).is_err(), "this thread's read runs this thread's git");
     }
 
     #[test]
