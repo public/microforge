@@ -409,6 +409,20 @@ pub fn queued_refs_checked(root: &Root, repo: &str) -> Result<std::collections::
     Ok(rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?)
 }
 
+/// When each branch in `repo` was last put in the merge queue, whatever became of that entry:
+/// git_ref to its latest `added` time. For the queue view's "touched" measure (mf-28z3).
+pub fn latest_entry_times(root: &Root, repo: &str) -> Result<std::collections::HashMap<String, String>> {
+    let c = db_root(root)?;
+    let mut st = c.prepare("SELECT git_ref, MAX(added) FROM merge_queue WHERE repo = ?1 GROUP BY git_ref")?;
+    let rows = st.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (full, at) = row?;
+        out.insert(full, at);
+    }
+    Ok(out)
+}
+
 pub fn load(forge: &Forge) -> Result<Vec<Entry>> {
     let c = db(forge)?;
     let mut st = c.prepare("SELECT id, repo, git_ref, by, on_behalf_of, added, state, why, sha, base, head, retests, first_at IS NOT NULL, approved, died FROM merge_queue
@@ -2307,7 +2321,12 @@ pub fn batch_block(repo: &str, entries: &[(String, String, usize, Entry)], notes
     // A failure directly on a pass (or main) needs no bisection: step 3 drops that branch.
     let bisect = fail.filter(|f| *f > lo).map(|f| {
         let from = if lo == 0 { json!({ "ref": MAIN }) } else { json!({ "place": cands[lo - 1].1, "ref": cands[lo - 1].0 }) };
-        json!({ "from": from, "to": { "place": cands[f].1, "ref": cands[f].0 } })
+        // Since when the failed run ended, when the note says.
+        let since = cands[f].3.and_then(|n| {
+            let end = rfc3339_time(&n.started)? + n.duration_s.unwrap_or(0) as i64;
+            chrono::DateTime::from_timestamp(end, 0).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        });
+        json!({ "from": from, "to": { "place": cands[f].1, "ref": cands[f].0 }, "since": since })
     });
     let suspect = fail.map(|_| json!({ "place": cands[lo].1, "ref": cands[lo].0, "candidate": cands[lo].2 }));
     json!({ "batch": branches, "batch_size": size, "testing": testing, "bisect": bisect, "suspect": suspect, "next": next })
@@ -2345,6 +2364,59 @@ fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
         "duration_s": j.duration_s,
         "run": j.run,
     })
+}
+
+/// When the queue first saw a candidate's infrastructure error: the earliest first sighting of
+/// its errored runs kept in `queue_failure_seen` (mf-gdya, mf-28z3 review M6).
+fn infra_hold_since(c: &rusqlite::Connection, repo: &str, cand: &str) -> Result<Option<i64>> {
+    let pat = format!("{cand}#infra-run-%");
+    let at: Option<i64> = c.query_row("SELECT MIN(at) FROM queue_failure_seen WHERE repo = ?1 AND sha LIKE ?2", rusqlite::params![repo, pat], |r| r.get(0))?;
+    Ok(at)
+}
+
+/// Adds `held_since` (RFC 3339) to a batch entry held by infrastructure errors: when the queue
+/// first saw its candidate error, not when its latest run ended (mf-28z3 review M6).
+pub fn attach_held_since(forge: &Forge, name: &str, block: &mut Value) {
+    let Some(batch) = block["batch"].as_array_mut() else { return };
+    if !batch.iter().any(|e| e["why"].as_str().is_some_and(|w| w.starts_with("held: errored on infrastructure"))) {
+        return;
+    }
+    let c = match crate::store::open(&forge.root.dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mf queue: {name}: reading when a candidate was first seen errored: {e:#}");
+            return;
+        }
+    };
+    for e in batch {
+        if !e["why"].as_str().is_some_and(|w| w.starts_with("held: errored on infrastructure")) {
+            continue;
+        }
+        let Some(cand) = e["candidate"].as_str() else { continue };
+        match infra_hold_since(&c, name, cand) {
+            Ok(Some(at)) => {
+                if let Some(t) = chrono::DateTime::from_timestamp(at, 0) {
+                    e["held_since"] = json!(t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("mf queue: {name}: reading when {cand} was first seen errored: {e:#}"),
+        }
+    }
+}
+
+/// Adds each job's usual duration (`usual_s`) to a batch block, when mf has one for the job.
+pub fn attach_usual(block: &mut Value, usual: &std::collections::HashMap<String, u64>) {
+    let Some(batch) = block["batch"].as_array_mut() else { return };
+    for e in batch {
+        let Some(jobs) = e["jobs"].as_array_mut() else { continue };
+        for j in jobs {
+            let Some(name) = j["job"].as_str() else { continue };
+            if let Some(s) = usual.get(name) {
+                j["usual_s"] = json!(s);
+            }
+        }
+    }
 }
 
 /// One step of each repo's queue.

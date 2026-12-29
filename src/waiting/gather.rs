@@ -80,6 +80,10 @@ pub struct Repo<'a> {
     drop_times: std::cell::OnceCell<HashMap<(String, String, String), i64>>,
     /// The repo's reviews, listed for the first held branch that needs them: once a build.
     reviews: std::cell::OnceCell<Vec<(u64, String, crate::review::Doc)>>,
+    /// When each branch was last pushed, as mf recorded it.
+    pushed: HashMap<String, i64>,
+    /// When each branch was last put in the merge queue, whatever became of that entry.
+    queued_entries: HashMap<String, i64>,
 }
 
 impl<'a> Repo<'a> {
@@ -97,7 +101,83 @@ impl<'a> Repo<'a> {
         });
         let asked = asked.iter().filter_map(|a| a.merge().filter(|m| m.repo == name).map(|m| ((m.git_ref, m.sha), a.created))).collect();
         let holds_threads = forge.root.repo_path(name).is_ok_and(|r| crate::policy::unresolved_threads_hold(&r));
-        Repo { forge, name, usual, queued_at, spooled, local_node, asked, holds_threads, drop_times: Default::default(), reviews: Default::default() }
+        let pushed = crate::store::open(&forge.root.dir).and_then(|c| crate::store::branch_pushers(&c, name)).unwrap_or_else(|e| {
+            eprintln!("mf queue: {name}: reading branch pushers: {e:#}");
+            Default::default()
+        });
+        let pushed = pushed.into_iter().filter_map(|(full, at)| unix(&at).map(|t| (full, t))).collect();
+        let queued_entries = crate::merge_queue::latest_entry_times(&forge.root, name)
+            .unwrap_or_else(|e| {
+                eprintln!("mf queue: {name}: reading queue entry times: {e:#}");
+                Default::default()
+            })
+            .into_iter()
+            .filter_map(|(full, at)| unix(&at).map(|t| (full, t)))
+            .collect();
+        Repo { forge, name, usual, queued_at, spooled, local_node, asked, holds_threads, drop_times: Default::default(), reviews: Default::default(), pushed, queued_entries }
+    }
+
+    /// How long each job usually runs, by job name.
+    pub fn usual(&self) -> &HashMap<String, u64> {
+        &self.usual
+    }
+
+    /// Whether a live passkey request asks for this branch's commit.
+    pub fn live_ask(&self, full: &str, sha: &str) -> bool {
+        self.asked.contains_key(&(full.to_string(), sha.to_string()))
+    }
+
+    /// The repo's reviews, read once when first needed.
+    fn all_reviews(&self) -> &[(u64, String, crate::review::Doc)] {
+        self.reviews.get_or_init(|| {
+            let Ok(repo) = self.forge.root.repo_path(self.name) else { return vec![] };
+            crate::review::list(&repo).unwrap_or_else(|e| {
+                eprintln!("mf queue: {}: listing reviews: {e:#}", self.name);
+                vec![]
+            })
+        })
+    }
+
+    /// When a branch was last touched by a review request, a verdict, or a thread opened or
+    /// answered, from its open review. Never mf's own acts (`mf-queue`, `microforge`).
+    fn reviewed_at(&self, full: &str) -> Option<i64> {
+        let repo = self.forge.root.repo_path(self.name).ok()?;
+        let mut newest: Option<i64> = None;
+        let mut bump = |at: Option<i64>| if let Some(t) = at { newest = Some(newest.map_or(t, |n| n.max(t))); };
+        for (_, head, doc) in self.all_reviews().iter().filter(|(_, _, d)| d.closed.is_none() && d.branch.as_deref() == Some(full)) {
+            for v in doc.verdicts.iter().filter(|v| !matches!(v.actor.as_str(), "mf-queue" | "microforge")) {
+                bump(unix(&v.at));
+            }
+            match crate::review::threads(&repo, head) {
+                Ok(threads) => {
+                    for m in threads.iter().flat_map(|t| t.messages.iter()).filter(|m| !matches!(m.by.as_str(), "mf-queue" | "microforge")) {
+                        bump(unix(&m.at));
+                    }
+                }
+                Err(e) => eprintln!("mf queue: {}: reading {full}'s review threads: {e:#}", self.name),
+            }
+        }
+        newest
+    }
+
+    /// The newest of a branch's own acts that touch it (mf-28z3): a push, review request or
+    /// verdict, thread opened or answered, a CI run somebody asked for, or an entry in the merge
+    /// queue (even once dropped); never mf's own acts. A branch in the queue, with a live passkey
+    /// ask, or with no known act is current (None).
+    pub fn last_touched(&self, full: &str, sha: &str, queued: bool, note: Option<&CiNote>) -> Option<i64> {
+        if queued || self.live_ask(full, sha) {
+            return None;
+        }
+        let mut newest: Option<i64> = None;
+        let mut bump = |at: Option<i64>| if let Some(t) = at { newest = Some(newest.map_or(t, |n| n.max(t))); };
+        bump(self.pushed.get(full).copied());
+        bump(self.reviewed_at(full));
+        bump(self.queued_entries.get(full).copied());
+        // Its own CI run on this head, when a person or agent asked for it (not mf's candidate).
+        if let Some(n) = note.filter(|n| n.sha == sha && n.git_ref == full && !matches!(n.pushed_by.as_deref(), Some("mf-queue" | "microforge"))) {
+            bump(unix(&n.started));
+        }
+        newest
     }
 
     /// Commit `sha`'s run while it is queued or running.
@@ -369,4 +449,107 @@ mod tests {
         let since = repo.dropped(&json!({ "ref": "refs/heads/agent/x", "sha": cand, "dropped": "conflicts with main: a" })).unwrap().since;
         assert!(since.is_some_and(|t| t > chrono::Utc::now().timestamp() - 600), "{since:?}");
     }
+    /// Sets a branch's recorded last push time, as the server writes it when a branch is pushed.
+    fn set_push(f: &crate::testfx::Fx, full: &str, at: &str) {
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO branch_callers (repo, git_ref, role, principal, session, at) VALUES ('r', ?1, 'pusher', 'alex', NULL, ?2)",
+            rusqlite::params![full, at],
+        )
+        .unwrap();
+    }
+
+    fn touched(f: &crate::testfx::Fx, full: &str, sha: &str, queued: bool, note: Option<&CiNote>) -> Option<i64> {
+        let repo = Repo::read(&f.forge, "r", Default::default(), Default::default());
+        repo.last_touched(full, sha, queued, note)
+    }
+
+    #[test]
+    fn last_touched_counts_each_own_act_and_ignores_mfs() {
+        // mf-28z3 review M8/M9: each source is counted, mf's own acts are not, and a branch
+        // queued or with a live passkey ask stays current.
+        let f = crate::testfx::fx();
+        let old = "2026-12-20T00:00:00Z";
+        let recent = "2026-12-25T00:00:00Z";
+        let newer = "2026-12-26T00:00:00Z";
+        let old_t = unix(old).unwrap();
+        let recent_t = unix(recent).unwrap();
+        let newer_t = unix(newer).unwrap();
+        let push_only = f.commit("agent/push", Some("main"), "p1");
+        let push_full = "refs/heads/agent/push";
+        set_push(&f, push_full, old);
+        assert_eq!(touched(&f, push_full, &push_only, false, None), Some(old_t), "a push touches it");
+
+        // A review request or verdict by a person counts; one by microforge or mf-queue does not.
+        crate::review::migrate(&f.bare).unwrap();
+        let review = |verdict: &str, actor: &str, at: &str| crate::base::Review {
+            verdict: verdict.into(),
+            actor: actor.into(),
+            role: crate::config::Role::Owner,
+            on_behalf_of: None,
+            sha: push_only.clone(),
+            at: at.into(),
+            comments: None,
+            replaces: None,
+            carried_from: None,
+        };
+        crate::review::record(&f.bare, push_full, &review("request", "microforge", recent)).unwrap();
+        assert_eq!(touched(&f, push_full, &push_only, false, None), Some(old_t), "an auto review request by microforge is mf's own act");
+        crate::review::record(&f.bare, push_full, &review("approve", "mf-queue", recent)).unwrap();
+        assert_eq!(touched(&f, push_full, &push_only, false, None), Some(old_t), "an mf-queue verdict is mf's own act");
+        crate::review::record(&f.bare, push_full, &review("approve", "alex", newer)).unwrap();
+        assert_eq!(touched(&f, push_full, &push_only, false, None), Some(newer_t), "a person's verdict touches it");
+
+        // A thread opened or answered by a person counts; mf-queue's does not.
+        let thread_only = f.commit("agent/thread", Some("main"), "p2");
+        let thread_full = "refs/heads/agent/thread";
+        fn who<'a>(actor: &'a str) -> crate::review::Who<'a> { crate::review::Who { actor, user: "alex", on_behalf_of: None, owner: true } }
+        crate::review::act(&f.bare, thread_full, &thread_only, &who("mf-queue"), crate::review::Act::Open { anchor: None, body: "mf".into() }).unwrap();
+        assert_eq!(touched(&f, thread_full, &thread_only, false, None), None, "an mf-queue thread is mf's own act");
+        let before = chrono::Utc::now().timestamp() - 2;
+        let got = crate::review::act(&f.bare, thread_full, &thread_only, &who("alex"), crate::review::Act::Open { anchor: None, body: "mine".into() }).unwrap();
+        let at = unix(&got.messages.last().unwrap().at).unwrap();
+        assert!(at >= before);
+        assert_eq!(touched(&f, thread_full, &thread_only, false, None), Some(at), "a person's thread touches it");
+
+        // A CI run somebody asked for counts; mf's own candidate run does not.
+        let ci_only = f.commit("agent/ci", Some("main"), "p3");
+        let ci_full = "refs/heads/agent/ci";
+        let note = |by: &str, at: &str| -> CiNote {
+            serde_json::from_value(serde_json::json!({
+                "status": "pass", "run": 3, "sha": ci_only, "ref": ci_full, "started": at, "log": "", "jobs": [], "pushed_by": by
+            }))
+            .unwrap()
+        };
+        assert_eq!(touched(&f, ci_full, &ci_only, false, Some(&note("mf-queue", recent))), None, "an mf-queue CI run is mf's own act");
+        assert_eq!(touched(&f, ci_full, &ci_only, false, Some(&note("microforge", recent))), None, "a microforge CI run is mf's own act");
+        assert_eq!(touched(&f, ci_full, &ci_only, false, Some(&note("alex", old))), Some(old_t), "a person's CI run touches it");
+
+        // An entry in the merge queue touches it even after it was dropped; the push may be older.
+        let queued = f.commit("agent/queued", Some("main"), "p4");
+        let queued_full = "refs/heads/agent/queued";
+        set_push(&f, queued_full, old);
+        let c = crate::merge_queue::db_root(&f.forge.root).unwrap();
+        c.execute(
+            "INSERT INTO merge_queue (repo, git_ref, by, added, state, why, sha) VALUES ('r', ?1, 'alex', ?2, 'dropped', 'conflicts with main', ?3)",
+            rusqlite::params![queued_full, recent, queued],
+        )
+        .unwrap();
+        let q_repo = Repo::read(&f.forge, "r", Default::default(), Default::default());
+        assert_eq!(q_repo.last_touched(queued_full, &queued, false, None), Some(recent_t), "a queue entry today touches a branch pushed days ago");
+        assert_eq!(q_repo.last_touched(queued_full, &queued, true, None), None, "a branch still in the queue is current");
+
+        // A live passkey ask keeps it current.
+        let asked = f.commit("agent/asked", Some("main"), "p5");
+        let asked_full = "refs/heads/agent/asked";
+        set_push(&f, asked_full, old);
+        let action = crate::policy::merge_action("r", asked_full, &asked, &[], &"a".repeat(64));
+        let m = crate::merge_asks::Merge { git_ref: asked_full.into(), sha: asked.clone(), repo: "r".into(), digest: "a".repeat(64) };
+        let mc = crate::merge_asks::db(&f.forge.root).unwrap();
+        crate::merge_asks::ask(&mc, "alex", "alex", &action, &m, "ask-test", b"nonce").unwrap();
+        let asked_repo = Repo::read(&f.forge, "r", Default::default(), Default::default());
+        assert!(asked_repo.live_ask(asked_full, &asked));
+        assert_eq!(asked_repo.last_touched(asked_full, &asked, false, None), None, "a live passkey ask is current");
+    }
+
 }

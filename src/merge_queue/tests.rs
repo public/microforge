@@ -2421,6 +2421,67 @@
     }
 
     #[test]
+    fn a_held_candidate_keeps_the_time_it_was_first_seen_after_a_second_retry() {
+        // mf-28z3 review M6: held_since is when the queue first saw the candidate error, not the
+        // latest run's end, so a later retry does not reset how long it has been held.
+        let f = fx();
+        f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/b").sha.expect("the candidate");
+        worker_takes_the_row(&f);
+        let packing = "mf: packing the job: tar: ./.mf-fetched.tar: file changed as we read it";
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let pass_only = |run: u64| {
+            c.execute(
+                "UPDATE queue_failure_seen SET at = at - 86400 WHERE repo = 'r' AND sha = ?1",
+                rusqlite::params![format!("{cand}#infra-run-{run}")],
+            )
+            .unwrap();
+        };
+        for run in 1..=4u64 {
+            if run > 1 {
+                pass_only(run - 1);
+                step(&f.forge).unwrap();
+                worker_takes_the_row(&f);
+            }
+            failed_note(&f, &cand, run, &format!("2999-01-0{run}T00:00:00Z"), serde_json::json!([job("error", packing, true)]));
+            step(&f.forge).unwrap();
+        }
+        assert!(f.entry("agent/b").why.starts_with("held: errored on infrastructure 4 times"), "{}", f.entry("agent/b").why);
+        let first: i64 = c
+            .query_row("SELECT at FROM queue_failure_seen WHERE repo = 'r' AND sha = ?1", rusqlite::params![format!("{cand}#infra-run-1")], |r| r.get(0))
+            .unwrap();
+        let first_rfc = chrono::DateTime::from_timestamp(first, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let held_since = || {
+            let mut block = serde_json::json!({ "batch": [{ "why": f.entry("agent/b").why, "candidate": cand }] });
+            crate::merge_queue::attach_held_since(&f.forge, "r", &mut block);
+            block["batch"][0]["held_since"].as_str().map(str::to_string)
+        };
+        let api_held_since = || {
+            let view = f.forge.merge_queue_known(Some("r")).unwrap();
+            view["batch"]["batch"].as_array()?.iter().find(|e| e["candidate"].as_str() == Some(cand.as_str()))?["held_since"].as_str().map(str::to_string)
+        };
+        assert_eq!(held_since(), Some(first_rfc.clone()), "the first sighting, not the latest run's end");
+        assert_eq!(api_held_since(), Some(first_rfc.clone()), "the merge queue view sends the first sighting");
+
+        // Let the held wait pass and run it once more (run 5); held again, still since the first.
+        pass_only(4);
+        step(&f.forge).unwrap();
+        worker_takes_the_row(&f);
+        failed_note(&f, &cand, 5, "2999-01-05T00:00:00Z", serde_json::json!([job("error", packing, true)]));
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/b");
+        assert!(e.why.starts_with("held: errored on infrastructure 5 times"), "{}", e.why);
+        assert_eq!(held_since(), Some(first_rfc.clone()), "a second retry keeps the time it was first seen");
+        assert_eq!(api_held_since(), Some(first_rfc), "the merge queue view still sends the first sighting after a retry");
+        let run5: i64 = c
+            .query_row("SELECT at FROM queue_failure_seen WHERE repo = 'r' AND sha = ?1", rusqlite::params![format!("{cand}#infra-run-5")], |r| r.get(0))
+            .unwrap();
+        assert!(run5 > first, "the later run was seen later");
+    }
+
+    #[test]
     fn an_errored_batch_is_run_again_as_the_same_batch_never_searched_and_nothing_dropped() {
         // mf-gdya (Oval, 23 Dec): batch run 9130 failed on a gateway spawn timeout and was bisected;
         // 9136 likewise. A run that never got a box is retried, never bisected.

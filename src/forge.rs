@@ -1827,7 +1827,12 @@ impl Forge {
                 })
                 .collect(),
         };
-        let batch = crate::merge_queue::batch_block(name, &entries, &notes_map, crate::merge_queue::batch_size(self, name));
+        // The queue's own sentences (mf-pg06.8), and how long its jobs usually take.
+        let queued_at = crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)).unwrap_or_default();
+        let gather = crate::waiting::gather::Repo::read(self, name, queued_at, self.spooled()?);
+        let mut batch = crate::merge_queue::batch_block(name, &entries, &notes_map, crate::merge_queue::batch_size(self, name));
+        crate::merge_queue::attach_usual(&mut batch, gather.usual());
+        crate::merge_queue::attach_held_since(self, name, &mut batch);
         let conf = crate::repoconf::RepoConfig::load_or_default(&repo);
         let all_reviews = crate::review::if_migrated(&repo)?;
         let threads_open = all_reviews.as_deref().map(crate::review::threads_open_of).unwrap_or_default();
@@ -1865,9 +1870,6 @@ impl Forge {
             .and_then(|git_ref| batch.get("batch").and_then(Value::as_array)?.iter().find(|b| b["ref"] == git_ref).cloned())
             .unwrap_or(Value::Null);
         let next = batch.get("next").cloned().unwrap_or_else(|| json!([]));
-        // The queue's own sentences (mf-pg06.8); each branch's come from the board's copy.
-        let queued_at = crate::store::open(&self.root.dir).and_then(|c| crate::store::spool_since(&c)).unwrap_or_default();
-        let gather = crate::waiting::gather::Repo::read(self, name, queued_at, self.spooled()?);
         let main = git::resolve(&repo, MAIN)?;
         Ok(json!({
             "repo": name,
@@ -2011,7 +2013,7 @@ impl Forge {
                     .collect(),
             };
             let stats = crate::merge_queue::queue_stats(self, &name);
-            let batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, stats.n);
+            let mut batch = crate::merge_queue::batch_block(&name, &repo_places, &cand_ci, stats.n);
             // An owner's pause of the queue (mf-zy1d), said on each queued branch's row.
             let paused = crate::merge_queue::pause::paused(&self.root, &name).map(|p| p.said());
             // With reviewers, a green branch waits for an approve on its head (mf-5k5): being
@@ -2083,6 +2085,8 @@ impl Forge {
             let stacked = &base.stacked;
             // Why each branch and the queue aren't moving (mf-pg06.8).
             let gather = crate::waiting::gather::Repo::read(self, &name, since.clone(), spooled.clone());
+            crate::merge_queue::attach_usual(&mut batch, gather.usual());
+            crate::merge_queue::attach_held_since(self, &name, &mut batch);
             let queue_held = gather.held();
             let top = gather.top(main.as_deref());
             for (full, sha) in branches.clone() {
@@ -2243,10 +2247,15 @@ impl Forge {
                 };
                 let running = run_note.as_ref().filter(|n| n.status == "running");
                 let dropped = drops.iter().find(|d| d.repo == name && d.git_ref == full && d.head == sha && queued.is_none());
+                // When a person or agent last touched the branch (mf-28z3), never mf's own acts.
+                let last_touched = gather.last_touched(&full, &sha, entry.is_some(), run_note.as_ref()).and_then(|t| {
+                    chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                });
                 let mut row = json!({
                     "repo": name,
                     "ref": full,
                     "merge_queue": queued,
+                    "last_touched": last_touched,
                     "candidate": cand,
                     "ci_started": running.map(|n| n.started.clone()),
                     // When its first box started running (after waiting for room), while it runs.

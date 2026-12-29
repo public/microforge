@@ -486,13 +486,21 @@ An owner may pause a repo's queue, saying why: `mf queue pause -m "<why>"`, then
 going finishes and is acted on after the resume, and `mf merge --queue` still takes branches.
 `mf queue` and the queue page say `paused by <who>: <why>`.
 
-**Why isn't this moving? (mf-pg06.8).** The queue page starts with one plain sentence for each
-queue and branch that is held up: what it waits for, since when, and what releases it; past five,
-the longest waits show and the rest fold away, and "Nothing is stuck." stands only when nothing the page shows waits.
-`mf queue` prints the same sentences under its rows, and they are in the API (`waits` on a row of
-`/api/queue`, the queue's own as `queue_waits`, and `waits` and `branches` in a repo's merge queue
-view): `kind`, `text`, `since`, `until`, `run`, `job`, `commit` (the run's, when it isn't the
-branch's own). A branch the queue dropped says so, with its run, until it is pushed to or queued
+**Why isn't this moving? (mf-pg06.8, mf-28z3).** The queue page answers one thing: what is
+being merged and what is next. It shows only Testing now (the current run, linking to its run's
+page for the jobs and boxes, with an honest "about ... left" from the jobs' usual times, or
+"longer than usual" past it, or no estimate when a usual time is unknown), Next in line in queue
+order, and — only when the queue itself is stuck — one Stopped sentence saying why, since when and
+who can fix it. Branches outside the queue are not on it; an empty queue says "Nothing in the
+queue." in one line. A waiting branch's own sentence is on the branches page and under its row in
+`mf queue`; branches on the branches page untouched for over 3 days (by a push, review request or
+verdict, thread message, queue entry or a person's CI run, never mf's own acts; queued branches,
+live passkey asks and unknown times stay current) are folded at the end under "Not touched for
+days, N". `mf queue` prints the same sentences under its rows, and they are in the API (`waits`
+on a row of `/api/queue`, the queue's own as `queue_waits`, and `waits` and `branches` in a repo's
+merge queue view): `kind`, `text`, `since`, `until`, `run`, `job`, `commit` (the run's, when it
+isn't the branch's own). The queue page turns clock times into durations and puts the full time
+with the reader's own zone in the title. A branch the queue dropped says so, with its run, until it is pushed to or queued
 again, since the time the audit log gives the drop; a refused merge is said in words, never as
 mf's own data, and a review asked for or changes requested since are said beside it. Where main's
 policy holds merges on unresolved threads, a branch on its way to main says how many are open, and
@@ -896,8 +904,8 @@ git config --global credential.https://home1.local:20000.helper \
   merge queue tests the candidate again; mf-cgr). A node with three such failures in
   an hour is suspect: every spawn avoids it, and every ten minutes a canary box (the CI image
   running `true`, `only: [node]`) tests it, taking it back into CI when one passes. `mf ci drain
-  --json` and the queue page name the suspect nodes.
-  The queue page and `/api/ci/drain`'s `waiting` list say why each job still waits in words
+  --json` names the suspect nodes.
+  `/api/ci/drain`'s `waiting` list says why each job still waits in words
   (mf-8h24): one job a line, what its box needs ("needs 4 CPUs, 7 GB"), and wicket's refusal as
   its cause (a box a node ended: "home1: no room for the box: CPU: ..."), or, when no node may take
   it, each node's free room ("no node has room: home1 1.8 CPUs 7.9 GB free, ..."; revoked nodes
@@ -1092,12 +1100,11 @@ git config --global credential.https://home1.local:20000.helper \
   honest build over 4 GiB doesn't turn its cache off. The log says `warm: pruned ...: dropped N MiB
   (...; why nothing went); base A MiB before, B MiB after` and `warm: base <path>: N KiB (key K;
   built B KiB; cap C KiB)`; a base left over 4 GiB adds a `WARNING` line. mf keeps each key's last
-  size and clean-build size: the queue page lists them ("Warm bases after the last main builds") and
-  warns over 4 GiB (`/api/ci/drain`'s `warm_sizes` and `warm_text`). **What a copy costs:** wicket
+  size and clean-build size: `/api/ci/drain` carries them and warns over 4 GiB (`/api/ci/drain`'s `warm_sizes` and `warm_text`). **What a copy costs:** wicket
   copies a base into each job box before it starts, against its 120 s start limit, so size alone
   isn't the measure. mf times each job box's start (`warm: box start took Ns from spawn to payload
   fetch`) against the base it started with, and keeps a speed per node (averaged, boot included so
-  it errs slow; 60 MB/s until one is measured). The queue page and the job log give each base's copy
+  it errs slow; 60 MB/s until one is measured). The job log gives each base's copy
   time at the slowest node's speed (`copy ~S s at R MB/s`), and warn when it passes half the start
   limit (`MF_WARM_COPY_BUDGET_S`, default 60) or the base passes 4 GiB. The cap for a key without a
   units list is the smaller of twice its clean build and what copies within that budget, so it is
@@ -1152,8 +1159,8 @@ git config --global credential.https://home1.local:20000.helper \
   - `error`, `warning`, `notice`: an annotation, as in `annotations.jsonl`. Keys `file`, `line`,
     `title`, `gate`; a message.
   - `progress`: keys `n` (required) and `total`, integers; the latest wins.
-  - `waiting`: key `until` (required, unix seconds); the message says what the job waits for. The
-    queue page and `mf queue` show it until then (mf-pg06.8); the latest wins. A deploy's wait for
+  - `waiting`: key `until` (required, unix seconds); the message says what the job waits for. `mf queue`
+    and the branches page show it until then (mf-pg06.8); the latest wins. A deploy's wait for
     its next turn, say. A job that goes on before that time ends the wait with a mark whose
     `until` is now (`until=$(date +%s)`, with any message).
 

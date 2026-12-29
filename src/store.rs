@@ -2639,6 +2639,20 @@ pub fn branch_pushed_at(c: &Connection, repo: &str, git_ref: &str) -> Result<Opt
     Ok(c.query_row("SELECT at FROM branch_callers WHERE repo = ?1 AND git_ref = ?2 AND role = 'pusher' ORDER BY at DESC LIMIT 1", params![repo, git_ref], |r| r.get(0)).optional()?)
 }
 
+/// Every branch's last push in a repo: `git_ref` to when mf recorded it (RFC 3339). A single query
+/// for the board's touched times.
+pub fn branch_pushers(c: &Connection, repo: &str) -> Result<std::collections::HashMap<String, String>> {
+    c.execute("CREATE TABLE IF NOT EXISTS branch_callers (repo TEXT NOT NULL, git_ref TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, session TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref, role))", [])?;
+    let mut st = c.prepare("SELECT git_ref, at FROM branch_callers WHERE repo = ?1 AND role = 'pusher'")?;
+    let rows = st.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (git_ref, at) = row?;
+        out.insert(git_ref, at);
+    }
+    Ok(out)
+}
+
 /// Who pushed `git_ref` last.
 pub fn branch_owner(c: &Connection, repo: &str, git_ref: &str) -> Result<Option<String>> {
     match c.query_row("SELECT actor FROM branch_owner WHERE repo = ?1 AND git_ref = ?2", params![repo, git_ref], |r| r.get(0)) {

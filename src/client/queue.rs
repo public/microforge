@@ -1022,6 +1022,15 @@ fn queue_wait_lines(items: &[Value], repo: &str) -> Vec<String> {
     of_repo.into_iter().flatten().map(|w| format!("  {}", wait_line(w, now))).chain(old).collect()
 }
 
+/// Whether a branch has been untouched for over 3 days (mf-28z3): an unknown time, a queued
+/// branch or one with a live passkey ask is current.
+fn untouched(row: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if !row["merge_queue"].is_null() || waits_on(row, "passkey") {
+        return false;
+    }
+    row["last_touched"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds() > 3 * 86400)
+}
+
 /// Whether a branch has a sentence of `kind`.
 fn waits_on(row: &Value, kind: &str) -> bool {
     row["waits"].as_array().is_some_and(|w| w.iter().any(|w| w["kind"] == kind))
@@ -1065,6 +1074,7 @@ pub fn queue_by_state(v: &Value) -> String {
             out.extend(said);
         }
     }
+    let now = chrono::Utc::now();
     for (key, title) in [
         ("review", "Needs your review"),
         ("dropped", "Dropped from the merge queue"),
@@ -1079,9 +1089,12 @@ pub fn queue_by_state(v: &Value) -> String {
         if group.is_empty() {
             continue;
         }
-        // A reviewer picks the oldest request first (mf-a2w), not the queue's repo order.
+        // A reviewer picks the oldest request first (mf-a2w), not the queue's repo order; untouched
+        // branches go last (mf-28z3).
         if key == "review" {
-            group.sort_by(|a, b| a["requested_at"].as_str().unwrap_or("").cmp(b["requested_at"].as_str().unwrap_or("")));
+            group.sort_by(|a, b| untouched(a, now).cmp(&untouched(b, now)).then_with(|| a["requested_at"].as_str().unwrap_or("").cmp(b["requested_at"].as_str().unwrap_or(""))));
+        } else {
+            group.sort_by_key(|i| untouched(i, now));
         }
         out.push(format!("{title}:"));
         // Branches that never had CI can be many (an import's): show a few.
@@ -1158,6 +1171,7 @@ pub fn queue_by_issue(v: &Value) -> String {
     }
     let mut out = vec![];
     let repos: std::collections::BTreeSet<&String> = tree.keys().chain(idle.keys()).collect();
+    let now = chrono::Utc::now();
     for repo in repos {
         out.push(format!("{repo}:"));
         // An owner's pause of the repo's merge queue (mf-zy1d), once at the top.
@@ -1186,6 +1200,8 @@ pub fn queue_by_issue(v: &Value) -> String {
                     } else {
                         "    "
                     };
+                    let mut branches: Vec<&Value> = branches.to_vec();
+                    branches.sort_by_key(|i| untouched(i, now));
                     for i in branches {
                         let branch = i["ref"].as_str().unwrap_or("").trim_start_matches("refs/heads/");
                         let sha = i["sha"].as_str().unwrap_or("");
@@ -1571,4 +1587,34 @@ mod tests {
         row["waits"] = serde_json::json!([]);
         assert!(super::queue_by_issue(&serde_json::json!([row])).contains("dropped from the merge queue: its CI failed"));
     }
+    #[test]
+    fn mf_queue_puts_branches_untouched_for_days_last_and_keeps_queued_and_passkey_current() {
+        // mf-28z3: untouched branches go last in both views; a queued branch, a live passkey ask
+        // and an unknown time stay current.
+        let now = chrono::Utc::now();
+        let at = |secs: i64| (now - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let old = at(10 * 86400);
+        let rows = serde_json::json!([
+            { "repo": "r", "ref": "refs/heads/agent/old-review", "sha": "aaaa0000aaaa", "waiting_on": "review", "why": "review requested", "requested_at": "2026-01-01T00:00:00Z", "last_touched": old, "waits": [] },
+            { "repo": "r", "ref": "refs/heads/agent/new-review", "sha": "bbbb0000bbbb", "waiting_on": "review", "why": "review requested", "requested_at": "2026-01-02T00:00:00Z", "last_touched": at(60), "waits": [] },
+            { "repo": "r", "ref": "refs/heads/agent/old-merge", "sha": "dddd0000dddd", "waiting_on": "merge", "issue": "mf-1", "why": "ready to merge", "last_touched": old, "waits": [] },
+            { "repo": "r", "ref": "refs/heads/agent/edge-merge", "sha": "cccc0000cccc", "waiting_on": "merge", "issue": "mf-1", "why": "ready to merge", "last_touched": at(3 * 86400), "waits": [] },
+            { "repo": "r", "ref": "refs/heads/agent/unknown-merge", "sha": "eeee0000eeee", "waiting_on": "merge", "issue": "mf-1", "why": "ready to merge", "waits": [] },
+            { "repo": "r", "ref": "refs/heads/agent/queued-old", "sha": "ffff0000ffff", "waiting_on": "queue", "issue": "mf-2", "why": "in the merge queue, place 1", "merge_queue": { "place": 1, "why": "testing" }, "last_touched": old, "waits": [] },
+            { "repo": "r", "ref": "refs/heads/agent/passkey-old", "sha": "111100001111", "waiting_on": "merge", "issue": "mf-1", "why": "needs a passkey", "last_touched": old, "waits": [{ "kind": "passkey", "text": "Waits for a passkey." }] },
+        ]);
+        let state = queue_by_state(&rows);
+        assert!(state.find("r/agent/new-review").unwrap() < state.find("r/agent/old-review").unwrap(), "current before untouched, even with an older request: {state}");
+        let ready = state.split("Ready to merge:\n").nth(1).unwrap();
+        let old_at = ready.find("r/agent/old-merge").unwrap();
+        for current in ["r/agent/edge-merge", "r/agent/unknown-merge", "r/agent/passkey-old"] {
+            assert!(ready.find(current).unwrap() < old_at, "current or unknown before untouched: {current}: {ready}");
+        }
+        assert!(state.contains("r/agent/queued-old") && state.contains("r/agent/passkey-old"), "queued and passkey branches are still listed: {state}");
+        let issue = super::queue_by_issue(&rows);
+        let issue_mf1 = issue.split("mf-1:").nth(1).unwrap();
+        let old_at = issue_mf1.find("agent/old-merge").unwrap();
+        assert!(issue_mf1.find("agent/edge-merge").unwrap() < old_at && issue_mf1.find("agent/unknown-merge").unwrap() < old_at && issue_mf1.find("agent/passkey-old").unwrap() < old_at, "untouched last under its issue: {issue_mf1}");
+    }
+
 }

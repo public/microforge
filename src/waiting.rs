@@ -1,8 +1,10 @@
 //! "Why isn't this moving?" (mf-pg06.8): one plain sentence per thing a branch or a queue waits
-//! for, made from facts mf already holds. `mf queue`, its `--json`, the queue page and the API
-//! print these sentences as they are. A sentence has no time of its own: `since` and `until` are
-//! fields, which each reader prints its own way. Nothing here names another repository, its
-//! branches or its runs, though the line for boxes is shared by all of them.
+//! for, made from facts mf already holds. `mf queue`, its `--json`, the branches page and the API
+//! print these sentences as they are; the queue page itself now shows only what is being merged,
+//! what is next, and one such sentence when the queue itself is stuck (mf-28z3). A sentence has no
+//! time of its own: `since` and `until` are fields, which each reader prints its own way. Nothing
+//! here names another repository, its branches or its runs, though the line for boxes is shared by
+//! all of them.
 //!
 //! The functions are pure: facts and a clock in, sentences out. The facts are gathered in
 //! `forge.rs` while the queue board is built, never on a page request.

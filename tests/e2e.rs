@@ -1638,7 +1638,7 @@ fn a_passkey_is_enrolled_once_and_approves_exactly_one_action() {
     assert!(repoq.contains("'/api/repos/' + encodeURIComponent(repo) + '/merge-queue'") && !repoq.contains("/api/queue") && repoq.contains("'/ui/branches/' + encodeURIComponent(repo)") && repoq.contains("class=\"mf-logo\" href=\"/ui/needs\""), "{repoq}");
     assert!(!repoq.contains("Waiting for CI") && !repoq.contains("Green, not queued"), "the queue page is only the queue: {repoq}");
     let branches = agent.get(&format!("{}/ui/branches/pg", s.url)).set("Cookie", &cookie).call().unwrap().into_string().unwrap();
-    assert!(branches.contains("CI passed, not queued") && branches.contains("CI passed, and not in a queue."), "{branches}");
+    assert!(branches.contains("CI passed, not queued") && !branches.contains("CI passed, and not in a queue."), "{branches}");
     assert!(branches.contains("await get('/api/queue?repo=' + encodeURIComponent(repo) + '&all=1')") && branches.contains("ready to merge"), "{branches}");
     let action = approve(&id, 10);
     assert!(!needs(&cookie)["approvals"].as_array().unwrap().iter().any(|a| a["id"] == id.as_str()), "approved, it no longer waits");
