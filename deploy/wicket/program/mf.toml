@@ -63,6 +63,7 @@ overlays = [
 # `cpu_reserve = false` would send none: wicket then reserves each box's whole limit.
 [ci.cpus_reserve.microforge]
 "ci/test" = 3
+"ci/test2" = 3
 "build/build" = 2.5
 
 [ci.cpus_reserve.wicket]

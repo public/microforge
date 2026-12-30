@@ -1199,7 +1199,9 @@ git config --global credential.https://home1.local:20000.helper \
   merge-queue batches show it as a warning and pass, so batches fail only on new failures; the
   test's Beads issue is filed or commented on and the commit's people are told (kind
   `test_quarantined`). More than 5 failing tests (or more than 2% of the run's tests) on `main`
-  is a broken main, not a quarantine: nothing is quarantined and the job stays failed. A
+  is a broken main, not a quarantine: nothing is quarantined and the job stays failed. A job
+  that runs one of N parts of a suite says so with `MF_TEST_PART: "K/N"` in its `env`, and gets
+  its share of the 5 (5/N, rounded down), so splitting a suite doesn't raise the ceiling. A
   truncated report (fewer than 90% of the tests the last passing `main` run of that job ran, as
   fail-fast makes it) never converts quarantined failures to a pass. Quarantine is keyed by the
   test's JUnit classname and name, so same-named tests in different binaries stay apart. A test

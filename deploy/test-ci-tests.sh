@@ -56,6 +56,7 @@ esac
 echo "<testsuite name=\"$pass\"/>" > target/nextest/ci/junit.xml
 CARGO
 chmod +x "$T/bin/cargo"
+printf '#!/bin/sh\necho "units $*" >> "$FAKE_ARGS"\n' > "$T/work/deploy/ci-units.sh"
 
 # run NAME [VAR=VALUE...]: runs the step in a fresh $MF_OUT with the given environment; leaves
 # its exit status in $T/rc, its runs in $T/log and its output in $T/out.
@@ -64,7 +65,7 @@ run() {
   rm -rf "$T/mfout" "$T/target" "$T/work/target" "$T/log"
   : > "$T/log"; : > "$T/args"
   rc=0
-  (cd "$T/work" && env -u MF_PRIOR_FAILURES -u MF_BISECT -u MF_QUEUE_CANDIDATE -u MF_REF PATH="$T/bin:$PATH" MF_OUT="$T/mfout" CARGO_TARGET_DIR="$T/target" FAKE_LOG="$T/log" FAKE_ARGS="$T/args" "$@" sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
+  (cd "$T/work" && env -u MF_TEST_PART -u MF_PRIOR_FAILURES -u MF_BISECT -u MF_QUEUE_CANDIDATE -u MF_REF PATH="$T/bin:$PATH" MF_OUT="$T/mfout" CARGO_TARGET_DIR="$T/target" FAKE_LOG="$T/log" FAKE_ARGS="$T/args" "$@" sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
   echo "$rc" > "$T/rc"
 }
 runs() { paste -sd';' "$T/log"; }
@@ -245,6 +246,143 @@ has "fewer rerun names: says why" 'does not name exactly the failed tests' "$T/o
 run "candidate: prior first pass failed" $FULL1 MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_FAIL=prior
 check "prior failed: no rerun" "$(runs)" "prior $P;full"
 check "prior failed: job fails" "$(cat "$T/rc")" 100
+
+# MF_TEST_PART: only the full suite is split.
+run "part" MF_TEST_PART=2/2
+check "part: one full run" "$(runs)" "full"
+has "part: the full run takes its part" '--partition hash:2/2' "$T/args"
+run "part, prior file" MF_TEST_PART=1/2 MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_E2E=skip
+check "part, prior file: a split suite always runs the e2e tests" "$(runs)" "prior $P;full"
+check "part, prior file: only the suite is split" "$(grep -c -- '--partition hash:1/2' "$T/args")" 1
+sed -n 1p "$T/args" > "$T/first"
+hasnot "part, prior file: the first pass is whole" "--partition" "$T/first"
+# The candidate rerun's 3 tests are the whole suite's: a part of 2 reruns 1, of 4 none.
+# shellcheck disable=SC2086
+run "part candidate, one failure" $FULL1 MF_TEST_PART=1/2 FAKE_RERUN_REPORT="$T/rerun1.xml"
+check "part candidate, one failure: reruns it" "$(runs)" "full;rerun (binary_id(=probe) & test(=bad))"
+check "part candidate, one failure: passes" "$(cat "$T/rc")" 0
+run "part candidate, two failures" MF_TEST_PART=2/2 MF_QUEUE_CANDIDATE=1 MF_REF=refs/heads/agent/x FAKE_FULL_REPORT="$T/full2.xml" FAKE_FULL_EXIT=100
+check "part candidate, two failures: no rerun" "$(runs)" "full"
+check "part candidate, two failures: fails" "$(cat "$T/rc")" 100
+has "part candidate, two failures: says why" '2 failed tests (more than 1)' "$T/out"
+# shellcheck disable=SC2086
+run "four parts candidate" $FULL1 MF_TEST_PART=1/4
+check "four parts: no rerun" "$(runs)" "full"
+check "four parts: fails" "$(cat "$T/rc")" 100
+
+run "bad part" MF_TEST_PART=half
+check "bad part: nothing runs" "$(runs)" ""
+check "bad part: fails" "$(cat "$T/rc")" 2
+
+run "part units" MF_TEST_PART=1/2
+has "part 1: lists clippy, build and tests (no argument)" 'units ' "$T/args"
+check "part 1: no narrower list" "$(grep '^units' "$T/args")" "units "
+run "part units" MF_TEST_PART=2/2
+check "part 2: lists the test build only" "$(grep '^units' "$T/args")" "units test --no-run"
+
+# The parts ci.yml names, through the real nextest on a small crate: together they run every test
+# exactly once, the end-to-end ones included whatever deploy/e2e-needed.sh says, and a test keeps
+# its part when others are added (the job that saw it fail runs it again).
+parts=$(grep -o 'MF_TEST_PART: "[0-9]/[0-9]"' "$here/../.mf/workflows/ci.yml" | cut -d'"' -f2 | sort)
+n=$(printf '%s\n' "$parts" | wc -l)
+check "ci.yml: every part once" "$(printf '%s ' $parts)" "$(for k in $(seq "$n"); do printf '%s/%s ' "$k" "$n"; done)"
+if cargo nextest --version >/dev/null 2>&1; then
+  C="$T/crate"
+  mkdir -p "$C/src" "$C/tests" "$C/deploy" "$C/.config"
+  cp "$here/ci-tests.sh" "$C/deploy/"
+  cp "$T/work/deploy/e2e-needed.sh" "$C/deploy/"
+  printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n' > "$C/Cargo.toml"
+  printf 'version = 4\n\n[[package]]\nname = "probe"\nversion = "0.0.0"\n' > "$C/Cargo.lock"
+  printf '[profile.ci.junit]\npath = "junit.xml"\n' > "$C/.config/nextest.toml"
+  : > "$T/unit"; : > "$T/e2e"
+  for i in $(seq 24); do
+    printf '#[test]\nfn unit_%s() {}\n' "$i" >> "$C/src/lib.rs"; echo "unit_$i" >> "$T/unit"
+  done
+  for i in $(seq 8); do
+    printf '#[test]\nfn e2e_%s() {}\n' "$i" >> "$C/tests/e2e.rs"; echo "e2e_$i" >> "$T/e2e"
+  done
+  # crate_part PART: that part of the crate's suite; its tests' names to $T/part, its exit to $rc.
+  crate_part() {
+    rm -rf "$T/mfout"
+    rc=0
+    (cd "$C" && env -u MF_PRIOR_FAILURES -u MF_BISECT -u MF_QUEUE_CANDIDATE -u MF_REF -u MF_BOX CARGO_TARGET_DIR="$T/cratetarget" MF_OUT="$T/mfout" MF_TEST_PART="$1" FAKE_E2E=skip sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
+    grep -o '<testcase name="[^"]*"' "$T/mfout/artifacts/junit.xml" | cut -d'"' -f2 | sort > "$T/part"
+  }
+  : > "$T/ran"
+  for p in $parts; do
+    crate_part "$p"
+    check "real nextest, part $p: passes" "$rc" 0
+    cp "$T/part" "$T/before.${p%/*}"
+    cat "$T/part" >> "$T/ran"
+  done
+  check "real nextest: every test exactly once" "$(sort "$T/ran" | paste -sd' ')" "$(cat "$T/unit" "$T/e2e" | sort | paste -sd' ')"
+
+  # More tests; one fails, printing what looks like nextest's own PASS line. A status file left
+  # over from an earlier run changes nothing.
+  printf '#[test]\nfn added_%s() {}\n' 1 2 3 4 5 >> "$C/src/lib.rs"
+  printf '#[test]\nfn broken() { eprintln!("    PASS [a line of my own]"); panic!() }\n' >> "$C/src/lib.rs"
+  printf '[profile.ci]\nfailure-output = "immediate-final"\n[profile.ci.junit]\npath = "junit.xml"\n' > "$C/.config/nextest.toml"
+  failed=0
+  for p in $parts; do
+    mkdir -p "$T/mfout/artifacts"
+    crate_part "$p"
+    check "real nextest, more tests, part $p: keeps its tests" "$(comm -23 "$T/before.${p%/*}" "$T/part" | paste -sd' ')" ""
+    if grep -qx broken "$T/part"; then
+      failed=$((failed + 1))
+      check "real nextest: the failing part fails" "$rc" 100
+      check "real nextest: the test's own PASS line is kept, both times" "$(grep -c 'PASS \[a line of my own\]' "$T/out")" 2
+    else
+      check "real nextest: the other part passes" "$rc" 0
+    fi
+  done
+  check "real nextest: one part had the failing test" "$failed" 1
+else
+  echo "skip: no cargo nextest here to check the parts with"
+fi
+
+# Progress: a sleep that is over at once, so the minute passes, and a nextest that runs three
+# tests through the runner it was given: two end, one is still going when the line is printed.
+mkdir -p "$T/fast"
+cat > "$T/fast/sleep" <<'SLEEP'
+#!/bin/sh
+PATH=/usr/bin:/bin exec sleep 0.1
+SLEEP
+cat > "$T/fast/cargo" <<'CARGO'
+#!/bin/sh
+while [ "$1" != --config ]; do shift; done
+runner=$(printf '%s' "$2" | sed "s/.*runner=\['sh','\([^']*\)','\([^']*\)'\]/\1 \2/")
+set -- $runner
+sh "$1" "$2" true --list
+sh "$1" "$2" true --exact t1
+sh "$1" "$2" true --exact t2
+sh "$1" "$2" sh -c 'PATH=/usr/bin:/bin; sleep 1' --exact t3
+printf 'as it was, no newline'
+exit 100
+CARGO
+chmod +x "$T/fast/sleep" "$T/fast/cargo"
+run "progress" PATH="$T/fast:$PATH"
+check "progress: cargo's exit status is the step's" "$(cat "$T/rc")" 100
+has "progress: tests done, not those still running" 'ci-tests: progress: 2 tests done' "$T/out"
+hasnot "progress: the running one is not done" 'progress: 3 tests' "$T/out"
+has "progress: cargo's output as it was" 'as it was, no newline' "$T/out"
+# Nothing kept in a file or a pipe can stand in for cargo's status (the review's two cases): not a
+# read-only success left where the status once went, and not progress that fails.
+cat > "$T/fast/cargo" <<'CARGO'
+#!/bin/sh
+echo 0 > "$MF_OUT/artifacts/.nextest-exit"
+chmod 400 "$MF_OUT/artifacts/.nextest-exit"
+exit 100
+CARGO
+run "stale status" PATH="$T/fast:$PATH"
+check "a stale success: the step still fails" "$(cat "$T/rc")" 100
+printf '#!/bin/sh\nexit 13\n' > "$T/fast/sleep"
+run "progress fails" PATH="$T/fast:$PATH"
+check "progress failing: the step still fails" "$(cat "$T/rc")" 100
+printf '#!/bin/sh\nexit 1\n' > "$T/fast/mktemp"
+chmod +x "$T/fast/mktemp"
+printf '#!/bin/sh\nexit 100\n' > "$T/fast/cargo"
+run "progress, no scratch" PATH="$T/fast:$PATH"
+check "no scratch directory: the tests still run, their status kept" "$(cat "$T/rc")" 100
 
 [ "$fail" = 0 ] || { echo "--- last output ---"; cat "$T/out"; }
 exit "$fail"

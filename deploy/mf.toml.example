@@ -102,6 +102,7 @@ HOME = "/tmp"
 # cpu_reserve = true
 # [ci.cpus_reserve.example]
 # "ci/test" = 3                # job ids are workflow stem/job
+# "ci/test2" = 3
 # "build/build" = 2.5
 
 # [wake]: who hears of mf's own trouble, where no branch is there to say who: a backup that

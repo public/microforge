@@ -3,6 +3,6 @@
 # main is pushed to GitHub by mf itself after each merge (mf-eh3u.5; the first push was made by hand).
 push_main = true
 repo = "public/microforge"
-jobs = ["ci/test"]
+jobs = ["ci/test", "ci/test2"]
 author_name = "Alex Stapleton"
 author_email = "alexs@prol.etari.at"

@@ -1552,8 +1552,16 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
 /// or more than 2% of the run's tests, is a broken main, not a handful of quarantinable tests.
 const QUARANTINE_MAX_FAILURES: usize = 5;
 
-fn main_failure_over_quarantine_ceiling(failed: usize, tests_run: Option<u64>) -> bool {
-    failed > QUARANTINE_MAX_FAILURES || tests_run.is_some_and(|n| n > 0 && (failed as u64).saturating_mul(100) > n.saturating_mul(2))
+///
+/// A job that runs one of `parts` of a suite gets that share of the 5, rounded down, so the parts
+/// together never quarantine more than one job would (mf-0ofa).
+fn main_failure_over_quarantine_ceiling(failed: usize, tests_run: Option<u64>, parts: usize) -> bool {
+    failed > QUARANTINE_MAX_FAILURES / parts || tests_run.is_some_and(|n| n > 0 && (failed as u64).saturating_mul(100) > n.saturating_mul(2))
+}
+
+/// How many jobs share the suite this one runs a part of: N of its `MF_TEST_PART=K/N`, else 1.
+fn suite_parts(env: &std::collections::BTreeMap<String, String>) -> usize {
+    env.get("MF_TEST_PART").and_then(|v| v.split_once('/')).and_then(|(_, n)| n.parse().ok()).filter(|n| *n > 0).unwrap_or(1)
 }
 
 /// Why this run's report is too short to convert quarantined failures to a pass (mf-wqy.2
@@ -3411,7 +3419,8 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -
                 // A test that fails on main is quarantined automatically: it
                 // warns on main and on batches until it passes on main again.
                 // A mass failure is a broken main, not quarantine: leave it failed.
-                let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run);
+                let parts = suite_parts(&pj.env);
+                let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run, parts);
                 if tests_can_quarantine && !over_ceiling {
                     let mut all_added = true;
                     for f in &failed {
@@ -3441,8 +3450,9 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -
                     }
                 } else if tests_can_quarantine && over_ceiling && !failed.is_empty() {
                     said.push(format!(
-                        "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than 5 or 2% of {} tests run); leaving main failed",
+                        "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than {} or 2% of {} tests run); leaving main failed",
                         failed.len(),
+                        QUARANTINE_MAX_FAILURES / parts,
                         tests_run.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
                     ));
                 }
@@ -6108,6 +6118,7 @@ mod tests {
             .current_dir(&work)
             // A job's own hint would add a first pass.
             .env_remove("MF_PRIOR_FAILURES")
+            .env_remove("MF_TEST_PART")
             .env("PATH", format!("{}:{}", work.join("bin").display(), std::env::var("PATH").unwrap_or_default()))
             .env("MF_OUT", &out)
             .env("CARGO_TARGET_DIR", d.path().join("target"))
@@ -12891,6 +12902,38 @@ test -z "$(git ls-remote origin)"
         assert!(note.jobs[0].warnings.is_empty(), "nothing was quarantined: {:?}", note.jobs[0].warnings);
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         assert!(crate::store::quarantine_list(&c, "r").unwrap().is_empty(), "no quarantine on a broken main");
+    }
+
+    #[test]
+    fn the_parts_of_a_split_suite_share_the_quarantine_ceiling() {
+        // mf-0ofa review: six failures split 3+3 must not pass where one job would have failed.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let part = |id: &str, k: usize, failing: usize| {
+            let cases: String = (0..failing).map(|i| format!(r#"<testcase name="tests::p{k}f{i}" classname="pkg"><failure>boom</failure></testcase>"#)).collect();
+            format!("  {id}:\n    runs-on: default\n    env:\n      MF_TEST_PART: \"{k}/2\"\n    steps:\n      - run: |\n          # {failing}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"200\">{cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n")
+        };
+        let run = |failing: usize, parent: Option<&str>| {
+            let workflow = format!("jobs:\n{}{}", part("test", 1, failing), part("test2", 2, failing));
+            let sha = f.commit_file("main", parent, ".mf/workflows/ci.yml", &workflow);
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+            run_commit(&f.forge, &job, None).unwrap();
+            f.forge.ci_note(&f.bare, &sha).unwrap().unwrap()
+        };
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let over = run(3, None);
+        assert_eq!(over.jobs.iter().map(|j| j.status.as_str()).collect::<Vec<_>>(), ["fail", "fail"], "{over:?}");
+        assert!(crate::store::quarantine_list(&c, "r").unwrap().is_empty(), "3 in each of 2 parts is a broken main");
+        let within = run(2, Some("main"));
+        assert_eq!(within.status, "pass", "{within:?}");
+        assert_eq!(crate::store::quarantine_list(&c, "r").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn mfs_own_split_test_jobs_tell_mf_their_part() {
+        let text = include_str!("../.mf/workflows/ci.yml");
+        let jobs = crate::workflow::plan(&[("ci".into(), text.into())], "main").unwrap();
+        assert_eq!(jobs.iter().map(|j| (j.id.as_str(), suite_parts(&j.env))).collect::<Vec<_>>(), [("ci/test", 2), ("ci/test2", 2)]);
     }
 
     #[test]

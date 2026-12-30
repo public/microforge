@@ -10,6 +10,11 @@
 # With neither variable, or a file with no usable line, only step 3 runs. The end-to-end tests are
 # left out of both passes when deploy/e2e-needed.sh says the branch can't affect them (mf-8sr.2).
 #
+# MF_TEST_PART=K/N (mf-0ofa; ci.yml sets it as the job's env) makes step 3 run only part K of N of
+# the suite, so N jobs share it; the other passes run exactly the tests they name. A split suite
+# always includes the end-to-end tests. About once a minute a "ci-tests: progress" line says how
+# many tests are done.
+#
 # Reports: the last pass's JUnit report is $MF_OUT/artifacts/junit.xml; a first pass that failed
 # but was followed by the full suite also leaves its own report under
 # $MF_OUT/artifacts/prior-failures/, so mf (which reads every junit.xml under $MF_OUT) sees every
@@ -28,7 +33,22 @@ report=target/nextest/ci/junit.xml
 out="${MF_OUT:?MF_OUT is not set}/artifacts"
 mkdir -p "$out"
 
-if sh deploy/e2e-needed.sh; then
+part=""
+case "${MF_TEST_PART:-}" in
+  "") ;;
+  [1-9]/[1-9]) part=$MF_TEST_PART ;;
+  *)
+    echo "ci-tests: MF_TEST_PART=$MF_TEST_PART is not K/N"
+    exit 2
+    ;;
+esac
+
+# The parts of a split suite run in different boxes, and one without main's commit (GitHub's) can't
+# tell what a branch changed: every part runs the end-to-end tests, or they would run by halves.
+if [ -n "$part" ]; then
+  echo "end-to-end tests run: a split suite always runs them"
+  scope=""
+elif sh deploy/e2e-needed.sh; then
   scope=""
 else
   scope="not binary(e2e)"
@@ -45,11 +65,51 @@ keep() {
   fi
 }
 
-# nextest [ARG...]: one run of the ci profile, its JUnit report fresh.
+# tick PIDS: about once a minute, how many tests are done: those started (a line in PIDS each, the
+# test's pid) less those still running.
+tick() {
+  trap '[ -z "${!:-}" ] || kill "$!" 2>/dev/null; exit 0' TERM
+  while :; do
+    sleep 60 &
+    wait $! || exit 0
+    [ -s "$1" ] || continue
+    finished=0
+    while read -r pid; do
+      kill -0 "$pid" 2>/dev/null || finished=$((finished + 1))
+    done < "$1"
+    echo "ci-tests: progress: $finished tests done"
+  done
+}
+
+# nextest [ARG...]: one run of the ci profile, its JUnit report fresh. Its output and exit status
+# are cargo's own. Progress comes from beside it: a target runner, which nextest starts each test
+# through, notes the test's pid (exec keeps it) for tick. Without a scratch directory, no progress.
 nextest() {
   rm -f "$report"
+  ticker=""
+  if scratch=$(mktemp -d); then
+    cat > "$scratch/run" <<'RUN'
+#!/bin/sh
+# run PIDS PROGRAM [ARG...]: nextest runs one test as `PROGRAM --exact NAME ...`; lists aren't one.
+pids=$1
+shift
+case " $* " in *" --exact "*) echo $$ >> "$pids" ;; esac
+exec "$@"
+RUN
+    : > "$scratch/pids"
+    set -- --config "target.'cfg(all())'.runner=['sh','$scratch/run','$scratch/pids']" "$@"
+    tick "$scratch/pids" &
+    ticker=$!
+  fi
   # --no-fail-fast whatever the branch's .config/nextest.toml profile says, so it can't hide a failure from the rerun.
-  cargo nextest run --offline --locked --no-fail-fast --profile ci --cargo-quiet "$@"
+  code=0
+  cargo nextest run --offline --locked --no-fail-fast --profile ci --cargo-quiet "$@" || code=$?
+  if [ -n "$ticker" ]; then
+    kill "$ticker" 2>/dev/null
+    wait "$ticker" 2>/dev/null
+    rm -rf "$scratch"
+  fi
+  return "$code"
 }
 
 # One filterset term per usable line: an object whose name (and classname, when it has one) is
@@ -91,15 +151,20 @@ if [ -n "$prior" ]; then
   fi
 fi
 
-echo "ci-tests: full suite${scope:+ ($scope)}"
+echo "ci-tests: full suite${part:+, part $part}${scope:+ ($scope)}"
 full=0
-if [ -n "$scope" ]; then
-  nextest -E "$scope" || full=$?
-else
-  nextest || full=$?
-fi
+set --
+# hash, not count: a test stays in its part when others come and go, so the job that saw it fail
+# (mf hands each job its own prior failures) is the job that runs it.
+[ -z "$part" ] || set -- --partition "hash:$part"
+[ -z "$scope" ] || set -- "$@" -E "$scope"
+nextest "$@" || full=$?
 keep "$out/junit.xml"
-sh deploy/ci-units.sh || true
+# Only the first part's job runs clippy and the build (ci.yml): another part lists what it built.
+case "$part" in
+  "" | 1/*) sh deploy/ci-units.sh || true ;;
+  *) sh deploy/ci-units.sh 'test --no-run' || true ;;
+esac
 
 # On a merge queue candidate only (mf sets MF_QUEUE_CANDIDATE=1 for a real candidate; absent or
 # unknown means none), when the full suite failed in at most 3 timed-out-free tests and its report
@@ -111,11 +176,15 @@ rerun_few_failures() {
   [ "${MF_BISECT:-}" != 1 ] || return 0
   [ -n "${MF_REF:-}" ] && [ "${MF_REF:-}" != refs/heads/main ] || return 0
   [ "$status" -eq 0 ] && [ "$full" -eq 100 ] || return 0
+  # At most 3 failed tests in the whole suite: a part of N gets 3/N of them, rounded down.
+  most=3
+  [ -z "$part" ] || most=$((3 / ${part#*/}))
+  [ "$most" -gt 0 ] || return 0
   if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import xml.etree.ElementTree' >/dev/null 2>&1; then
     echo "ci-tests: no usable python3 for a flaky rerun; job fails as today"
     return 0
   fi
-  if ! pre=$(python3 - "$out/junit.xml" <<'PY'
+  if ! pre=$(python3 - "$out/junit.xml" "$most" <<'PY'
 import re, sys, xml.etree.ElementTree as ET
 def tag(e): return e.tag.rsplit("}", 1)[-1]
 def num(e, k):
@@ -137,7 +206,8 @@ try:
         items.append((cn, name))
     if not items: raise ValueError("report names no failed testcase")
     if total != len(items): raise ValueError(f"report names {len(items)} failed test(s), root says {total} failures/errors")
-    if len(items) > 3: raise ValueError(f"{len(items)} failed tests (more than 3)")
+    most = int(sys.argv[2])
+    if len(items) > most: raise ValueError(f"{len(items)} failed tests (more than {most})")
     if len(set(items)) != len(items): raise ValueError("duplicate failed test")
     print(" | ".join(f"(binary_id(={cn}) & test(={name}))" for cn, name in items))
     print(", ".join(f"{cn}::{name}" for cn, name in items))
