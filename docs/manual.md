@@ -1348,7 +1348,10 @@ and the file holding the secret; signed with SigV4), and keeps the newest `keep`
 daily on the previous successful backup; each manifest names its `base` (none for a full).
 Retention keeps the newest `keep` tarballs plus every ancestor in a kept backup's chain, so it
 never drops the full a kept daily needs; if a kept backup's manifest cannot be read or verified,
-pruning deletes nothing and fails loudly. mf also compresses the tarballs it makes with zstd
+pruning deletes nothing and fails loudly. A backup that was killed leaves its working files in
+the backup directory (`.backup-XXXXXX/`, `.next-refs-*`, `.backup-log-<pid>.zst`,
+`.manifest-pkg-*`, `.upload-*`, `mf-backup-*.part`, and `<pid>` copies of `.backup-state`,
+`.backup-logs` and `.backup-logs-status`); each backup mf runs first removes those older than a day. mf also compresses the tarballs it makes with zstd
 in-process (`...tar.zst`, since a box has no zstd(1)) and keeps CI logs out of them: each finished
 log (settled for half an hour) goes up once as a zstd object,
 `logs/<repo>/<log>.~<sha256>.zst` (the object's own sha256, so a name used again with other

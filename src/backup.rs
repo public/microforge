@@ -1302,12 +1302,55 @@ fn older_than(modified: &str, grace: chrono::Duration) -> bool {
     chrono::DateTime::parse_from_rfc3339(modified).map(|t| chrono::Utc::now() - t.with_timezone(&chrono::Utc) > grace).unwrap_or(false)
 }
 
+/// How old a working file in the backup directory must be before it is taken for what a killed
+/// run left.
+const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Whether `name` is a working file a run removes before it ends, unless it is killed: these
+/// kinds and no others, since the backup directory also holds the tarballs and mf's records.
+fn is_working_file(name: &str, is_dir: bool) -> bool {
+    if is_dir {
+        // backup.sh's `mktemp -d .backup-XXXXXX`, and the refs listing being made.
+        let mktemp = name.strip_prefix(".backup-").is_some_and(|r| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric()));
+        return mktemp || name.starts_with(".next-refs-");
+    }
+    let pid = |r: &str| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit());
+    let log = name.strip_prefix(".backup-log-").and_then(|r| r.strip_suffix(".zst")).is_some_and(pid);
+    // The records' next versions, renamed over them once written.
+    let next = [CHAIN_STATE, LOGS_STATE, LOGS_STATUS].iter().any(|record| name.strip_prefix(*record).and_then(|r| r.strip_prefix('-')).is_some_and(pid));
+    // A tarball tar or zstd was still writing.
+    let part = name.starts_with("mf-backup-") && name.ends_with(".part");
+    log || next || part || name.starts_with(".manifest-pkg-") || name.starts_with(".upload-")
+}
+
+/// Removes the working files killed runs left in the backup directory, once older than a day
+/// (backup.sh run by hand takes no lock). Call it holding `.backup-lock`. What can't be removed
+/// is said, and doesn't fail the backup.
+fn remove_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        // Neither call follows a symlink.
+        let (Ok(kind), Ok(meta)) = (e.file_type(), e.metadata()) else { continue };
+        let old = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a > LEFTOVER_AGE);
+        if !old || !(kind.is_dir() || kind.is_file()) || !is_working_file(&e.file_name().to_string_lossy(), kind.is_dir()) {
+            continue;
+        }
+        let path = e.path();
+        match if kind.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) } {
+            Ok(()) => eprintln!("mf backup: removed {}, left by a killed run", path.display()),
+            Err(err) => eprintln!("mf backup: removing {}, left by a killed run: {err}", path.display()),
+        }
+    }
+}
+
 fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Result<String> {
     // The key is checked up front, but a missing or wrong key must not lose the data: the backup
     // still uploads the tarball, packages and restore kit, writes no manifest, and returns an
     // error at the end so the run is loud (status, notify) (mf-9e8.1 review).
     let signing = signing_key_for(c);
     std::fs::create_dir_all(&c.dir)?;
+    // First, so that a full disk gets its room back before this run needs it.
+    remove_leftovers(&c.dir);
     // This process's client for the backup's config. Every request is on a new connection (s3.rs).
     let s3 = Client::shared(c.s3.clone())?;
     let store_tarballs: Vec<String> = s3.list(&s3.key("mf-backup-"))?.into_iter().filter(|k| is_tarball_key(k)).collect();
@@ -2514,6 +2557,60 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(got.lock().unwrap().is_empty(), "nobody to tell: nothing sent");
         assert!(!c.dir.join(ALERTED).exists(), "and nothing to remember as told");
+    }
+
+    #[test]
+    fn a_backup_removes_what_killed_runs_left_once_a_day_old_and_nothing_else() {
+        // mf-8dka: a killed run removes nothing, so its bundles stayed on the data disk for good.
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let (endpoint, _objects) = fake_s3();
+        let c = a_config(d.path(), endpoint);
+        stand_in_mf();
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let day_ago = |p: &Path, hours: u64| {
+            std::fs::File::open(p).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        };
+        let make = |name: &str, hours: u64| {
+            let p = c.dir.join(name.trim_end_matches('/'));
+            if name.ends_with('/') {
+                std::fs::create_dir_all(p.join("inner")).unwrap();
+                std::fs::write(p.join("inner/bundle"), "x").unwrap();
+            } else {
+                std::fs::write(&p, "x").unwrap();
+            }
+            day_ago(&p, hours);
+            p
+        };
+        let gone = [".backup-a1B2c3/", ".next-refs-Ab12Cd/", ".backup-log-4242.zst", ".manifest-pkg-0f0f", ".upload-mf_RESTORE.md", "mf-backup-20260101T000000Z.tar.part", "mf-backup-20260101T000000Z.tar.zst.part", ".backup-state-4242", ".backup-logs-4242", ".backup-logs-status-4242"].map(|n| make(n, 25));
+        let young = [".backup-Z9y8x7/", ".next-refs-new/", ".backup-log-4343.zst", ".manifest-pkg-new", ".upload-new", "mf-backup-20260102T000000Z.tar.part", ".backup-state-4343", ".backup-logs-4343", ".backup-logs-status-4343"].map(|n| make(n, 23));
+        // What stays however old: the records, and names that only look like working files.
+        let kept = [
+            "mf-backup-20260101T000000Z.tar.zst", ".backup-state", ".backup-logs", ".backup-logs-gone", ".backup-logs-status", "last-uploaded", "last-failure-notice",
+            ".backup-state-x", ".backup-logs-gone-4242", "other.part", ".backup-log-x.zst", ".backup-abc123", ".next-refs-file", ".upload-dir/", ".backup-abcdefg/", "other/",
+        ]
+        .map(|n| make(n, 1000));
+        // A leftover links into the data root, as backup.sh's does: the link goes, not the target.
+        let logs = d.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("run.log"), "x").unwrap();
+        std::os::unix::fs::symlink(&logs, gone[0].join("logs")).unwrap();
+        day_ago(&gone[0], 25);
+
+        remove_leftovers(&c.dir);
+        for p in &gone {
+            assert!(!p.exists(), "removed: {}", p.display());
+        }
+        for p in young.iter().chain(&kept) {
+            assert!(p.exists(), "kept: {}", p.display());
+        }
+        assert!(logs.join("run.log").exists());
+
+        // And a run does it, holding the lock.
+        let left = make(".backup-r4nD0m/", 25);
+        run_once(&root, &c).unwrap();
+        assert!(!left.exists());
     }
 
     #[test]
