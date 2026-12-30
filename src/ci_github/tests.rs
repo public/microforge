@@ -35,6 +35,13 @@ struct Fake {
     /// The download fails, or its reading panics.
     no_download: AtomicBool,
     panics: AtomicBool,
+    /// The run and artifact-list calls fail, as a hung GitHub does.
+    silent_list: AtomicBool,
+    /// The limits the artifact fetch passed to run and artifacts.
+    run_limits: Mutex<Vec<Duration>>,
+    artifact_limits: Mutex<Vec<Duration>>,
+    /// The run call fails this many times before answering.
+    run_fails: AtomicUsize,
 }
 
 impl Fake {
@@ -104,8 +111,13 @@ impl Github for Fake {
         }
         Ok(self.the_run().into_iter().collect())
     }
-    fn run(&self, _id: u64) -> Result<GhRun> {
+    fn run(&self, _id: u64, limit: Duration) -> Result<GhRun> {
+        self.run_limits.lock().unwrap().push(limit);
         if self.silent.load(Ordering::SeqCst) {
+            bail!("connection refused");
+        }
+        if self.run_fails.load(Ordering::SeqCst) > 0 {
+            self.run_fails.fetch_sub(1, Ordering::SeqCst);
             bail!("connection refused");
         }
         self.the_run().context("no run")
@@ -132,8 +144,12 @@ impl Github for Fake {
             })
         }))
     }
-    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value> {
+    fn artifacts(&self, id: u64, name: &str, limit: Duration) -> Result<serde_json::Value> {
+        self.artifact_limits.lock().unwrap().push(limit);
         assert_eq!((id, name), (77, "mf-out-1"), "its own run, this one name");
+        if self.silent_list.load(Ordering::SeqCst) {
+            bail!("connection refused");
+        }
         Ok(self.listed.lock().unwrap().clone().unwrap_or_else(|| serde_json::json!({"total_count": 0, "artifacts": []})))
     }
     fn artifact_zip(&self, id: u64, _limit: Duration) -> Result<Box<dyn Read>> {
@@ -1421,6 +1437,85 @@ fn a_zip_bomb_and_a_size_that_lies_are_cut_at_the_cap() {
 }
 
 #[test]
+fn fetch_respects_its_deadline_on_the_run_and_artifact_requests() {
+    // The run and artifact-list calls get only the time the fetch has left, and a failed call
+    // does not sleep past the deadline for its retry (mf-uz8b).
+    let gh = with_artifact("success", zip_of(&[("mf-out.tar", b"a")]));
+    let d = tempfile::tempdir().unwrap();
+    let limit = Duration::from_secs(9);
+    let got = artifact::fetch(gh.as_ref(), 77, d.path(), limit, Duration::from_millis(1), &|_| {});
+    assert!(matches!(got, Some(OutSaid::Got(1))), "{got:?}");
+    for (what, limits) in [("run", &gh.run_limits), ("artifacts", &gh.artifact_limits)] {
+        let limits = limits.lock().unwrap();
+        assert_eq!(limits.len(), 1, "{what}: one call");
+        assert!(limits[0] > Duration::ZERO && limits[0] <= limit, "{what}: bounded by the fetch limit {limit:?}: {:?}", limits[0]);
+    }
+
+    // A failed first run is retried with the time left after the pause, not the original limit.
+    let gh = with_artifact("success", zip_of(&[("mf-out.tar", b"a")]));
+    gh.run_fails.store(1, Ordering::SeqCst);
+    let d = tempfile::tempdir().unwrap();
+    let limit = Duration::from_secs(10);
+    let pause = Duration::from_millis(200);
+    let got = artifact::fetch(gh.as_ref(), 77, d.path(), limit, pause, &|_| {});
+    assert!(matches!(got, Some(OutSaid::Got(1))), "{got:?}");
+    let limits = gh.run_limits.lock().unwrap();
+    assert_eq!(limits.len(), 2, "the failed run was retried once");
+    assert!(limits[0] <= limit && limits[0] > Duration::from_secs(9), "the first call gets the fetch limit: {:?}", limits[0]);
+    assert!(limits[1] <= limit - pause && limits[1] < limits[0], "the retry gets the remaining time, not the original limit: {:?}", limits[1]);
+    drop(limits);
+    let artifacts = gh.artifact_limits.lock().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert!(artifacts[0] <= limit - pause && artifacts[0] > Duration::ZERO, "the artifact list gets the remaining time: {:?}", artifacts[0]);
+
+    // A failing run: the 6 s retry pause would pass the 5 s deadline, so there is no sleep/retry.
+    let gh = Fake::with("success");
+    gh.silent.store(true, Ordering::SeqCst);
+    let d = tempfile::tempdir().unwrap();
+    let t = Instant::now();
+    let got = artifact::fetch(gh.as_ref(), 77, d.path(), Duration::from_secs(5), Duration::from_secs(6), &|_| {});
+    assert!(matches!(got, Some(OutSaid::Dropped(_))), "{got:?}");
+    assert!(t.elapsed() < Duration::from_secs(1), "no sleep past the fetch deadline: {:?}", t.elapsed());
+    assert_eq!(gh.run_limits.lock().unwrap().len(), 1, "no retry past the deadline");
+    assert!(gh.artifact_limits.lock().unwrap().is_empty());
+
+    // A failing artifact list: the same bound.
+    let gh = with_artifact("success", zip_of(&[("mf-out.tar", b"a")]));
+    gh.silent_list.store(true, Ordering::SeqCst);
+    let d = tempfile::tempdir().unwrap();
+    let t = Instant::now();
+    let got = artifact::fetch(gh.as_ref(), 77, d.path(), Duration::from_secs(5), Duration::from_secs(6), &|_| {});
+    assert!(matches!(got, Some(OutSaid::Dropped(_))), "{got:?}");
+    assert!(t.elapsed() < Duration::from_secs(1), "no sleep past the fetch deadline: {:?}", t.elapsed());
+    assert_eq!(gh.artifact_limits.lock().unwrap().len(), 1, "no retry past the deadline");
+}
+
+#[test]
+fn after_fetch_covers_sending_the_out_tar_and_the_result() {
+    let sleeps = |n: u64| n * (n - 1) / 2;
+    let out_relinks = RELINK_LIMIT_S * (OUT_SEND_TRIES - 1);
+    let result_relinks = RELINK_LIMIT_S * (RESULT_SEND_TRIES - 1);
+    let worst = OUT_SEND_TRIES * OUT_SEND_LIMIT_S + sleeps(OUT_SEND_TRIES) + out_relinks + RESULT_SEND_TRIES * RESULT_SEND_LIMIT_S + sleeps(RESULT_SEND_TRIES) + result_relinks;
+    assert!(artifact::AFTER_FETCH >= Duration::from_secs(worst), "AFTER_FETCH {:?} must cover run.sh's {}s worst case of sending out.tar ({} tries, {}s each, {} relink(s) <= {}s) then result.json ({} tries, {}s each, {} relink(s) <= {}s)", artifact::AFTER_FETCH, worst, OUT_SEND_TRIES, OUT_SEND_LIMIT_S, OUT_SEND_TRIES - 1, RELINK_LIMIT_S, RESULT_SEND_TRIES, RESULT_SEND_LIMIT_S, RESULT_SEND_TRIES - 1, RELINK_LIMIT_S);
+    // The generated script uses these same limits, no relink after the last try, and .mf-feed
+    // honours the call-site timeout.
+    let d = tempfile::tempdir().unwrap();
+    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: false };
+    write_payload(d.path(), &req).unwrap();
+    let script = std::fs::read_to_string(d.path().join("run.sh")).unwrap();
+    let out_tries = (1..=OUT_SEND_TRIES).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let result_tries = (1..=RESULT_SEND_TRIES).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    assert!(script.contains(&format!("for i in {out_tries}; do")), "{script}");
+    assert!(script.contains(&format!("for i in {result_tries}; do")), "{script}");
+    assert!(script.contains(&format!("--max-time {} --noproxy '*' -H 'Expect:' -T \"$MF_BOX/out.tar\"", OUT_SEND_LIMIT_S)), "{script}");
+    assert!(script.contains(&format!("--max-time {} --noproxy '*' -H 'Expect:' -T \"$MF_BOX/result.json\"", RESULT_SEND_LIMIT_S)), "{script}");
+    assert_eq!(script.matches(&format!("MF_FEED_TIMEOUT={RELINK_LIMIT_S} bash \"$MF_BOX/.mf-feed\"")).count(), 2, "{script}");
+    assert!(script.contains(&format!("[ \"$i\" != \"{OUT_SEND_TRIES}\" ]")), "{script}");
+    assert!(script.contains(&format!("[ \"$i\" != \"{RESULT_SEND_TRIES}\" ]")), "{script}");
+    assert!(crate::ci_spawn::BOOT.contains("MF_FEED_TIMEOUT:-60"), "the relink timeout is an env override in .mf-feed");
+}
+
+#[test]
 fn the_box_fetches_after_the_verdict_and_says_so_in_its_result() {
     let t = setup();
     let sha = t.f.commit("agent/x", Some("main"), "a.rs");
@@ -1463,6 +1558,12 @@ fn out_climbs(r: &BoxRequest) -> String {
 }
 fn out_no_tar(r: &BoxRequest) -> String {
     box_with(r, "pass", Some(OutSaid::Got(1)), r#"echo k > "$MF_BOX/out.tar""#)
+}
+fn out_empty_tar(r: &BoxRequest) -> String {
+    box_with(r, "fail", Some(OutSaid::Got(0)), r#": > "$MF_BOX/out.tar""#)
+}
+fn out_empty_tar_one(r: &BoxRequest) -> String {
+    box_with(r, "fail", Some(OutSaid::Got(1)), r#": > "$MF_BOX/out.tar""#)
 }
 fn out_lost(r: &BoxRequest) -> String {
     box_with(r, "pass", Some(OutSaid::Got(1)), "true")
@@ -1512,6 +1613,7 @@ fn mf_reads_the_boxs_tar_as_a_home_jobs_and_the_verdict_never_changes() {
         (out_link as fn(&BoxRequest) -> String, "./link: only plain files and directories"),
         (out_climbs, "../kept: only plain files and directories"),
         (out_no_tar, "it is not a plain tar"),
+        (out_empty_tar_one, "it is not a plain tar"),
         (out_lost, "it never reached mf"),
         (out_dropped, "its zip says no"),
     ] {
@@ -1520,6 +1622,12 @@ fn mf_reads_the_boxs_tar_as_a_home_jobs_and_the_verdict_never_changes() {
         assert!(!out.exists() && note.exists(), "{why}");
     }
     assert!(matches!(go(out_dropped).expect("a verdict"), Ok(Outcome::Exited(1))));
+
+    // A checkout that failed leaves an empty out.tar from the pack step: that is no $MF_OUT, not
+    // a malformed tar, and the verdict stays the failed job's.
+    let got = go(out_empty_tar).expect("a verdict");
+    assert!(matches!(got, Ok(Outcome::Exited(1))), "{got:?}");
+    assert!(!t.log().contains("not a plain tar") && !t.log().contains("$MF_OUT"), "{}", t.log());
 
     // No artifact (the box said its line): mf adds nothing, not to the log nor the summary.
     go(out_none).expect("a verdict").unwrap();
@@ -1554,12 +1662,53 @@ fn the_download_follows_githubs_redirect_and_its_errors_never_show_the_signed_ur
         store.recv().unwrap().respond(tiny_http::Response::empty(403)).unwrap();
     });
     let gh = Http { api: api_url, git: String::new(), repo: "o/r".into(), ca: None, agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).redirects(3).build(), format: "sha1" };
-    assert_eq!(gh.artifacts(77, "mf-out-1").unwrap(), listing(3));
+    assert_eq!(gh.artifacts(77, "mf-out-1", Duration::from_secs(5)).unwrap(), listing(3));
     let mut body = String::new();
     gh.artifact_zip(9, Duration::from_secs(5)).unwrap().read_to_string(&mut body).unwrap();
     assert_eq!(body, "zip");
     let e = format!("{:#}", gh.artifact_zip(9, Duration::from_secs(5)).err().unwrap());
     assert!(e.contains("HTTP 403") && e.contains("/blob") && !e.contains("SECRET"), "{e}");
+}
+
+#[test]
+fn http_run_and_artifacts_stop_at_their_limit_before_headers_and_mid_body() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    for (what, mid_body) in [("run", false), ("run", true), ("artifacts", false), ("artifacts", true)] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&b[..n]);
+            }
+            if mid_body {
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"id\":").unwrap();
+                s.flush().unwrap();
+            }
+            let t = Instant::now();
+            while !stop_server.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let gh = Http { api, git: String::new(), repo: "o/r".into(), ca: None, agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build(), format: "sha1" };
+        let t = Instant::now();
+        let res = if what == "run" { gh.run(77, Duration::from_millis(200)).map(|_| ()) } else { gh.artifacts(77, "mf-out-1", Duration::from_millis(200)).map(|_| ()) };
+        let elapsed = t.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        assert!(res.is_err(), "{what} mid_body={mid_body}: must fail at 200ms");
+        assert!(elapsed < Duration::from_secs(2), "{what} mid_body={mid_body}: took {elapsed:?}, not its 200ms limit");
+    }
 }
 
 #[test]

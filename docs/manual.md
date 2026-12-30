@@ -838,9 +838,14 @@ git config --global credential.https://home1.local:20000.helper \
   the run's artifact `mf-out-<attempt>`, kept a day and **downloadable by anyone signed in to
   GitHub**; the GitHub box fetches that one artifact of its own run and sends the tar to mf, which
   reads it into the run's `.out` under the same limits (64 MiB, 1000 files, plain files and
-  directories) before it judges the job. It never changes the verdict: an artifact that is
-  missing, too big or unreadable is a line in the job's log. A wrapper without the upload works,
-  with no reports. The GitHub side is `mf ci github-box --request req.json --out
+  directories) before it judges the job. Fetching itself never changes the verdict: an artifact
+  that is missing, too big or unreadable is a line in the job's log, and an empty tar from a failed
+  checkout is no output. But a good artifact is read before judging as a home job's is: its JUnit
+  report feeds the same flaky and quarantine rules (see Test warnings and quarantine), so on
+  `main` a failed GitHub job whose only failures are quarantined tests can become a pass with
+  warnings, as a home job's does (mf-v7q1). An artifact that arrives in time is fetched after the
+  verdict with its own deadline, and the box keeps eight minutes after fetching to send it and its
+  result. A wrapper without the upload works, with no reports. The GitHub side is `mf ci github-box --request req.json --out
   result.json`, which pushes from a bundle of mf's commit and writes the run's verdict; `mf ci
   github-request` writes such a request by hand, for a trial. **What goes is public**: the tree,
   the job's steps and its log; nothing names the tested branch (the env's `MF_REF` is the throwaway

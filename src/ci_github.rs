@@ -276,13 +276,13 @@ pub trait Github: Send + Sync {
     fn push(&self, repo: &Path, commit: &str, branch: &str) -> Result<()>;
     /// The push runs of `branch` whose head is `sha`.
     fn runs(&self, branch: &str, sha: &str) -> Result<Vec<GhRun>>;
-    fn run(&self, id: u64) -> Result<GhRun>;
+    fn run(&self, id: u64, limit: Duration) -> Result<GhRun>;
     /// What the run did, as text for the job's log: its jobs and their steps, and the check
     /// runs' annotations (the failed tests). A later version may add the raw logs here; whatever
     /// this gives, or fails to, never changes the verdict.
     fn report(&self, run: &GhRun) -> Result<String>;
-    /// GitHub's list of run `id`'s artifacts called `name`.
-    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value>;
+    /// GitHub's list of run `id`'s artifacts called `name`, within `limit`.
+    fn artifacts(&self, id: u64, name: &str, limit: Duration) -> Result<serde_json::Value>;
     /// The zip of artifact `id`, the whole download within `limit`.
     fn artifact_zip(&self, id: u64, limit: Duration) -> Result<Box<dyn Read>>;
     /// Deletes the branch (a git push: GitHub's API is read-only to mf). Gone already is fine.
@@ -924,7 +924,7 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
                     None => None,
                 },
             },
-            Some(id) => match gh.run(id) {
+            Some(id) => match gh.run(id, Duration::from_secs(60)) {
                 Ok(x) if !is_ours(&x, &r.branch, &r.commit) => return end_home(r, format!("GitHub's run {id} is not of mf's commit")),
                 Ok(x) => {
                     failing = None;
@@ -1046,14 +1046,14 @@ impl Github for Deleting<'_> {
     fn runs(&self, branch: &str, sha: &str) -> Result<Vec<GhRun>> {
         self.gh.runs(branch, sha)
     }
-    fn run(&self, id: u64) -> Result<GhRun> {
-        self.gh.run(id)
+    fn run(&self, id: u64, limit: Duration) -> Result<GhRun> {
+        self.gh.run(id, limit)
     }
     fn report(&self, run: &GhRun) -> Result<String> {
         self.gh.report(run)
     }
-    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value> {
-        self.gh.artifacts(id, name)
+    fn artifacts(&self, id: u64, name: &str, limit: Duration) -> Result<serde_json::Value> {
+        self.gh.artifacts(id, name, limit)
     }
     fn artifact_zip(&self, id: u64, limit: Duration) -> Result<Box<dyn Read>> {
         self.gh.artifact_zip(id, limit)
@@ -1490,8 +1490,12 @@ impl Http {
     }
 
     fn get(&self, path: &str) -> Result<serde_json::Value> {
+        self.get_limited(path, Duration::from_secs(60))
+    }
+
+    fn get_limited(&self, path: &str, limit: Duration) -> Result<serde_json::Value> {
         let url = self.url(path);
-        let r = self.req("GET", &url).call().map_err(|e| http_error(&url, e))?;
+        let r = self.req("GET", &url).timeout(limit).call().map_err(|e| http_error(&url, e))?;
         r.into_json().with_context(|| format!("GET {url}: not JSON"))
     }
 
@@ -1557,8 +1561,8 @@ impl Github for Http {
         serde_json::from_value(v["workflow_runs"].clone()).context("GitHub's workflow_runs")
     }
 
-    fn run(&self, id: u64) -> Result<GhRun> {
-        serde_json::from_value(self.get(&format!("/actions/runs/{id}"))?).context("GitHub's run")
+    fn run(&self, id: u64, limit: Duration) -> Result<GhRun> {
+        serde_json::from_value(self.get_limited(&format!("/actions/runs/{id}"), limit)?).context("GitHub's run")
     }
 
     fn report(&self, run: &GhRun) -> Result<String> {
@@ -1580,8 +1584,8 @@ impl Github for Http {
         Ok(text)
     }
 
-    fn artifacts(&self, id: u64, name: &str) -> Result<serde_json::Value> {
-        self.get(&format!("/actions/runs/{id}/artifacts?name={name}&per_page=10"))
+    fn artifacts(&self, id: u64, name: &str, limit: Duration) -> Result<serde_json::Value> {
+        self.get_limited(&format!("/actions/runs/{id}/artifacts?name={name}&per_page=10"), limit)
     }
 
     fn artifact_zip(&self, id: u64, limit: Duration) -> Result<Box<dyn Read>> {
@@ -1761,6 +1765,16 @@ fn swept(c: &Connection, repo_name: &str, branches: &[String]) {
     }
 }
 
+/// run.sh's worst-case upload budget after mf's github-box process ends, covered by
+/// artifact::AFTER_FETCH (mf-uz8b).
+const OUT_SEND_TRIES: u64 = 3;
+const OUT_SEND_LIMIT_S: u64 = 60;
+const RESULT_SEND_TRIES: u64 = 6;
+const RESULT_SEND_LIMIT_S: u64 = 30;
+/// The relink budget at this call site (mf-uz8b): .mf-feed's own default is 60s, too long to
+/// repeat after every failed upload.
+pub(crate) const RELINK_LIMIT_S: u64 = 5;
+
 /// The box's run.sh, and mf itself beside it: it runs the request, then sends its result back.
 fn write_payload(dir: &Path, req: &BoxRequest) -> Result<()> {
     #[cfg(test)]
@@ -1779,6 +1793,8 @@ fn write_payload(dir: &Path, req: &BoxRequest) -> Result<()> {
             r#""$MF_BOX/mf" ci github-box --request "$MF_BOX/req.json" --out "$MF_BOX/result.json""#.to_string()
         }
     };
+    let out_tries = (1..=OUT_SEND_TRIES).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+    let result_tries = (1..=RESULT_SEND_TRIES).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
     let script = format!(
         r#"set -u
 # mf-200p: the GitHub box. Its TLS goes through wicket, whose CA its node gives it.
@@ -1791,23 +1807,34 @@ fi
 c=$?
 # The job's $MF_OUT, if it fetched one (mf-x4dd): to mf as a home box sends its own.
 if [ -f "$MF_BOX/out.tar" ]; then
-  for i in 1 2 3; do
-    curl -sSf --max-time 60 --noproxy '*' -H 'Expect:' -T "$MF_BOX/out.tar" "$MF_FEED/out" >/dev/null && break
+  for i in {out_tries}; do
+    curl -sSf --max-time {out_max} --noproxy '*' -H 'Expect:' -T "$MF_BOX/out.tar" "$MF_FEED/out" >/dev/null && break
     echo "mf-ci: sending \$MF_OUT to mf failed" >&2
-    sleep "$i"
-    MF_FEED=$(bash "$MF_BOX/.mf-feed" || echo "$MF_FEED")
+    if [ "$i" != "{out_last}" ]; then
+      sleep "$i"
+      MF_FEED=$(MF_FEED_TIMEOUT={relink_max} bash "$MF_BOX/.mf-feed" || echo "$MF_FEED")
+    fi
   done
 fi
-# Its result to mf, a few tries, a link cut under it made again.
+# Its result to mf, a few tries, a link cut under it made again, bounded and not after the last try.
 if [ -f "$MF_BOX/result.json" ]; then
-  for i in 1 2 3 4 5 6; do
-    curl -sSf --max-time 30 --noproxy '*' -H 'Expect:' -T "$MF_BOX/result.json" "$MF_FEED/result" >/dev/null && break
-    sleep "$i"
-    MF_FEED=$(bash "$MF_BOX/.mf-feed" || echo "$MF_FEED")
+  for i in {result_tries}; do
+    curl -sSf --max-time {result_max} --noproxy '*' -H 'Expect:' -T "$MF_BOX/result.json" "$MF_FEED/result" >/dev/null && break
+    if [ "$i" != "{result_last}" ]; then
+      sleep "$i"
+      MF_FEED=$(MF_FEED_TIMEOUT={relink_max} bash "$MF_BOX/.mf-feed" || echo "$MF_FEED")
+    fi
   done
 fi
 exit "$c"
-"#
+"#,
+        out_tries = out_tries,
+        out_max = OUT_SEND_LIMIT_S,
+        out_last = OUT_SEND_TRIES,
+        result_tries = result_tries,
+        result_max = RESULT_SEND_LIMIT_S,
+        result_last = RESULT_SEND_TRIES,
+        relink_max = RELINK_LIMIT_S
     );
     std::fs::write(dir.join("run.sh"), script)?;
     Ok(())

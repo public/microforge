@@ -3,8 +3,10 @@
 //! sends it to mf's feed, where mf reads it as it reads a home box's.
 //!
 //! All of it is data from the job's own code, which can upload what it likes in its own run, this
-//! artifact's name included. That is no more than writing into its own `$MF_OUT`. Nothing here
-//! touches the verdict, and whatever goes wrong is a line in the job's log.
+//! artifact's name included. That is no more than writing into its own `$MF_OUT`. Fetching and
+//! unpacking never changes the verdict; a good tar is read before judging as a home job's is (its
+//! JUnit report can feed quarantine on main, mf-v7q1), and whatever goes wrong is a line in the
+//! job's log.
 
 use super::*;
 use std::fs::File;
@@ -18,8 +20,11 @@ pub const ENTRY: &str = "mf-out.tar";
 pub const BOX_TAR: &str = "out.tar";
 /// The most the box spends on fetching it.
 pub const FETCH_LIMIT: Duration = Duration::from_secs(3 * 60);
-/// What the box keeps of its own time after fetching, to send the tar and its result.
-pub const AFTER_FETCH: Duration = Duration::from_secs(5 * 60);
+/// What the box keeps of its own time after fetching, to send the tar and its result (mf-uz8b):
+/// run.sh sends out.tar first (3 tries of up to 60s, 2 relinks of at most 5s, sleeps 1+2) then
+/// result.json (6 tries of up to 30s, 5 relinks of at most 5s, sleeps 1..5): 413s worst case,
+/// under 8 minutes.
+pub const AFTER_FETCH: Duration = Duration::from_secs(8 * 60);
 /// The most central directory headers a zip may hold: ours has one. Counted before the zip is
 /// parsed, as parsing keeps every entry in memory.
 const HEADERS_MAX: usize = 1000;
@@ -59,18 +64,34 @@ fn dropped(why: &str) -> OutSaid {
     OutSaid::Dropped(why.chars().take(500).collect())
 }
 
-/// `f`, asked once more after `pause` if it fails.
-fn twice<T>(pause: Duration, f: impl Fn() -> Result<T>) -> Result<T> {
-    f().or_else(|_| {
-        std::thread::sleep(pause);
-        f()
-    })
+/// `f`, asked once more after `pause` if it fails, within `deadline`: each call gets only the
+/// time that is left, and no retry is made (or slept for) once the deadline would pass.
+fn twice<T>(deadline: Instant, pause: Duration, f: impl Fn(Duration) -> Result<T>) -> Result<T> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        bail!("it took too long");
+    }
+    match f(left) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left <= pause {
+                return Err(e);
+            }
+            std::thread::sleep(pause);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("it took too long");
+            }
+            f(left)
+        }
+    }
 }
 
 fn fetch_into(gh: &dyn Github, id: u64, dir: &Path, deadline: Instant, pause: Duration) -> Result<Option<u64>> {
-    let attempt = twice(pause, || gh.run(id)).context("asking for the run")?.run_attempt;
+    let attempt = twice(deadline, pause, |limit| gh.run(id, limit)).context("asking for the run")?.run_attempt;
     let name = format!("{ARTIFACT}-{attempt}");
-    let listed = twice(pause, || gh.artifacts(id, &name)).context("listing its artifacts")?;
+    let listed = twice(deadline, pause, |limit| gh.artifacts(id, &name, limit)).context("listing its artifacts")?;
     let Some(artifact) = pick(&listed, id, &name)? else { return Ok(None) };
     let cap = crate::ci_spawn::OUT_TAR_MAX;
     let zip = dir.join("out.zip");
@@ -189,6 +210,9 @@ pub(super) fn keep(log: &Path, tar: &Path, said: Option<OutSaid>) {
     let kept = match said {
         Some(OutSaid::Dropped(why)) => Ok(OutKept::Dropped(why.chars().take(500).collect())),
         _ if tar.with_extension("toobig").exists() => Ok(OutKept::Dropped(too_big())),
+        // The wrapper's pack step runs even when checkout failed and leaves an empty out.tar:
+        // only a box that itself said Got(0) makes that no output, not a malformed tar (mf-uz8b).
+        Some(OutSaid::Got(0)) if tar.metadata().is_ok_and(|m| m.len() == 0) => Ok(OutKept::Empty),
         _ if tar.exists() && !plain_tar(tar) => Ok(OutKept::Dropped("it is not a plain tar".into())),
         _ if tar.exists() => unpack_out(tar, &tar.with_extension("unpacked"), &out_dir(log)),
         Some(OutSaid::Got(_)) => Ok(OutKept::Dropped("its GitHub box fetched it, but it never reached mf".into())),

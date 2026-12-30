@@ -518,7 +518,7 @@ rm -f "$dir/.payload.tar"
 # send its log or status). .mf-feed prints the feed's URL from a fresh connect, for what's sent
 # after the job (its log, $MF_OUT, what it publishes, its status).
 cat > "$dir/.mf-feed" <<FEED
-out=\$(curl -sS --max-time 60 --noproxy '*' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' --data '$ask' '$gw' 2>/dev/null) || exit 1
+out=\$(curl -sS --max-time \${MF_FEED_TIMEOUT:-60} --noproxy '*' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' --data '$ask' '$gw' 2>/dev/null) || exit 1
 a=\$(printf '%s' "\$out" | grep -Eo '[A-Za-z0-9.-]+\.wicket\.internal:[0-9]+|127\.0\.0\.1:[0-9]+' | head -1)
 [ -n "\$a" ] && echo "http://\$a/job/$secret"
 FEED
