@@ -1114,15 +1114,18 @@ git config --global credential.https://home1.local:20000.helper \
   profile's `.fingerprint/` mark a target too). So a job names its units. **The contract, for any
   repo's job:** after its cargo builds, with the same cargo arguments (features, `--workspace`,
   `--release`, `--target`: another argument is another hash), it runs `"$MF_UNITS_SH"`, a script mf
-  puts in every job box (`/workspace/.mf-units.sh`; a no-op where nothing publishes). Each argument
-  is one cargo command line without `cargo`, run again with `--offline --locked
-  --message-format=json` (quick when all is fresh): `"$MF_UNITS_SH" 'build --release' 'test
-  --no-run --workspace'`; no arguments is `clippy --all-targets`, `build`, `test --no-run`; `cargo
-  build --message-format=json | "$MF_UNITS_SH" -` takes JSON the job already made. It writes
+  puts in every job box (`/workspace/.mf-units.sh`; executable, and a no-op where nothing publishes).
+  Each argument is one cargo command line without `cargo`, run again with `--offline --locked
+  --message-format=json` unless the line already has them (quick when all is fresh): `"$MF_UNITS_SH"
+  'build --release' 'test --no-run --workspace'`; no arguments is `clippy --all-targets`, `build`,
+  `test --no-run`; `cargo build --message-format=json | "$MF_UNITS_SH" -` takes JSON the job already
+  made. When it fails, its `no unit list` line gives the first line of cargo's error. It writes
   `$MF_BOX/.mf-units`: one 16-hex unit hash per line, sorted and unique, added to by a later call;
   it never fails the job. The prune then keeps those units and what the job wrote, drops the rest,
   with or without atime. With no list (and no atime) units stay while the base is within its
-  **cap**, and above it the base is published clean (only what this job wrote). The cap is per warm
+  **cap**, and above it the base is published clean (only what this job wrote); the prune's line
+  says no units list was written and that a job writes one by running `"$MF_UNITS_SH"` after its
+  cargo builds. The cap is per warm
   key: twice the size of the key's first clean build (a publish that started on no base, so a new key
   or `mf-ci/vN` bump, measured before pruning; at least 512 MiB), 4 GiB until one was seen, so one
   honest build over 4 GiB doesn't turn its cache off. The log says `warm: pruned ...: dropped N MiB

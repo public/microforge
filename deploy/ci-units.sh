@@ -20,7 +20,8 @@
 # Usage:
 #   "$MF_UNITS_SH" 'build --release' 'test --no-run --workspace'   each argument: one cargo
 #                                       command line (without `cargo`), run with --offline --locked
-#                                       --message-format=json (quick when everything is fresh)
+#                                       --message-format=json unless the line already has them
+#                                       (quick when everything is fresh)
 #   "$MF_UNITS_SH"                      no arguments: clippy --all-targets, build, test --no-run
 #   cargo build --message-format=json | "$MF_UNITS_SH" -   hashes from JSON already produced (stdin)
 # Only for a job box (MF_BOX set).
@@ -28,7 +29,8 @@
 list="$MF_BOX/.mf-units"
 tmp="$list.tmp.$$"
 out="$list.json.$$"
-trap 'rm -f "$tmp" "$out"' EXIT
+err="$list.err.$$"
+trap 'rm -f "$tmp" "$out" "$err"' EXIT
 : > "$tmp"
 # fail WHY: no list at all (an earlier one removed too): a list from a failed or partial build would
 # have the prune drop units the build reused. The list is written whole or not at all.
@@ -44,8 +46,22 @@ if [ "${1:-}" = "-" ]; then
 else
   [ $# -gt 0 ] || set -- "clippy --all-targets" "build" "test --no-run"
   for c in "$@"; do
+    # Put the script's own flags before a `--` separator (arguments after -- go to the test binary
+    # or clippy), and accept --offline/--locked only from words before --: cargo refuses a flag
+    # given twice (mf-7q9n).
+    before=$c
+    after=
+    case " $c " in
+      *" -- "*) before=${c%% -- *}; after=" -- ${c#* -- }" ;;
+    esac
+    extra=
+    case " $before " in *" --offline "*) ;; *) extra="$extra --offline" ;; esac
+    case " $before " in *" --locked "*) ;; *) extra="$extra --locked" ;; esac
     # shellcheck disable=SC2086
-    cargo $c --offline --locked --message-format=json > "$out" 2>/dev/null || fail "cargo $c failed"
+    if ! CARGO_TERM_COLOR=never cargo $before $extra --message-format=json $after > "$out" 2> "$err"; then
+      why=$(grep -m1 '^error' "$err" 2>/dev/null | tr -d '\r' || tail -n 1 "$err" 2>/dev/null | tr -d '\r')
+      fail "cargo $c failed${why:+: $why}"
+    fi
     add "cargo $c"
   done
 fi

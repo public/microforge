@@ -25,6 +25,7 @@
 
 use crate::ci_spawn::{BOX_DIR, Warm};
 use anyhow::Result;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// The file in a job box's directory that holds its prune script, for its bootstrap.
@@ -79,11 +80,15 @@ const FUNCTION: &str = r#"mf_prune() {
   size=$(du -sk "$t" 2>/dev/null | cut -f1); size=${size:-0}
   find_used="-newer $m -o -anewer $m"
   l="${m%/*}/@UNITS@"
+  nohow=""
   if [ -s "$l" ]; then mode=listed; note="kept the $(wc -l < "$l") unit hash(es) cargo named for this build, whether reads are recorded or not"
-  elif [ ! -e "$m" ]; then mode=none; note="stale units kept: no job start marker, so what this job wrote can't be told"
-  elif [ "$tracked" = yes ]; then mode=reads
-  elif [ "$size" -le "$cap" ]; then mode=none; note="stale units kept: reads aren't recorded here, and the base is $((size / 1024)) MiB, within the $((cap / 1024)) MiB cap"
-  else mode=clean; find_used="-newer $m"; note="reads aren't recorded here and the base was $((size / 1024)) MiB, over the $((cap / 1024)) MiB cap: published clean, only what this job wrote kept"; fi
+  else
+    nohow='; no units list was written: run "$MF_UNITS_SH" after the job'"'"'s cargo builds to write one'
+    if [ ! -e "$m" ]; then mode=none; note="stale units kept: no job start marker, so what this job wrote can't be told"
+    elif [ "$tracked" = yes ]; then mode=reads
+    elif [ "$size" -le "$cap" ]; then mode=none; note="stale units kept: reads aren't recorded here, and the base is $((size / 1024)) MiB, within the $((cap / 1024)) MiB cap"
+    else mode=clean; find_used="-newer $m"; note="reads aren't recorded here and the base was $((size / 1024)) MiB, over the $((cap / 1024)) MiB cap: published clean, only what this job wrote kept"; fi
+  fi
   for prof in "$t"/*/ "$t"/*/*/; do
     prof=${prof%/}
     [ -d "$prof/.fingerprint" ] && [ -d "$prof/deps" ] || continue
@@ -111,7 +116,7 @@ const FUNCTION: &str = r#"mf_prune() {
   done
   [ "$units" -eq 0 ] || what="$what $units stale unit(s)"
   after=$(du -sk "$t" 2>/dev/null | cut -f1); after=${after:-0}
-  echo "microforge: warm: pruned $t before it is published: dropped $((freed / 1024)) MiB (${freed} KiB;${what:- nothing}${note:+; $note}); base $((size / 1024)) MiB before, $((after / 1024)) MiB after"
+  echo "microforge: warm: pruned $t before it is published: dropped $((freed / 1024)) MiB (${freed} KiB;${what:- nothing}${note:+; $note}${nohow}); base $((size / 1024)) MiB before, $((after / 1024)) MiB after"
   copy=
   [ "$bps" -le 0 ] || copy="; copy ~$((after * 1024 / bps)) s at $((bps / 1000000)) MB/s"
   echo "microforge: warm: base $t: ${after} KiB (key ${key:-none}; built ${size} KiB; cap ${cap} KiB${copy})"
@@ -172,7 +177,12 @@ pub fn write(boxdir: &Path, warm: &[Warm], cap: impl Fn(&str) -> Option<u64>, co
         std::fs::write(boxdir.join(FILE), script_for_targets(&targets))?;
     }
     let units = if targets.is_empty() { "#!/bin/sh\n# no publishing warm directory in this box: nothing to list\nexit 0\n" } else { UNITS_SH };
-    std::fs::write(boxdir.join(UNITS_SH_FILE), units)?;
+    // Jobs run it as "$MF_UNITS_SH" (the manual's contract), so it must be executable both as
+    // written here and after tar carries the box directory into the box. The prune script beside
+    // it is sourced, not executed.
+    let path = boxdir.join(UNITS_SH_FILE);
+    std::fs::write(&path, units)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 

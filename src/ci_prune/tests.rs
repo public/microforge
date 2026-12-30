@@ -673,19 +673,27 @@ fn the_cap_is_bounded_by_what_copies_within_the_budget() {
     assert_eq!(cap_for(root, "s"), cap_for(root, "k").map(|c| c.min(2 << 20)));
 }
 
-/// Runs deploy/ci-units.sh in a box dir with a fake `cargo` that prints `json` and exits `code`.
+/// Runs deploy/ci-units.sh in a box dir with a fake `cargo` that prints `json`, writes `err` to
+/// stderr and exits `code`. Like cargo, it refuses --locked or --offline given twice.
 fn units_sh(d: &Path, json: &str, code: i32, args: &[&str], stdin: Option<&str>) -> (String, Option<String>) {
+    units_sh_err(d, json, code, "", args, stdin)
+}
+
+fn units_sh_err(d: &Path, json: &str, code: i32, err: &str, args: &[&str], stdin: Option<&str>) -> (String, Option<String>) {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let bin = d.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
-    std::fs::write(&cargo, format!("#!/bin/sh\ncat <<'EOF'\n{json}\nEOF\nexit {code}\n")).unwrap();
+    let script = format!(
+        "#!/bin/sh\nlocked=0; offline=0; sep=0\nfor a in \"$@\"; do\n  if [ \"$a\" = -- ]; then sep=1; continue; fi\n  if [ \"$sep\" = 1 ]; then\n    [ \"$a\" != --message-format=json ] || {{ echo \"error: --message-format=json was passed after --\" >&2; exit 101; }}\n    continue\n  fi\n  [ \"$a\" != --locked ] || locked=$((locked+1))\n  [ \"$a\" != --offline ] || offline=$((offline+1))\ndone\nif [ \"$locked\" -gt 1 ]; then echo \"error: the argument '--locked' cannot be used multiple times\" >&2; exit 101; fi\nif [ \"$offline\" -gt 1 ]; then echo \"error: the argument '--offline' cannot be used multiple times\" >&2; exit 101; fi\ncat <<'EOF'\n{json}\nEOF\nesc=\n[ \"${{CARGO_TERM_COLOR:-}}\" = never ] || esc=$(printf '\\033[1;31m')\n[ -z \"${{FAKE_CARGO_ERR:-}}\" ] || printf '%s%s\\n' \"$esc\" \"$FAKE_CARGO_ERR\" >&2\nexit {code}\n"
+    );
+    std::fs::write(&cargo, script).unwrap();
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
     let boxd = d.join("box");
     std::fs::create_dir_all(&boxd).unwrap();
     let mut c = Command::new("sh");
-    c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/ci-units.sh")).args(args).env("MF_BOX", &boxd).env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/ci-units.sh")).args(args).env("MF_BOX", &boxd).env("FAKE_CARGO_ERR", err).env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(stdin.unwrap_or("").as_bytes()).unwrap();
@@ -721,6 +729,65 @@ fn the_units_script_lists_a_successful_build_and_nothing_from_a_failed_or_partia
     // A second command that fails after a first that worked leaves nothing.
     let (_, list) = units_sh(d.path(), partial, 0, &["build", "test --no-run"], None);
     assert_eq!(list, None);
+}
+
+#[test]
+fn the_units_script_is_executable_in_a_packed_job_box_and_works_when_run_as_the_manual_says() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let stage = d.path().join("stage");
+    std::fs::create_dir_all(&stage).unwrap();
+    let w = Warm { path: "/workspace/target".into(), key: "k".into(), publish: true };
+    write(&stage, &[w], |_| None, 100_000_000).unwrap();
+    assert_eq!(std::fs::metadata(stage.join(UNITS_SH_FILE)).unwrap().permissions().mode() & 0o777, 0o755, "real units script is executable");
+    let stub = d.path().join("stub");
+    std::fs::create_dir_all(&stub).unwrap();
+    write(&stub, &[], |_| None, 100_000_000).unwrap();
+    assert_eq!(std::fs::metadata(stub.join(UNITS_SH_FILE)).unwrap().permissions().mode() & 0o777, 0o755, "stub units script is executable");
+    // Pack and unpack as the job box's payload does: a job runs "$MF_UNITS_SH" from the unpacked dir.
+    let got = d.path().join("unpacked");
+    std::fs::create_dir_all(&got).unwrap();
+    let mut tar = Command::new("tar").arg("-xf").arg("-").arg("-C").arg(&got).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::copy(&mut crate::ci_spawn::pack_stream(&stage).unwrap(), tar.stdin.as_mut().unwrap()).unwrap();
+    drop(tar.stdin.take());
+    assert!(tar.wait().unwrap().success());
+    assert_eq!(std::fs::metadata(got.join(UNITS_SH_FILE)).unwrap().permissions().mode() & 0o777, 0o755, "tar keeps the execute bit");
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, format!("#!/bin/sh\ncat <<'EOF'\n{OK_JSON}\nEOF\nexit 0\n")).unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(got.join(UNITS_SH_FILE)).arg("build").env("MF_BOX", &got).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+    assert!(out.status.success(), "run directly as \"$MF_UNITS_SH\": {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(got.join(".mf-units")).ok().as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn the_units_script_accepts_the_callers_locked_and_reports_cargos_first_error_line() {
+    let d = tempfile::tempdir().unwrap();
+    let (said, list) = units_sh(d.path(), OK_JSON, 0, &["build --locked"], None);
+    assert_eq!(list.as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "caller's --locked is not added twice: {said}");
+    let (said, list) = units_sh(d.path(), OK_JSON, 0, &["build --offline --locked"], None);
+    assert_eq!(list.as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "caller's flags are not added twice: {said}");
+    let first = "error: could not find `Cargo.toml` in `/x` or any parent directory";
+    let noisy = format!("   Compiling x v0.1.0 (/w/x)\nwarning: unused variable: `y`\n{first}\nsecond line");
+    let (said, list) = units_sh_err(d.path(), OK_JSON, 101, &noisy, &["build"], None);
+    assert_eq!(list, None, "{said}");
+    assert!(said.contains(&format!("no unit list: cargo build failed: {first}")), "{said}");
+    assert!(!said.contains("Compiling") && !said.contains("second line"), "the first error line, not progress: {said}");
+    // The flags go before --, and a --locked after -- belongs to the test binary, not cargo.
+    let (said, list) = units_sh(d.path(), OK_JSON, 0, &["clippy --all-targets -- -D warnings"], None);
+    assert_eq!(list.as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "clippy args after -- stay after the script's flags: {said}");
+    let (said, list) = units_sh(d.path(), OK_JSON, 0, &["test --no-run -- --locked"], None);
+    assert_eq!(list.as_deref(), Some("0123456789abcdef\nfedcba9876543210\n"), "--locked after -- does not count as cargo's: {said}");
+}
+
+#[test]
+fn the_prune_fallback_line_says_no_units_list_was_written_and_how_to_write_one() {
+    let d = tempfile::tempdir().unwrap();
+    fixture(d.path());
+    let said = run_with(d.path(), "no", &[]);
+    assert!(said.contains("no units list was written") && said.contains("\"$MF_UNITS_SH\" after the job's cargo builds"), "{said}");
 }
 
 #[test]
