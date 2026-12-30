@@ -1149,7 +1149,7 @@ fn take_when_green(forge: &Forge, repo: &str, git_ref: &str, sha: &str) -> Resul
         )
         .optional()?;
     #[cfg(test)]
-    tests::between_taking_a_when_green_request();
+    tests::between_read_and_write();
     if w.is_some() {
         tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", rusqlite::params![repo, git_ref, sha])?;
         clear_when_green_unreadable(&tx, repo, git_ref)?;
@@ -3522,8 +3522,11 @@ fn append_review_head(forge: &Forge, entry_id: i64, old_head: Option<&str>, head
     }
     let res = (|| -> Result<()> {
         let c = db(forge)?;
-        let tx = c.unchecked_transaction()?;
+        // Reads, then writes (mf-xhe0).
+        let tx = crate::store::write_tx(&c)?;
         let had: i64 = tx.query_row("SELECT COUNT(*) FROM queue_review_seen WHERE entry = ?1", [entry_id], |r| r.get(0))?;
+        #[cfg(test)]
+        tests::between_read_and_write();
         if had == 0 && let Some(o) = old_head && o != head {
             tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, -1, 0)", rusqlite::params![entry_id, o])?;
         }

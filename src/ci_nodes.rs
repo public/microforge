@@ -41,10 +41,13 @@ fn times(text: &str) -> Vec<i64> {
 /// a canary clears it: an hour without a failure doesn't by itself say the node is well.
 pub fn record_failure(root: &Path, node: &str, at: i64) -> Result<()> {
     let c = crate::store::open(root)?;
-    let tx = c.unchecked_transaction()?;
+    // Reads, then writes (mf-xhe0).
+    let tx = crate::store::write_tx(&c)?;
     let old: Option<(String, Option<i64>)> = tx
         .query_row("SELECT failures, suspect_since FROM node_health WHERE node = ?1", [node], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
+    #[cfg(test)]
+    tests::between_read_and_write();
     let (mut list, mut since) = old.map_or((vec![], None), |(f, s)| (times(&f), s));
     list.push(at);
     list.retain(|t| *t >= at - WINDOW);
@@ -163,6 +166,35 @@ mod tests {
 
     fn at(s: &str) -> i64 {
         chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp()
+    }
+
+    type Between = Box<dyn FnOnce()>;
+    thread_local! {
+        static BETWEEN: std::cell::RefCell<Option<Between>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn between_read_and_write() {
+        if let Some(run) = BETWEEN.take() {
+            run();
+        }
+    }
+
+    #[test]
+    fn a_write_by_another_connection_cant_come_between_counting_a_failures_read_and_write() {
+        // mf-xhe0: in a deferred transaction that write succeeded, and the failure was then
+        // refused at once with "database is locked", so it went uncounted.
+        let f = crate::testfx::fx();
+        let root = f.forge.root.dir.clone();
+        let other = crate::store::open(&root).unwrap();
+        // No waiting for the lock: it is held by this very thread.
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let wrote = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = wrote.clone();
+        BETWEEN.set(Some(Box::new(move || {
+            seen.set(Some(crate::store::identity_set(&other, "alex", crate::wake::WICKET, "spiffe://t/z/a/a/alex").is_ok()));
+        })));
+        record_failure(&root, "n2", at("2026-12-09T01:12:00Z")).unwrap();
+        assert_eq!(wrote.get(), Some(false), "the other connection's write waits for the count");
     }
 
     #[test]

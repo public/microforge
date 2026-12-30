@@ -6175,17 +6175,17 @@ type Between = Box<dyn FnOnce()>;
 
 thread_local! {
     /// Run once by this thread's `take_when_green`, after its read and before its write.
-    static BETWEEN_TAKE: std::cell::RefCell<Option<Between>> = const { std::cell::RefCell::new(None) };
+    static BETWEEN: std::cell::RefCell<Option<Between>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn between_taking_a_when_green_request() {
-    if let Some(run) = BETWEEN_TAKE.take() {
+pub(super) fn between_read_and_write() {
+    if let Some(run) = BETWEEN.take() {
         run();
     }
 }
 
 #[test]
-fn a_write_by_another_connection_cant_come_between_taking_a_when_green_requests_read_and_write() {
+fn a_write_by_another_connection_cant_come_between_read_and_writes_read_and_write() {
     // mf-xhe0: in a deferred transaction that write succeeded, and the request's delete was then
     // refused at once with "database is locked", as the ci-evidence thread's writes did.
     let f = fx();
@@ -6196,12 +6196,30 @@ fn a_write_by_another_connection_cant_come_between_taking_a_when_green_requests_
     other.busy_timeout(Duration::ZERO).unwrap();
     let wrote = std::rc::Rc::new(std::cell::Cell::new(None));
     let seen = wrote.clone();
-    BETWEEN_TAKE.set(Some(Box::new(move || {
+    BETWEEN.set(Some(Box::new(move || {
         seen.set(Some(crate::store::identity_set(&other, "alex", crate::wake::WICKET, "spiffe://t/z/a/a/alex").is_ok()));
     })));
     let taken = take_when_green(&f.forge, "r", "refs/heads/agent/wg", &sha).unwrap();
     assert!(taken.is_some(), "the request was taken");
     assert_eq!(wrote.get(), Some(false), "the other connection's write waits for the take");
+}
+
+#[test]
+fn a_write_by_another_connection_cant_come_between_appending_a_review_heads_read_and_write() {
+    // mf-xhe0: in a deferred transaction that write succeeded, and the head's insert was then
+    // refused at once with "database is locked", so the mark was lost.
+    let f = fx();
+    let other = crate::store::open(&f.forge.root.dir).unwrap();
+    // No waiting for the lock: it is held by this very thread.
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let wrote = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = wrote.clone();
+    BETWEEN.set(Some(Box::new(move || {
+        seen.set(Some(crate::store::identity_set(&other, "alex", crate::wake::WICKET, "spiffe://t/z/a/a/alex").is_ok()));
+    })));
+    append_review_head(&f.forge, 1, Some("old"), "new");
+    assert_eq!(review_heads(&f.forge, 1).unwrap(), [("old".to_string(), -1), ("new".to_string(), 0)], "both heads are recorded");
+    assert_eq!(wrote.get(), Some(false), "the other connection's write waits for the append");
 }
 
 #[test]
