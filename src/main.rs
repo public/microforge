@@ -1746,8 +1746,6 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 eprintln!("mf serve: mirroring {} repo(s) to {} external remote(s)", mirrors.iter().map(|m| m.repo.as_str()).collect::<std::collections::BTreeSet<_>>().len(), mirrors.len());
                 mirror::spawn(root.clone(), mirrors);
             }
-            // Main to GitHub where main's .mf/github.toml says push_main (mf-eh3u.5).
-            ci_github::push_main::spawn(root.clone());
             if let Some(m) = maintenance::at_serve_start(&root)? {
                 eprintln!("mf serve: gc'ing repos every {}h, pruning objects unreachable since {}", m.every_hours, m.prune_expire());
                 maintenance::spawn(root.clone(), m);
@@ -1782,6 +1780,15 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 }
                 None => eprintln!("mf serve: no [retention]: nothing is expired, so logs and packages grow"),
             }
+            let _reviewers = match auto_review::start(forge.clone()) {
+                Ok(reviewers) => reviewers,
+                Err(e) => {
+                    eprintln!("mf serve: could not start the automatic reviewer; serving without it: {e:#}");
+                    None
+                }
+            };
+            // Main-to-GitHub jobs also read box endings, so start after the reviewer consumer.
+            ci_github::push_main::spawn(forge.root.clone());
             ci_workers::spawn_worker(forge.clone(), ci.jobs);
             crate::ci_evidence::spawn_backfill(forge.clone());
             ci::spawn_scheduler(forge.clone());

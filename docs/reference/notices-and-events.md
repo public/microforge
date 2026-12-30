@@ -90,6 +90,23 @@ message as the request's notes; a draft branch (`mf review draft <branch>`) opts
 `mf review request` or a new head. `mf review request -m` on a head already requested only updates
 its notes, with no second notice.
 
+### Automatic reviewers
+
+Off by default. For a forge running CI through a wicket gateway, `auto_reviewer_count` in main's
+`.mf/config.toml` sets the number of automatic reviewers that may run at once in that repo. If no
+repo has a positive count when `mf serve` starts, enabling the first one takes a server restart.
+A repo also needs a `reviewers` list and a valid wicket manifest at `.mf/reviewer.yaml` on main.
+The verdict is recorded under the first reviewer name, with the wicket run named in the report.
+
+A developer's review request and a green head are both required, in either order. Use
+`mf review request --own-reviewer` if you already have a reviewer. Kept-home branches and changes
+matching main's `auto_reviewer_page_globs` do not start one. `mf queue` shows when a request is
+waiting for a place and why. Lack of room does not use an attempt; after two attempts without a
+verdict, ask for a review another way.
+
+Branch code can try to talk the reviewer into approving it. The reviewer has no forge credential,
+can give a verdict only for the pinned head, and cannot substitute for a passkey on protected files.
+
 ## Watching branch events
 
 `mf watch` tails one Server-Sent Events connection for a repo: `GET /api/watch?repo=<repo>`

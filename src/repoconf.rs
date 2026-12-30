@@ -132,7 +132,11 @@ impl Default for MergeQueueSettings {
 impl RepoConfig {
     /// `main`'s `.mf/config.toml`, or the defaults when main or the file is absent.
     pub fn load(repo: &Path) -> Result<RepoConfig> {
-        match git::read_blob(repo, &format!("{}:{PATH}", crate::base::MAIN))? {
+        Self::load_at(repo, crate::base::MAIN)
+    }
+
+    pub(crate) fn load_at(repo: &Path, main: &str) -> Result<RepoConfig> {
+        match git::read_blob(repo, &format!("{main}:{PATH}"))? {
             None => Ok(RepoConfig::default()),
             Some(s) => Self::parse(&s),
         }

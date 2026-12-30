@@ -369,6 +369,17 @@ fn try_issue_raw(root: &Root, repo: &str, id: &str) -> std::result::Result<Optio
     Ok(Some(parse_json_answer(&format!("GET {path}"), &text)?))
 }
 
+/// Best-effort issue text for an automatic review. Use the same read path as the forge's
+/// other Beads integrations, and never surface the unreadable answer as task text or a log.
+pub(crate) fn reviewer_context(root: &Root, repo: &str, git_ref: &str) -> Option<String> {
+    let id = crate::base::issue_of(git_ref)?;
+    let issue = try_issue_raw(root, repo, &id).ok().flatten()?;
+    let mut fields = ["title", "description", "acceptance_criteria", "design", "notes"].into_iter()
+        .filter_map(|key| issue[key].as_str()).filter(|text| !text.is_empty()).peekable();
+    fields.peek()?;
+    Some(fields.flat_map(|field| field.chars().chain("\n\n".chars())).take(12_000).collect())
+}
+
 fn comment_raw(root: &Root, repo: &str, issue: &str, text: &str) -> std::result::Result<(), BdError> {
     let path = format!("/v0/beads/issues/{issue}/comments");
     let (status, body) = send_raw(root, repo, "POST", &path, Some(serde_json::json!({ "author": AUTHOR, "text": text })))?;

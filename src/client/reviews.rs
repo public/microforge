@@ -233,6 +233,10 @@ impl Client {
                 s.push_str("\n\n");
                 s.push_str(c.trim_end());
             }
+            if let Some(comment) = v["auto_review_comment"].as_str() {
+                s.push_str("\n\nAutomatic review comment (not a verdict):\n");
+                s.push_str(comment.trim_end());
+            }
             s.push_str(&threads);
             s.push_str(&archived);
             s

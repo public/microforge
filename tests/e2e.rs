@@ -240,6 +240,105 @@ fn token(root: &Path, user: &str, role: &str) -> String {
 }
 
 #[test]
+fn automatic_reviewer_is_off_until_restart_and_adopts_the_exact_child() {
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    let fake = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}/mcp", fake.server_addr());
+    let called = Arc::new(WaitVec::<String>::default());
+    let child = Arc::new(Mutex::new(None::<Value>));
+    let inbox = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+    let principal = "spiffe://wicket.test/t/t0/z/mf-review/a/reviewer";
+    let run = "run_01mb3pyew73935kfqbrx3g3ytt";
+    let delegation = "d-01mb3pyew73935kfqbrx3g3ytd";
+    let (calls, box_, messages) = (called.clone(), child.clone(), inbox.clone());
+    std::thread::spawn(move || {
+        for mut req in fake.incoming_requests() {
+            let rpc: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            let tool = rpc["params"]["name"].as_str().unwrap_or("");
+            let args = &rpc["params"]["arguments"];
+            let answer = match tool {
+                "await_message" => messages.lock().unwrap().pop_front().unwrap_or_else(|| "no message".into()),
+                "expose" => "offered".into(),
+                "spawn" if args["kind"] == "agent" => {
+                    *box_.lock().unwrap() = Some(json!({"name":args["name"],"meta":args["meta"],"run":run,"kind":"agent","state":"running"}));
+                    json!({"principal":principal,"run":run,"delegation":delegation}).to_string()
+                }
+                "children" => json!({"children":box_.lock().unwrap().iter().collect::<Vec<_>>()}).to_string(),
+                "delegations" => json!({"delegations":box_.lock().unwrap().iter().map(|b| json!({"name":b["name"],"principal":principal,"run":run,"delegation":delegation,"state":"working"})).collect::<Vec<_>>()}).to_string(),
+                "stop_child" => "stopped".into(),
+                _ => "unused".into(),
+            };
+            calls.push(tool.to_owned()); // Never retain spawn arguments (the task contains a credential).
+            let body = json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"content":[{"type":"text","text":answer}]}});
+            let _ = req.respond(tiny_http::Response::from_string(body.to_string()));
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let work = tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let port = free_port();
+    let ci = format!("sandbox = 'spawn'\nmemory = '1g'\ncpus = 1\n[spawn]\ngateway = '{gateway}'\nfeed_port = {port}\nstart_timeout_s = 30\n");
+    let start = || start_serving_how(&root, &ci, "", false, "127.0.0.1:0", &|cmd| { cmd.env("MF_TEST_LOCK_STALE_MS", "600"); });
+    let off = start();
+    let owner = token(&root, "owner", "owner");
+    ok(&mf(&off, &owner, &["repo", "create", "r"]));
+    let bare = root.join("repos/r.git");
+    ok(&git(&work, &["init", "-q", "-b", "main"]));
+    std::fs::create_dir(work.join(".mf")).unwrap();
+    std::fs::write(work.join(".mf/config.toml"), "auto_reviewer_count = 1\nreviewers = ['reviewer']\n").unwrap();
+    std::fs::write(work.join(".mf/reviewer.yaml"), "zone: {limits: {timeout: 5m}}\nagent: {harness: acp}\n").unwrap();
+    ok(&git(&work, &["add", "."]));
+    ok(&git(&work, &["commit", "-qm", "set up review"]));
+    ok(&git(&work, &["checkout", "-qb", "agent/mf-1-review"]));
+    std::fs::write(work.join("change.txt"), "review this\n").unwrap();
+    ok(&git(&work, &["add", "change.txt"]));
+    ok(&git(&work, &["commit", "-qm", "change"]));
+    let head = ok(&git(&work, &["rev-parse", "HEAD"])).trim().to_owned();
+    let git_ref = "refs/heads/agent/mf-1-review";
+    ok(&git(&bare, &["fetch", "-q", work.to_str().unwrap(), "main:refs/heads/main", "agent/mf-1-review:refs/heads/agent/mf-1-review"]));
+    let note = json!({"status":"pass","run":1,"sha":head,"ref":git_ref,"started":"2026-12-01T00:00:00Z","log":"test","jobs":[]}).to_string();
+    ok(&git(&bare, &["notes", "--ref=ci", "add", "-m", &note, &head]));
+    ok(&mf(&off, &owner, &["-R", "r", "review", "request", "agent/mf-1-review"]));
+    // The first server didn't install a sink or pump, even after the count changed on main.
+    assert!(!off.startup.contains("starting reviewers"));
+    assert!(!called.lock().unwrap().iter().any(|t| t == "await_message"));
+    drop(off);
+
+    let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(1)).unwrap();
+    let srv = start();
+    called.wait_until("automatic reviewer spawn", Duration::from_secs(25), |c| c.iter().any(|t| t == "spawn"));
+    let wait = |what: &str, pred: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !pred() {
+            assert!(Instant::now() < until, "never: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait("bound reviewer", &|| db.query_row("SELECT run FROM auto_review_attempts WHERE state = 'active'", [], |r| r.get::<_, String>(0)).ok().as_deref() == Some(run));
+    let exposed = called.lock().unwrap().iter().filter(|t| *t == "expose").count();
+    drop(srv);
+    let restarted = start();
+    called.wait_until("feed re-exposed after restart", Duration::from_secs(25), |c| c.iter().filter(|t| *t == "expose").count() > exposed);
+    assert!(restarted.startup.contains("starting reviewers"));
+
+    // Simulated program-parent delivery, modeled on a captured agent-parent report:
+    // envelope time and identity are gateway metadata, not claimed by the review task.
+    inbox.lock().unwrap().push_back(json!({
+        "message_id":"m-01mb3pyew73935kfqbrx3g3msg", "kind":"report", "priority":"next",
+        "from":{"agent":"reviewer","zone":"mf-review","verified_by":"wicket","relation":"your child","kind":"agent","id":principal,"run":run},
+        "body":{"delegation":delegation,"turn":1,"status":"turn_ended","report":format!("Evidence from the fixture\nVERDICT: CHANGES {head}"),"note":"child ended its turn"},
+        "sent_at":chrono::Utc::now().to_rfc3339(),
+    }).to_string());
+    wait("review completed", &|| db.query_row("SELECT state FROM auto_review_heads WHERE head = ?1", [&head], |r| r.get::<_, String>(0)).ok().as_deref() == Some("complete"));
+    assert_eq!(called.lock().unwrap().iter().filter(|t| *t == "spawn").count(), 1, "the restart adopted the same reviewer");
+    let shown = ok(&mf(&restarted, &owner, &["-R", "r", "review", "show", "agent/mf-1-review"]));
+    assert!(shown.contains("changes") && shown.contains("reviewer") && shown.contains(run), "{shown}");
+}
+
+#[test]
 fn a_test_server_never_takes_another_servers_health_for_its_own() {
     // mf-5n5: a test must fail on its own server not starting, never send its first command to
     // another test's server (which would answer 401 for a token it has never seen).

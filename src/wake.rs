@@ -149,6 +149,28 @@ pub fn tell_person(root: &crate::config::Root, user: &str, kind: &str, body: ser
     Told::Sent
 }
 
+/// The automatic reviewer's result was inconclusive or superseded. Route like a review
+/// response, including branches without a Beads issue.
+pub(crate) fn automatic_review_notice(root: &Root, repo: &str, full_ref: &str, sha: &str, note: &str, comments: Option<&str>) {
+    let Some(gateway) = gateway(root) else { return };
+    let Ok(c) = crate::store::open(&root.dir) else { return };
+    let issue = crate::base::issue_of(full_ref);
+    let mut targets: Vec<_> = route_of(root, &c, repo, full_ref, issue.as_deref()).map(|(_, to)| to).into_iter().collect();
+    // When attempts run out, also tell main watchers, but not twice to the requester's inbox.
+    if comments.is_none() && let Ok(path) = crate::base::repo(root, repo) {
+        for watcher in crate::repoconf::RepoConfig::load_or_default(&path).main_watchers {
+            if let Ok(Some(to)) = crate::store::identity(&c, &watcher, WICKET)
+                && !targets.iter().any(|t| split_target(t).0 == to)
+            {
+                targets.push(to);
+            }
+        }
+    }
+    let body = serde_json::json!({"kind":"auto_review", "repo":repo, "branch":full_ref.trim_start_matches("refs/heads/"),
+        "issue":issue, "sha":sha, "note":note, "comments":comments});
+    send_each(&gateway, "automatic review", targets.into_iter().map(|to| (to, body.clone())).collect());
+}
+
 pub fn event(root: &Root, kind: &str, repo: &str, full_ref: &str, sha: &str, fields: serde_json::Value) {
     event_with(root, kind, repo, full_ref, sha, fields, false);
 }

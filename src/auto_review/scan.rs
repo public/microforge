@@ -15,14 +15,21 @@ pub(super) fn requests(forge: &crate::forge::Forge, c: &Connection, repo_name: &
     let mut ready = Vec::new();
     for (git_ref, head) in crate::git::branches(&repo)? {
         match eligible(forge, &repo, &config, &main, &git_ref, &head) {
-            Ok(Some((request_id, since))) => ready.push((git_ref, head, request_id, since)),
+            Ok(Some((request_id, since, reason))) => ready.push((git_ref, head, request_id, since, reason)),
             Ok(None) => {},
             Err(_) => eprintln!("mf: automatic review skipped unreadable branch {repo_name:?} {git_ref:?}"),
         }
     }
     let mut added = 0;
-    for (git_ref, head, request_id, since) in ready {
-        added += usize::from(super::storage::enqueue(c, repo_name, &git_ref, &head, &request_id, since)?);
+    for (git_ref, head, request_id, since, reason) in ready {
+        if let Some(reason) = reason {
+            c.execute("INSERT OR IGNORE INTO auto_review_heads (repo,git_ref,head,request_id,since,state,reason)
+                VALUES (?1,?2,?3,?4,?5,'skipped',?6)", rusqlite::params![repo_name,git_ref,head,request_id,since,reason])?;
+        } else {
+            added += usize::from(super::storage::enqueue(c, repo_name, &git_ref, &head, &request_id, since)?);
+            c.execute("UPDATE auto_review_heads SET state = 'waiting', reason = NULL
+                WHERE repo = ?1 AND git_ref = ?2 AND head = ?3 AND state = 'skipped'", rusqlite::params![repo_name,git_ref,head])?;
+        }
     }
     Ok(added)
 }
@@ -39,11 +46,19 @@ pub(super) fn reconcile(forge: &crate::forge::Forge, c: &Connection, repo_name: 
         let rows = q.query_map([repo_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
+    let main = crate::git::resolve(&repo, crate::base::MAIN)?;
     let mut stop = Vec::new();
     for (git_ref, head, state, request_id) in heads {
-        let stale = state != "waiting" || crate::git::resolve(&repo, &git_ref)?.as_deref() != Some(head.as_str())
-            || review_ended(&repo, &git_ref, &head, &request_id)?;
-        if stale { stop.extend(super::storage::cancel_head(c, repo_name, &git_ref, &head)?); }
+        let stale = (|| -> Result<bool> {
+            Ok(state != "waiting" || crate::git::resolve(&repo, &git_ref)?.as_deref() != Some(head.as_str())
+                || review_ended(&repo, &git_ref, &head, &request_id)?
+                || main.as_ref().map(|main| crate::git::is_ancestor(&repo, &head, main)).transpose()?.unwrap_or(false))
+        })();
+        match stale {
+            Ok(true) => stop.extend(super::storage::cancel_head(c, repo_name, &git_ref, &head)?),
+            Ok(false) => {},
+            Err(_) => eprintln!("mf reviewer: {repo_name} {git_ref}: could not recheck review state"),
+        }
     }
     Ok(stop)
 }
@@ -66,14 +81,27 @@ pub(super) fn is_draft(doc: &crate::review::Doc, head: &str) -> bool {
 
 pub(super) fn carried_changes(repo: &std::path::Path, main: Option<&str>, head: &str, doc: &crate::review::Doc) -> Result<bool> {
     let current = doc.verdicts.iter().filter(|r| r.sha == head).cloned().collect();
-    Ok(crate::review::carried_verdicts(repo, head, main, current, &doc.verdicts)?
-        .iter().any(|r| r.verdict == "changes" && r.carried_from.is_some()))
+    if crate::review::carried_verdicts(repo, head, main, current, &doc.verdicts)?
+        .iter().any(|r| r.verdict == "changes" && r.carried_from.is_some())
+    {
+        return Ok(true);
+    }
+    // Carry-over treats a comparison it cannot make as "not the same patch". An unattended
+    // verdict must not: an actor's standing CHANGES that can't be compared counts as carried.
+    let mut latest = std::collections::BTreeMap::new();
+    for r in doc.verdicts.iter().filter(|r| matches!(r.verdict.as_str(), "approve" | "changes")) {
+        latest.insert(r.actor.as_str(), r);
+    }
+    let unreadable = |sha: &str| crate::git::carried_patch_id(repo, main, sha).is_none();
+    Ok(latest.values().any(|r| r.verdict == "changes" && r.sha != head
+        && !doc.verdicts.iter().any(|v| v.sha == head && v.actor == r.actor && matches!(v.verdict.as_str(), "approve" | "changes"))
+        && (unreadable(head) || unreadable(&r.sha))))
 }
 
 /// Discover an outstanding request on this exact branch and head; the request timestamp is
 /// stable across scans. A caller making a spawn still needs to recheck the live ref under its
 /// own synchronization rather than relying on this snapshot.
-fn eligible(forge: &crate::forge::Forge, repo: &std::path::Path, config: &crate::repoconf::RepoConfig, main: &str, git_ref: &str, head: &str) -> Result<Option<(String, i64)>> {
+fn eligible(forge: &crate::forge::Forge, repo: &std::path::Path, config: &crate::repoconf::RepoConfig, main: &str, git_ref: &str, head: &str) -> Result<Option<(String, i64, Option<&'static str>)>> {
     if git_ref == crate::base::MAIN || head == main { return Ok(None); }
     let Some((number, _, doc)) = crate::review::of_branch(repo, git_ref)? else { return Ok(None) };
     if doc.closed.is_some() || is_draft(&doc, head) || carried_changes(repo, Some(main), head, &doc)? { return Ok(None); }
@@ -84,9 +112,15 @@ fn eligible(forge: &crate::forge::Forge, repo: &std::path::Path, config: &crate:
     if request.verdict != "request" || request.actor == "microforge" { return Ok(None); }
     let Ok(since) = chrono::DateTime::parse_from_rfc3339(&request.at) else { return Ok(None) };
     if !matches!(forge.ci_note(repo, head).map_err(|_| anyhow::anyhow!("reviewer CI note unavailable"))?, Some(n) if n.sha == head && n.status == "pass") { return Ok(None); }
-    if super::eligibility::kept_home(repo, git_ref, main, head).is_some() { return Ok(None); }
-    if super::eligibility::page_change(repo, main, head, &config.auto_reviewer_page_globs)?.is_some() { return Ok(None); }
-    Ok(Some((format!("{number}:{}", request.at), since.timestamp())))
+    if crate::git::is_ancestor(repo, head, main)? { return Ok(None); }
+    let reason = if super::eligibility::kept_home(repo, git_ref, main, head).is_some() {
+        Some("branch kept home")
+    } else if super::eligibility::page_change(repo, main, head, &config.auto_reviewer_page_globs)?.is_some() {
+        Some("branch changes a visible page")
+    } else {
+        None
+    };
+    Ok(Some((format!("{number}:{}", request.at), since.timestamp(), reason)))
 }
 
 #[cfg(test)]
@@ -187,6 +221,33 @@ mod tests {
         let stopped = reconcile(&f.forge, &c, "r").unwrap();
         assert_eq!(stopped.len(), 1);
         assert_eq!(stopped[0].name, "draft-child");
+
+        // Asked for again: the head waits again, and one attempt is left once the first child stopped.
+        f.forge.request_review(&f.owner, "r", "agent/draft", None, None).unwrap();
+        assert_eq!(requests(&f.forge, &c, "r").unwrap(), 1);
+        let again = || super::super::storage::reserve_with_limit(&c, "r", "refs/heads/agent/draft", &head, "again", 200, 1).unwrap();
+        assert!(!again(), "not while the first child is stopping");
+        assert!(super::super::storage::confirm_stopped(&c, "draft-child", "run").unwrap());
+        assert!(again());
+    }
+
+    #[test]
+    fn a_developers_request_after_green_is_distinct_from_mfs_own() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "auto_reviewer_count = 1\nreviewers = ['reviewer']\n");
+        let branch = "agent/x";
+        let git_ref = "refs/heads/agent/x";
+        let head = f.commit(branch, Some("main"), "x.txt");
+        ci(&f, branch, &head, "pass");
+        assert!(f.forge.auto_request_review("r", git_ref, &head).unwrap());
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        super::super::storage::init(&c).unwrap();
+        assert_eq!(requests(&f.forge, &c, "r").unwrap(), 0, "CI's request alone starts no reviewer");
+        let explicit = f.forge.request_review(&f.owner, "r", branch, None, None).unwrap();
+        assert_eq!(explicit["already"], false, "a developer's request after CI must be recorded");
+        assert_eq!(requests(&f.forge, &c, "r").unwrap(), 1);
+        assert_eq!(f.forge.request_review(&f.owner, "r", branch, None, None).unwrap()["already"], true);
+        assert_eq!(requests(&f.forge, &c, "r").unwrap(), 0, "duplicate requests start nothing new");
     }
 
     #[test]
@@ -212,7 +273,7 @@ mod tests {
         assert_eq!(requests(&f.forge, &c, "r").unwrap(), 2); // existing off request and good
         let state: Vec<(String, String)> = c.prepare("SELECT git_ref, state FROM auto_review_heads ORDER BY git_ref").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!(state, vec![("refs/heads/agent/good".into(), "waiting".into()), ("refs/heads/agent/off".into(), "waiting".into()), ("refs/heads/agent/own".into(), "own_reviewer".into())]);
+        assert_eq!(state, vec![("refs/heads/agent/good".into(), "waiting".into()), ("refs/heads/agent/off".into(), "waiting".into()), ("refs/heads/agent/own".into(), "own_reviewer".into()), ("refs/heads/agent/page".into(), "skipped".into())]);
         assert_eq!(requests(&f.forge, &c, "r").unwrap(), 0);
         let mut reviewer = f.owner.clone();
         reviewer.role = crate::config::Role::Agent;

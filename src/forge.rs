@@ -2872,7 +2872,12 @@ impl Forge {
         let reviews = self.reviews(&repo, &sha)?;
         // Already requested only if no verdict came in since the last request:
         // asking again after "changes" on the same commit is a new request.
-        let already = reviews.iter().rev().find(|r| r.sha == sha).is_some_and(|r| r.verdict == "request" && (!own_reviewer || r.actor != "microforge"));
+        // A green head may already have an ordinary request from mf. If automatic reviewers
+        // are configured, preserve the developer's explicit request as its own event so the
+        // scheduler can distinguish it from that CI-generated request, in either order.
+        let explicit = own_reviewer || crate::repoconf::RepoConfig::load_or_default(&repo).auto_reviewer_count.unwrap_or(0) > 0;
+        let already = reviews.iter().rev().find(|r| r.sha == sha)
+            .is_some_and(|r| r.verdict == "request" && (!explicit || r.actor != "microforge"));
         if already {
             // On a head already requested, -m only adds the notes: no second request or notice.
             if (note.is_some() || replaces.is_some())

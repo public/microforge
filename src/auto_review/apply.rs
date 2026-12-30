@@ -18,6 +18,8 @@ pub(super) fn note(forge: &crate::forge::Forge, c: &Connection, attempt: &str, r
 fn write_note(forge: &crate::forge::Forge, p: &Publication) -> Result<PublicationOutcome> {
     let repo = forge.repo(&p.repo).map_err(|_| anyhow::anyhow!("reviewer repo unavailable"))?;
     if crate::git::resolve(&repo, &p.git_ref)?.as_deref() != Some(p.head.as_str()) { return Ok(PublicationOutcome::Superseded); }
+    let main = crate::git::resolve(&repo, crate::base::MAIN)?;
+    if let Some(main) = &main && crate::git::is_ancestor(&repo, &p.head, main)? { return Ok(PublicationOutcome::Superseded); }
     let Some((number, review_ref, doc)) = crate::review::of_branch(&repo, &p.git_ref)? else { return Ok(PublicationOutcome::Superseded) };
     let requested = doc.verdicts.iter().rev().find(|r| r.sha == p.head && r.verdict == "request")
         .is_some_and(|r| format!("{number}:{}", r.at) == p.request_id);
@@ -28,7 +30,8 @@ fn write_note(forge: &crate::forge::Forge, p: &Publication) -> Result<Publicatio
     if crate::git::resolve(&repo, crate::base::CI_NOTES)? != ci_ref { return Ok(PublicationOutcome::Retry); }
     if !matches!(ci, Some(n) if n.sha == p.head && n.status == "pass") { return Ok(PublicationOutcome::Retry); }
     let review_name = format!("{}{number}", crate::review::REVIEWS);
-    let guards = [(p.git_ref.as_str(), Some(p.head.as_str())), (crate::base::MAIN, main.as_deref()), (crate::base::CI_NOTES, ci_ref.as_deref()), (review_name.as_str(), Some(review_ref.as_str()))];
+    let guards = [(p.git_ref.as_str(), Some(p.head.as_str())), (crate::base::MAIN, main.as_deref()),
+        (crate::base::CI_NOTES, ci_ref.as_deref()), (review_name.as_str(), Some(review_ref.as_str()))];
     let mut invalid = false;
     let mut conflict = false;
     let result = crate::git::note_update_guarded(&repo, crate::base::REVIEW_NOTES, &p.head, &guards, |cur| {
@@ -61,6 +64,8 @@ pub(super) fn document(forge: &crate::forge::Forge, c: &Connection, attempt: &st
 fn repair_document(forge: &crate::forge::Forge, p: &Publication) -> Result<DocumentOutcome> {
     let repo = forge.repo(&p.repo).map_err(|_| anyhow::anyhow!("reviewer repo unavailable"))?;
     if crate::git::resolve(&repo, &p.git_ref)?.as_deref() != Some(p.head.as_str()) { return Ok(DocumentOutcome::Superseded); }
+    let main = crate::git::resolve(&repo, crate::base::MAIN)?;
+    if let Some(main) = &main && crate::git::is_ancestor(&repo, &p.head, main)? { return Ok(DocumentOutcome::Superseded); }
     let Some((number, previous, doc)) = crate::review::of_branch(&repo, &p.git_ref)? else { return Ok(DocumentOutcome::Superseded) };
     let requested = doc.verdicts.iter().rev().find(|r| r.sha == p.head && r.verdict == "request")
         .is_some_and(|r| format!("{number}:{}", r.at) == p.request_id);
@@ -75,7 +80,8 @@ fn repair_document(forge: &crate::forge::Forge, p: &Publication) -> Result<Docum
     let reviews: Vec<crate::base::Review> = serde_json::from_str(&body)?;
     if reviews.iter().any(|r| other_verdict(r, &p.review)) { return Ok(DocumentOutcome::Superseded); }
     if !reviews.contains(&p.review) { return Ok(DocumentOutcome::Retry); }
-    let guards = [(p.git_ref.as_str(), Some(p.head.as_str())), (crate::base::MAIN, main.as_deref()), (crate::base::CI_NOTES, ci_ref.as_deref()), (crate::base::REVIEW_NOTES, notes_ref.as_deref())];
+    let guards = [(p.git_ref.as_str(), Some(p.head.as_str())), (crate::base::MAIN, main.as_deref()),
+        (crate::base::CI_NOTES, ci_ref.as_deref()), (crate::base::REVIEW_NOTES, notes_ref.as_deref())];
     if crate::review::record_guarded(&repo, number, &previous, &doc, &p.review, &guards)? {
         Ok(DocumentOutcome::Repaired)
     } else {
@@ -215,7 +221,7 @@ mod tests {
         storage::record_message(&c, &msg, 4).unwrap();
         storage::freeze_pending(&c).unwrap();
         let review = crate::base::Review { verdict: verdict.into(), actor: "reviewer".into(), role: crate::config::Role::Agent,
-            on_behalf_of: None, sha: head.clone(), at: "2026-12-30T10:00:00Z".into(), comments: Some(report), replaces: None, carried_from: None };
+            on_behalf_of: None, sha: head.clone(), at: "2026-12-30T10:00:00Z".into(), comments: Some(format!("{}{report}", storage::report_header("run"))), replaces: None, carried_from: None };
         (c, head, review)
     }
 
@@ -253,6 +259,33 @@ mod tests {
         changes.actor = "human".into();
         changes.verdict = "changes".into();
         crate::review::record(&f.bare, "refs/heads/agent/x", &changes).unwrap();
+        assert!(crate::merge_queue::add_when_green_auto(&f.forge, &reviewer(&f), "r", "refs/heads/agent/x", &head, None, attempt).is_err());
+        assert!(!crate::merge_queue::queued_refs(&f.forge.root, "r").contains("refs/heads/agent/x"));
+    }
+
+    /// A CHANGES on a commit that can't be compared with the head blocks, at the note and the queue.
+    #[test]
+    fn changes_that_cannot_be_compared_block_publication_and_queue() {
+        let unreadable = |f: &crate::testfx::Fx, review: &crate::base::Review| {
+            let mut changes = review.clone();
+            changes.sha = "1".repeat(40);
+            changes.actor = "human".into();
+            changes.verdict = "changes".into();
+            crate::review::record(&f.bare, "refs/heads/agent/x", &changes).unwrap();
+        };
+        let f = crate::testfx::fx();
+        let (c, head, review) = prepare(&f);
+        ci(&f, &head, "pass");
+        unreadable(&f, &review);
+        assert_eq!(note(&f.forge, &c, "try", &review).unwrap(), Some(PublicationOutcome::Superseded));
+
+        let f = crate::testfx::fx();
+        let (c, head, review) = prepare(&f);
+        ci(&f, &head, "pass");
+        note(&f.forge, &c, "try", &review).unwrap();
+        document(&f.forge, &c, "try").unwrap();
+        let (attempt, _) = storage::pending_effect(&c, "try").unwrap().unwrap();
+        unreadable(&f, &review);
         assert!(crate::merge_queue::add_when_green_auto(&f.forge, &reviewer(&f), "r", "refs/heads/agent/x", &head, None, attempt).is_err());
         assert!(!crate::merge_queue::queued_refs(&f.forge.root, "r").contains("refs/heads/agent/x"));
     }

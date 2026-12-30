@@ -4072,6 +4072,39 @@ fn one_gateway_reader_dispatches_interleaved_ends_and_untrusted_reports() {
 }
 
 #[test]
+fn reviewer_failure_or_conflicting_id_never_strands_a_later_ci_end() {
+    let root = tempfile::tempdir().unwrap();
+    let sink = crate::auto_review::gateway_sink(root.path()).unwrap();
+    let first = json!({"message_id":"m-same", "kind":"report", "body":{"report":"first"}}).to_string();
+    let conflict = json!({"message_id":"m-same", "kind":"report", "body":{"report":"second"}}).to_string();
+    let broken = json!({"message_id":"m-broken", "kind":"report"}).to_string();
+    let panicky = json!({"message_id":"m-panic", "kind":"report"}).to_string();
+    let run = test_run_id();
+    let reviewer = test_run_id();
+    let reviewer_end = json!({"kind":"run_finished", "message_id":"m-review-end",
+        "from":{"run":reviewer,"kind":"agent","verified_by":"wicket"}, "body":{"status":"failed"}}).to_string();
+    let end = json!({"kind":"run_finished", "message_id":"m-end", "from":{"run":run}, "body":{"status":"failed (exit status: 7)"}}).to_string();
+    let gateway = replies_gateway(vec![first.clone(), conflict, broken, panicky, reviewer_end, end]);
+    let c = crate::store::open(root.path()).unwrap();
+    c.execute_batch("CREATE TRIGGER broken_reviewer BEFORE INSERT ON auto_review_inbox WHEN NEW.message_id = 'm-broken' BEGIN SELECT RAISE(FAIL, 'broken'); END;").unwrap();
+    super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+        if raw.contains("m-panic") {
+            Ok(crate::auto_review::persist_or_pass(raw, || panic!("synthetic reviewer panic")))
+        } else {
+            sink(raw)
+        }
+    })).unwrap();
+    super::install_gateway_sink(&gateway, Arc::new(|_| {})).unwrap();
+    assert_eq!(super::drain_ended_messages(&gateway, "restart"), 6);
+    assert!(take_ended_message(&reviewer).is_none(), "a verified reviewer end does not occupy the CI cache");
+    assert_eq!(super::message_verdict(&take_ended_message(&run).unwrap()), Some(7));
+    let saved: String = c.query_row("SELECT raw FROM auto_review_inbox WHERE message_id = 'm-same'", [], |r| r.get(0)).unwrap();
+    assert_eq!(saved, first);
+    let lost: i64 = c.query_row("SELECT count(*) FROM auto_review_inbox WHERE message_id IN ('m-broken','m-panic')", [], |r| r.get(0)).unwrap();
+    assert_eq!(lost, 0);
+}
+
+#[test]
 fn durable_gateway_retries_before_restart_drain_or_next_read() {
     for panics in [false, true] {
         let run = test_run_id();
@@ -4223,35 +4256,34 @@ fn durable_gateway_skips_only_exact_empty_answers() {
 }
 
 #[test]
-fn durable_gateway_sqlite_retry_redacts_before_ci_dispatch() {
+fn durable_gateway_sqlite_failure_never_holds_back_ci_and_redacts_before_dispatch() {
     let root = tempfile::tempdir().unwrap();
     let durable = crate::auto_review::gateway_sink(root.path()).unwrap();
     let c = crate::store::open(root.path()).unwrap();
     let secret = hex::encode(rand::random::<[u8; 32]>());
     c.execute("INSERT INTO auto_review_feed_hashes (feed_hash) VALUES (?1)", [crate::config::hash_token(&secret)]).unwrap();
     c.execute_batch("CREATE TRIGGER stop_gateway_inbox BEFORE INSERT ON auto_review_inbox BEGIN SELECT RAISE(FAIL, 'simulated'); END;").unwrap();
-    let run = test_run_id();
-    let end = json!({"kind":"run_finished", "message_id":"event", "from":{"run":run}, "body":{"status":"failed (exit status: 7)", "untrusted":secret}}).to_string();
-    let gateway = replies_gateway(vec![end]);
+    let ran = [test_run_id(), test_run_id()];
+    let end = |id: &str, run: &str| json!({"kind":"run_finished", "message_id":id, "from":{"run":run}, "body":{"status":"failed (exit status: 7)", "untrusted":secret}}).to_string();
+    let gateway = replies_gateway(vec![end("unsaved", &ran[0]), end("event", &ran[1])]);
     super::install_durable_gateway_sink(&gateway, durable).unwrap();
     let delivered = Arc::new(Mutex::new(Vec::new()));
     let copy = delivered.clone();
     super::install_gateway_sink(&gateway, Arc::new(move |m| copy.lock().unwrap().push(m.to_owned()))).unwrap();
-    assert!(super::read_ends(&gateway, "test", None).is_err());
-    assert!(take_ended_message(&run).is_none());
-    assert!(delivered.lock().unwrap().is_empty());
+    // Not saved: CI still gets its end, without the secret.
+    super::read_ends(&gateway, "test", None).unwrap();
     assert_eq!(c.query_row("SELECT count(*) FROM auto_review_inbox", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     c.execute_batch("DROP TRIGGER stop_gateway_inbox;").unwrap();
     super::read_ends(&gateway, "test", None).unwrap();
     let saved: String = c.query_row("SELECT raw FROM auto_review_inbox WHERE message_id = 'event'", [], |r| r.get(0)).unwrap();
     assert!(!saved.contains(&secret) && saved.contains("[feed secret removed]"));
-    let messages = delivered.lock().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert!(messages[0] == saved);
-    let ended = take_ended_message(&run).unwrap();
-    assert!(!ended.contains(&secret) && ended.contains("[feed secret removed]"));
-    assert_eq!(super::message_verdict(&ended), Some(7));
-    assert!(take_ended_message(&run).is_none());
+    assert_eq!(delivered.lock().unwrap().len(), 2);
+    assert!(delivered.lock().unwrap()[1] == saved);
+    for run in ran {
+        let ended = take_ended_message(&run).unwrap();
+        assert!(!ended.contains(&secret) && ended.contains("[feed secret removed]"));
+        assert_eq!(super::message_verdict(&ended), Some(7));
+    }
 }
 
 #[test]

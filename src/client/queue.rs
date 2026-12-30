@@ -1020,7 +1020,12 @@ fn queue_wait_lines(items: &[Value], repo: &str) -> Vec<String> {
     // A rebuild that failed leaves the last copy: said, with since when (mf-pg06.8).
     let old = items.iter().filter(|i| i["repo"].as_str() == Some(repo)).find_map(|i| i["stale_since"].as_str());
     let old = old.map(|t| format!("  mf couldn't work this out again: it shows how things stood at {t}."));
-    of_repo.into_iter().flatten().map(|w| format!("  {}", wait_line(w, now))).chain(old).collect()
+    let reviewers = items.iter().filter(|i| i["repo"].as_str() == Some(repo)).find_map(|i| {
+        let r = i["auto_review_repo"]["running"].as_u64()?;
+        let note = i["auto_review_repo"]["note"].as_str().map(|n| format!("; {n}")).unwrap_or_default();
+        Some(format!("  Automatic reviewers: {r} running{note}."))
+    });
+    of_repo.into_iter().flatten().map(|w| format!("  {}", wait_line(w, now))).chain(old).chain(reviewers).collect()
 }
 
 /// Whether a branch has been untouched for over 3 days (mf-28z3): an unknown time, a queued
@@ -1054,11 +1059,18 @@ fn group_and_why(row: &Value) -> (&str, &str) {
 /// A branch's sentences, under its line.
 fn wait_lines<'a>(row: &'a Value, indent: &'a str) -> impl Iterator<Item = String> + 'a {
     let now = chrono::Utc::now();
+    let auto = &row["auto_review"];
+    let review = auto["status"].as_str().map(|status| {
+        let since = (status == "waiting").then(|| auto["since"].as_str()).flatten().map(|s| format!(" since {s}")).unwrap_or_default();
+        let reason = auto["reason"].as_str().or((status == "waiting").then_some("waiting for a place"))
+            .map(|s| format!(" ({s})")).unwrap_or_default();
+        format!("{indent}  Automatic reviewer: {status}{since}{reason}.")
+    });
     row["waits"].as_array().into_iter().flatten().flat_map(move |w| {
         // A drop for CI: the command that shows why.
         let log = w["run"].as_u64().filter(|_| w["kind"] == "dropped").map(|run| format!("{indent}    mf ci log {run} shows why."));
         [format!("{indent}  {}", wait_line(w, now))].into_iter().chain(log)
-    })
+    }).chain(review)
 }
 
 pub fn queue_by_state(v: &Value) -> String {

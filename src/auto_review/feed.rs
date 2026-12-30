@@ -20,7 +20,7 @@ fn issue_secret(c: &Connection, spawn_name: &str, secret: &str) -> Result<()> {
     let hash = crate::config::hash_token(secret);
     // A no-room attempt may be deleted without spending an ordinal. Keep its hash in a
     // separate durable set so a late message can never expose the revoked secret.
-    let tx = c.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     {
         let mut q = tx.prepare(
             "SELECT principal, run, delegation FROM auto_review_attempts

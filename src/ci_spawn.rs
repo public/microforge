@@ -2026,7 +2026,7 @@ pub(crate) fn file_ended(m: &str) {
     let ids = message_run_ids(&v);
     if ids.is_empty() {
         // Reading takes the message away: never drop it silently.
-        eprintln!("mf ci: a run_finished message naming no run id was read (not filed): {}", m.chars().take(300).collect::<String>());
+        eprintln!("mf ci: a run_finished message naming no run id was read (not filed)");
         return;
     }
     let mut g = ENDED.lock().unwrap();
@@ -4532,7 +4532,33 @@ pub(crate) fn install_durable_gateway_sink(gateway: &str, sink: DurableSink) -> 
     Ok(())
 }
 
-/// Retry the previous raw answer before dequeuing another. The reader permit is held by the caller.
+/// The server owns both consumer slots. Drop after the independent reader has stopped.
+pub(crate) struct GatewayConsumer(Arc<Ticker>);
+
+impl Drop for GatewayConsumer {
+    fn drop(&mut self) {
+        let _turn = self.0.reader.enter(None, false).expect("unbounded reader turn");
+        let mut state = self.0.durable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sink = None;
+        state.pending = Default::default();
+        *self.0.sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+pub(crate) fn gateway_consumer(gateway: &str, durable: DurableSink, messages: MessageSink) -> Result<GatewayConsumer> {
+    let ticker = ticker_for(gateway);
+    {
+        let _turn = ticker.reader.enter(None, false).expect("unbounded reader turn");
+        let mut state = ticker.durable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = ticker.sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.started || state.sink.is_some() || slot.is_some() { bail!("gateway consumer must be installed before reads"); }
+        state.sink = Some(durable);
+        *slot = Some(messages);
+    }
+    Ok(GatewayConsumer(ticker))
+}
+
+/// Retry a blocked durable consumer before dequeuing another. The reader permit is held by the caller.
 fn next_gateway_answer(reader: &Ticker, read: impl FnOnce() -> Result<String>) -> Result<String> {
     use crate::auto_review::pending::Delivery;
     let mut state = reader.durable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5410,8 +5436,12 @@ fn read_gateway_message(gateway: &str, waiting_for: &str, budget: Option<Duratio
 /// consumer too: an agent's run_finished is not necessarily a CI box's. The callback is not a
 /// verdict or a claim about sender identity.
 fn dispatch_wait_answer(m: &str, waiting_for: &str, other: impl FnOnce(&str)) -> bool {
-    if run_finished(m).is_some() {
-        file_ended(m);
+    if let Some(end) = run_finished(m) {
+        // CI's boxes are programs. Keep verified agent ends out of the bounded CI cache,
+        // but retain support for older end envelopes without a sender kind.
+        if end["from"]["kind"] != "agent" || end["from"]["verified_by"] != "wicket" {
+            file_ended(m);
+        }
         other(m);
         true
     } else if is_message(m) {

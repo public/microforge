@@ -49,7 +49,9 @@ pub(super) fn init(c: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS auto_review_terminal_identity
             ON auto_review_terminal_reports (principal, run, delegation);
-         CREATE TABLE IF NOT EXISTS auto_review_meta (name TEXT PRIMARY KEY);"
+         CREATE TABLE IF NOT EXISTS auto_review_meta (name TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS auto_review_stopped (spawn_name TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS auto_review_repo_notes (repo TEXT PRIMARY KEY, reason TEXT NOT NULL);"
     )?;
     backfill_terminal_reports(c)?;
     Ok(())
@@ -58,7 +60,8 @@ pub(super) fn init(c: &Connection) -> Result<()> {
 /// An older database may already contain inbox messages. Build the index and mark it complete
 /// in one transaction so an interrupted upgrade cannot grant a finished child access on restart.
 fn backfill_terminal_reports(c: &Connection) -> Result<()> {
-    let tx = c.unchecked_transaction()?;
+    // Immediate: a transaction that reads first can't wait for another writer, only fail.
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     let done: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM auto_review_meta WHERE name = 'terminal-index-v2')", [], |r| r.get(0))?;
     if !done {
         let mut unparseable = 0usize;
@@ -153,8 +156,12 @@ fn index_terminal(c: &Connection, id: &str, message: &serde_json::Value) -> Resu
 /// The sanitized message and its terminal index are durable together before the next gateway
 /// await. A repeated ID is accepted only when its original digest and sanitized bytes match.
 pub(super) fn record_message(c: &Connection, raw: &str, received: i64) -> Result<String> {
-    let tx = c.unchecked_transaction()?;
-    let (safe, redacted) = redact(&tx, raw)?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    // JSON can encode a hex digit as a Unicode escape. Normalize that form before
+    // redacting, so a decoded report cannot reintroduce a credential.
+    let normalized = raw.contains("\\u").then(|| serde_json::from_str::<serde_json::Value>(raw).ok()).flatten()
+        .map(|v| v.to_string());
+    let (safe, redacted) = redact(&tx, normalized.as_deref().unwrap_or(raw))?;
     let message = serde_json::from_str::<serde_json::Value>(&safe).ok();
     let raw_hash = hex::encode(Sha256::digest(raw.as_bytes()));
     let fallback = format!("sha256:{raw_hash}");
@@ -210,6 +217,11 @@ pub(super) enum Claim {
     Expired,
 }
 
+/// Every recorded verdict says which run gave it: its actor is only the repo's reviewer name.
+pub(super) fn report_header(run: &str) -> String {
+    format!("mf's automatic reviewer, run {run}:\n\n")
+}
+
 struct PendingAttempt {
     id: i64,
     head: String,
@@ -231,7 +243,7 @@ fn report_before_deadline(message: &serde_json::Value, deadline: Option<i64>) ->
 }
 
 pub(super) fn claim_verdict(c: &Connection, name: &str, message_id: &str) -> Result<Claim> {
-    let tx = c.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     let claim = claim_verdict_in(&tx, name, message_id)?;
     tx.commit()?;
     Ok(claim)
@@ -278,7 +290,7 @@ fn claim_verdict_in(tx: &Connection, name: &str, message_id: &str) -> Result<Cla
          JOIN auto_review_heads h ON h.repo = a.repo AND h.git_ref = a.git_ref AND h.head = a.head
          WHERE a.id = ?1 AND a.state = 'active' AND h.state = 'waiting'
            AND a.principal = ?7 AND a.run = ?8 AND a.delegation = ?9",
-        params![id, message_id, operation, verdict, report, received, principal, run, delegation],
+        params![id, message_id, operation, verdict, format!("{}{report}", report_header(&run)), received, principal, run, delegation],
     )? == 1;
     if inserted {
         if tx.execute("UPDATE auto_review_attempts SET state = 'decided' WHERE id = ?1 AND state = 'active'", [id])? != 1 {
@@ -468,6 +480,54 @@ pub(super) fn finish_effect(c: &Connection, attempt: i64, queue_required: bool) 
 #[allow(dead_code)] // The reviewer worker invokes this after a read, bind, and restart.
 pub(super) fn freeze_pending(c: &Connection) -> Result<usize> {
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let frozen = freeze_pending_in(&tx)?;
+    tx.commit()?;
+    Ok(frozen)
+}
+
+/// Freeze what was saved, then end the attempts whose turn ended without a verdict. One
+/// transaction, so a report saved in between cannot be passed over.
+pub(super) fn settle(c: &Connection, now: Option<i64>) -> Result<Vec<String>> {
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let mut room = Vec::new();
+    let mut ended = Vec::new();
+    let mut unmatched = 0;
+    let binding: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM auto_review_attempts WHERE state = 'spawning')", [], |r| r.get(0))?;
+    for (id, raw) in pending(&tx)? {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        if v["kind"] == "report" && !binding {
+            let matched: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM auto_review_terminal_reports t
+                JOIN auto_review_attempts a ON a.principal = t.principal AND a.run = t.run AND a.delegation = t.delegation
+                WHERE t.message_id = ?1 AND a.state IN ('active', 'decided'))", [&id], |r| r.get(0))?;
+            unmatched += usize::from(!matched);
+        }
+        if v["kind"] != "run_finished" { continue; }
+        let Some((principal, run)) = terminal_sender(&v["from"]) else { continue };
+        let attempt: Option<(String, String)> = tx.query_row("SELECT spawn_name, repo FROM auto_review_attempts
+            WHERE run = ?1 AND principal = ?2 AND state = 'active'", params![run, principal], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((name, repo)) = attempt else { continue };
+        if v["body"]["refused_for_room"] == true || v["refused_for_room"] == true {
+            if no_room(&tx, &name, run)? { room.push(repo); }
+        } else {
+            ended.push(name);
+        }
+    }
+    freeze_pending_in(&tx)?;
+    for name in ended {
+        tx.execute("UPDATE auto_review_attempts SET state = 'no_verdict', reason = 'its run ended without a verdict'
+            WHERE spawn_name = ?1 AND state = 'active'", [&name])?;
+    }
+    tx.execute("UPDATE auto_review_attempts SET state = 'no_verdict', reason = 'its turn ended without a verdict'
+        WHERE state = 'active' AND EXISTS (SELECT 1 FROM auto_review_terminal_reports t
+            WHERE t.principal = auto_review_attempts.principal AND t.run = auto_review_attempts.run
+              AND t.delegation = auto_review_attempts.delegation)", [])?;
+    if let Some(now) = now { expire_attempts_in(&tx, now)?; }
+    tx.commit()?;
+    if unmatched > 0 { eprintln!("mf reviewer: dropped {unmatched} unmatched gateway report(s)"); }
+    Ok(room)
+}
+
+fn freeze_pending_in(tx: &Connection) -> Result<usize> {
     let matches: Vec<(String, String)> = {
         let mut q = tx.prepare("SELECT a.spawn_name, i.message_id FROM auto_review_inbox i
             JOIN auto_review_terminal_reports t ON t.message_id = i.message_id
@@ -478,21 +538,40 @@ pub(super) fn freeze_pending(c: &Connection) -> Result<usize> {
     };
     let mut frozen = 0;
     for (name, id) in matches {
-        frozen += usize::from(claim_verdict_in(&tx, &name, &id)? == Claim::Frozen);
+        frozen += usize::from(claim_verdict_in(tx, &name, &id)? == Claim::Frozen);
     }
     // Retain all unmatched entries while a child may still be awaiting its binding.
     tx.execute("UPDATE auto_review_inbox SET handled = 1 WHERE handled = 0
         AND NOT EXISTS (SELECT 1 FROM auto_review_attempts WHERE state = 'spawning')", [])?;
-    tx.commit()?;
     Ok(frozen)
 }
 
+/// An attempt `a` that keeps another from starting for its head: one that is not over, or whose
+/// verdict stands or may still be recorded.
+pub(super) const HOLDS_HEAD: &str = "a.state NOT IN ('no_verdict', 'cancelled') AND NOT (a.state = 'decided' AND EXISTS
+    (SELECT 1 FROM auto_review_decisions d WHERE d.attempt_id = a.id AND d.state = 'superseded'))";
+
 /// The first request for a head owns its original waiting time across duplicate requests and restarts.
+/// A cancelled or superseded head that is eligible again (asked for again after a draft, say) waits
+/// anew. One whose attempts are spent is then given up on, so its author hears of it.
 pub(super) fn enqueue(c: &Connection, repo: &str, git_ref: &str, head: &str, request_id: &str, since: i64) -> Result<bool> {
-    Ok(c.execute(
+    if c.execute(
         "INSERT OR IGNORE INTO auto_review_heads (repo, git_ref, head, request_id, since, state) VALUES (?1, ?2, ?3, ?4, ?5, 'waiting')",
         params![repo, git_ref, head, request_id, since],
-    )? == 1)
+    )? == 1 { return Ok(true); }
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let revived = tx.execute(
+        "UPDATE auto_review_heads SET state = 'waiting', reason = NULL, request_id = ?4, since = ?5
+         WHERE repo = ?1 AND git_ref = ?2 AND head = ?3 AND state IN ('cancelled', 'superseded')",
+        params![repo, git_ref, head, request_id, since],
+    )? == 1;
+    if revived {
+        // A request made in the same second has the same id: the old record must not be in the way.
+        tx.execute("DELETE FROM auto_review_publications WHERE repo = ?1 AND git_ref = ?2 AND head = ?3 AND state = 'superseded'",
+            params![repo, git_ref, head])?;
+    }
+    tx.commit()?;
+    Ok(revived)
 }
 
 /// Explicitly opting out is written before the git review request. Once set for this head it is
@@ -521,14 +600,14 @@ pub(super) fn reserve(c: &Connection, repo: &str, git_ref: &str, head: &str, nam
 pub(super) fn reserve_with_limit(c: &Connection, repo: &str, git_ref: &str, head: &str, name: &str, deadline: i64, limit: usize) -> Result<bool> {
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     Ok(c.execute(
-        "INSERT INTO auto_review_attempts (repo, git_ref, head, ordinal, spawn_name, state, deadline)
+        &format!("INSERT INTO auto_review_attempts (repo, git_ref, head, ordinal, spawn_name, state, deadline)
          SELECT ?1, ?2, ?3,
              (SELECT COUNT(*) + 1 FROM auto_review_attempts WHERE repo = ?1 AND git_ref = ?2 AND head = ?3),
              ?4, 'spawning', ?5
          WHERE EXISTS (SELECT 1 FROM auto_review_heads WHERE repo = ?1 AND git_ref = ?2 AND head = ?3 AND state = 'waiting')
-           AND NOT EXISTS (SELECT 1 FROM auto_review_attempts WHERE repo = ?1 AND git_ref = ?2 AND head = ?3 AND state != 'no_verdict')
+           AND NOT EXISTS (SELECT 1 FROM auto_review_attempts a WHERE a.repo = ?1 AND a.git_ref = ?2 AND a.head = ?3 AND {HOLDS_HEAD})
            AND (SELECT COUNT(*) FROM auto_review_attempts WHERE repo = ?1 AND git_ref = ?2 AND head = ?3) < 2
-           AND (SELECT COUNT(*) FROM auto_review_attempts WHERE repo = ?1 AND state IN ('spawning', 'active', 'stopping')) < ?6",
+           AND (SELECT COUNT(*) FROM auto_review_attempts WHERE repo = ?1 AND state IN ('spawning', 'active', 'stopping')) < ?6"),
         params![repo, git_ref, head, name, deadline, limit],
     )? == 1)
 }
@@ -540,14 +619,15 @@ pub(super) fn bind(c: &Connection, name: &str, principal: &str, run: &str, deleg
     // Sanitizing a terminal envelope's identity would prevent it matching the bound identity.
     // Refuse such a binding instead, without persisting or displaying the candidate identity.
     // The transaction makes this check and the identity write atomic against feed issuance.
-    let tx = c.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
     for identity in [principal, run, delegation] {
         if redact(&tx, identity)?.1 { return Ok(false); }
     }
     let changed = tx.execute(
         "UPDATE auto_review_attempts SET principal = ?1, run = ?2, delegation = ?3,
              state = CASE WHEN state = 'stopping' THEN 'stopping' ELSE 'active' END
-         WHERE spawn_name = ?4 AND state IN ('spawning', 'stopping') AND principal IS NULL AND run IS NULL AND delegation IS NULL",
+         WHERE spawn_name = ?4 AND state IN ('spawning', 'stopping') AND principal IS NULL AND run IS NULL AND delegation IS NULL
+           AND NOT EXISTS (SELECT 1 FROM auto_review_attempts WHERE run = ?2 AND spawn_name != ?4)",
         params![principal, run, delegation, name],
     )? == 1;
     let matched = if changed { true } else {
@@ -595,9 +675,15 @@ pub(super) struct ExpiredAttempt { pub name: String, pub run: Option<String> }
 /// inbox insertion and expiry a definite order: a report already saved is considered first, and
 /// a report not yet saved when the deadline is processed may be lost. Unknown spawn outcomes
 /// consume an attempt only at the deadline, not at the first failed lookup.
-#[allow(dead_code)] // Called by the scheduler when it is wired.
+#[cfg(test)]
 pub(super) fn expire_attempts(c: &Connection, now: i64) -> Result<Vec<ExpiredAttempt>> {
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+    let expired = expire_attempts_in(&tx, now)?;
+    tx.commit()?;
+    Ok(expired)
+}
+
+fn expire_attempts_in(tx: &Connection, now: i64) -> Result<Vec<ExpiredAttempt>> {
     let candidates: Vec<(String, String)> = {
         let mut q = tx.prepare("SELECT a.spawn_name, i.message_id FROM auto_review_attempts a
             JOIN auto_review_inbox i ON i.handled = 0
@@ -605,7 +691,7 @@ pub(super) fn expire_attempts(c: &Connection, now: i64) -> Result<Vec<ExpiredAtt
         let rows = q.query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for (name, message_id) in candidates { claim_verdict_in(&tx, &name, &message_id)?; }
+    for (name, message_id) in candidates { claim_verdict_in(tx, &name, &message_id)?; }
     let expired = {
         let mut q = tx.prepare("SELECT spawn_name, run FROM auto_review_attempts
             WHERE state IN ('spawning', 'active', 'stopping') AND deadline <= ?1 ORDER BY id")?;
@@ -615,8 +701,16 @@ pub(super) fn expire_attempts(c: &Connection, now: i64) -> Result<Vec<ExpiredAtt
     tx.execute("UPDATE auto_review_attempts SET state = 'no_verdict', reason = 'attempt deadline passed without a verdict'
         WHERE state IN ('spawning', 'active') AND deadline <= ?1", [now])?;
     tx.execute("UPDATE auto_review_attempts SET state = 'cancelled' WHERE state = 'stopping' AND deadline <= ?1", [now])?;
-    tx.commit()?;
     Ok(expired)
+}
+
+/// A spawn explicitly refused for lack of room never got a run. This is not for an ambiguous
+/// error: callers must look that up through the deadline instead. The retained feed hash remains
+/// after deleting the reservation, and a later retry must use a fresh name and secret.
+#[allow(dead_code)]
+pub(super) fn no_room_refused(c: &Connection, name: &str) -> Result<bool> {
+    Ok(c.execute("DELETE FROM auto_review_attempts WHERE spawn_name = ?1 AND state = 'spawning'
+        AND principal IS NULL AND run IS NULL AND delegation IS NULL", [name])? == 1)
 }
 
 /// A confirmed no-room start is not an attempt. Keep the head's original `since`; a new spawn
@@ -628,6 +722,42 @@ pub(super) fn no_room(c: &Connection, name: &str, run: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_no_room_releases_only_unbound_spawn_and_keeps_its_feed_hash() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        enqueue(&c, "r", "b", "head", "request", 1).unwrap();
+        assert!(reserve_with_limit(&c, "r", "b", "head", "first", 100, 1).unwrap());
+        let secret = super::super::feed::issue(&c, "first").unwrap();
+        assert!(no_room_refused(&c, "first").unwrap());
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM auto_review_feed_hashes WHERE feed_hash = ?1", [crate::config::hash_token(&secret)], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert!(reserve_with_limit(&c, "r", "b", "head", "second", 100, 1).unwrap());
+        assert!(bind(&c, "second", "p", "run", "d").unwrap());
+        assert!(!no_room_refused(&c, "second").unwrap(), "an active run cannot be erased by a late refusal");
+        assert_eq!(c.query_row("SELECT ordinal FROM auto_review_attempts WHERE spawn_name = 'second'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn saved_room_refusal_requires_a_system_end_for_the_bound_run() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        enqueue(&c, "r", "b", "head", "request", 13).unwrap();
+        assert!(reserve(&c, "r", "b", "head", "review-a", 100).unwrap());
+        assert!(bind(&c, "review-a", "p", "run_a", "d-a").unwrap());
+        let end = |id: &str, kind: &str, run: &str| serde_json::json!({"message_id":id,"kind":kind,
+            "from":{"verified_by":"wicket","relation":"your child","kind":"agent","id":"p","run":run},
+            "body":{"refused_for_room":true,"status":"failed","delegation":"d-a"}}).to_string();
+        record_message(&c, &end("wrong", "run_finished", "run_b"), 14).unwrap();
+        record_message(&c, &end("message", "message", "run_a"), 15).unwrap();
+        assert!(settle(&c, None).unwrap().is_empty());
+        assert!(!reserve(&c, "r", "b", "head", "early", 100).unwrap());
+        record_message(&c, &end("right", "run_finished", "run_a"), 16).unwrap();
+        assert_eq!(settle(&c, Some(100)).unwrap(), vec!["r"], "a saved room refusal is processed before the deadline");
+        assert!(reserve(&c, "r", "b", "head", "review-b", 100).unwrap());
+        assert_eq!(c.query_row("SELECT ordinal FROM auto_review_attempts", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(c.query_row("SELECT since FROM auto_review_heads", [], |r| r.get::<_, i64>(0)).unwrap(), 13);
+    }
 
     #[test]
     fn reviewer_count_includes_unclear_spawns_across_heads_and_restarts() {
@@ -739,7 +869,7 @@ mod tests {
         record_message(&c, &msg, 4).unwrap();
         assert_eq!(freeze_pending(&c).unwrap(), 1);
         let review = crate::base::Review { verdict: "approve".into(), actor: "reviewer".into(), role: crate::config::Role::Agent,
-            on_behalf_of: None, sha: head.clone(), at: "2026-12-30T10:00:00Z".into(), comments: Some(report), replaces: None, carried_from: None };
+            on_behalf_of: None, sha: head.clone(), at: "2026-12-30T10:00:00Z".into(), comments: Some(format!("{}{report}", report_header("run"))), replaces: None, carried_from: None };
         let mut wrong = review.clone();
         wrong.verdict = "changes".into();
         assert!(begin_publication(&c, "try", &wrong).is_err());
@@ -776,7 +906,7 @@ mod tests {
         record_message(&c, &msg, 4).unwrap();
         freeze_pending(&c).unwrap();
         let review = crate::base::Review { verdict: "approve".into(), actor: "reviewer".into(), role: crate::config::Role::Agent,
-            on_behalf_of: None, sha: head.clone(), at: "2026-12-30T10:00:00Z".into(), comments: Some(report), replaces: None, carried_from: None };
+            on_behalf_of: None, sha: head.clone(), at: "2026-12-30T10:00:00Z".into(), comments: Some(format!("{}{report}", report_header("run"))), replaces: None, carried_from: None };
         begin_publication(&c, "try", &review).unwrap().unwrap();
         let append = |current: Option<String>| {
             let mut reviews: Vec<crate::base::Review> = current.map(|s| serde_json::from_str(&s).unwrap()).unwrap_or_default();
@@ -929,6 +1059,17 @@ mod tests {
     }
 
     #[test]
+    fn a_superseded_head_asked_for_again_waits_anew() {
+        let c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        assert!(enqueue(&c, "r", "refs/heads/x", "head", "req", 1).unwrap());
+        c.execute("UPDATE auto_review_heads SET state = 'superseded'", []).unwrap();
+        assert!(enqueue(&c, "r", "refs/heads/x", "head", "again", 2).unwrap());
+        assert!(reserve_with_limit(&c, "r", "refs/heads/x", "head", "next", 100, 1).unwrap());
+        assert!(!enqueue(&c, "r", "refs/heads/x", "head", "once more", 3).unwrap(), "a waiting head keeps its time");
+    }
+
+    #[test]
     fn binding_rejects_identities_containing_a_retained_feed_secret() {
         let c = Connection::open_in_memory().unwrap();
         init(&c).unwrap();
@@ -1005,7 +1146,7 @@ mod tests {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         ).unwrap();
         assert!(frozen.0.starts_with("auto-review:"));
-        assert_eq!((&*frozen.1, &*frozen.2, frozen.3, &*frozen.4), ("approve", report.as_str(), 4, "frozen"));
+        assert_eq!((&*frozen.1, &*frozen.2, frozen.3, &*frozen.4), ("approve", format!("{}{report}", report_header("run")).as_str(), 4, "frozen"));
         drop(c);
         let c = Connection::open(&path).unwrap();
         init(&c).unwrap();

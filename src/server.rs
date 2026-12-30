@@ -1055,6 +1055,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             };
             if let Value::Array(items) = &mut q {
                 items.retain(|i| i["repo"].as_str().is_some_and(|r| crate::grants::may_read(&forge.root, p, r)));
+                crate::auto_review::annotate_queue(&forge.root, items);
             }
             json_resp(200, &q)
         }
@@ -1255,7 +1256,16 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         }
         (Route::Diff, [r]) => json_resp(200, &forge.diff(r, &need(body, query, "ref")?)?),
         (Route::UiReview, []) => html_resp(crate::web::review_page()),
-        (Route::Review, [r]) => json_resp(200, &forge.review_show(r, &need(body, query, "ref")?)?),
+        (Route::Review, [r]) => {
+            let mut review = forge.review_show(r, &need(body, query, "ref")?)?;
+            if review["for_head"] == true && review["review"]["verdict"] == "changes"
+                && let (Some(git_ref), Some(head)) = (review["ref"].as_str(), review["head"].as_str())
+                && let Some(comment) = crate::auto_review::superseded_comment(&forge.root, r, git_ref, head)
+            {
+                review["auto_review_comment"] = json!(comment);
+            }
+            json_resp(200, &review)
+        },
         (Route::ReviewVerdict, [r]) => {
             let comments = body.get("comments").and_then(Value::as_str).map(str::to_string);
             let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);

@@ -18,8 +18,13 @@ pub(super) struct Manifest {
 
 impl Manifest {
     /// No manifest means no automatic reviewer. Broken main's manifest is an error, not a default.
+    #[cfg(test)]
     pub(super) fn load(repo: &Path) -> Result<Option<Self>> {
-        let Some(text) = crate::git::read_blob(repo, &format!("{}:{PATH}", crate::base::MAIN))? else { return Ok(None) };
+        Self::load_at(repo, crate::base::MAIN)
+    }
+
+    pub(super) fn load_at(repo: &Path, main: &str) -> Result<Option<Self>> {
+        let Some(text) = crate::git::read_blob(repo, &format!("{main}:{PATH}"))? else { return Ok(None) };
         Self::parse(&text).with_context(|| format!("reading {PATH} from main")).map(Some)
     }
 
