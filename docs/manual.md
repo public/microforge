@@ -996,9 +996,9 @@ git config --global credential.https://home1.local:20000.helper \
   on that job that it was built, not published. A `continue-on-error` job given up on is an error like any other
   failure of such a job: it doesn't decide the run's verdict, but a job needing its package never
   starts, and the release of the run's held files waits for such a job to end where another job
-  needs its package. A scheduled run can't be planned again after a restart: one with only its
-  publish left ends and publishes; one with a job still to run ends as interrupted and drops what
-  it held (main's watchers hear of one given up after its run ended only
+  needs its package. A scheduled run cut off by a restart isn't queued again: one with only its
+  publish left ends and publishes; one with a job still to run, and no box or runner to take over,
+  ends as interrupted and drops what it held (main's watchers hear of one given up after its run ended only
   while the commit is still main's head). Otherwise (a publish at the job's own end) a half-made version
   stays: only the job of the run that began it may finish it, and it has to be deleted
   (`mf package delete`) before that version can be published again. Before going back to an mf
@@ -1150,7 +1150,8 @@ git config --global credential.https://home1.local:20000.helper \
   older run records it as skipped, and it doesn't decide that run's verdict.
 - **`continue-on-error: true` on a job (mf-pvx.9):** its own verdict still shows (`fail`, its
   log, its summary), but it doesn't decide the run's: the run passes when every other job does,
-  saying which jobs it let through. For checks still being brought to green, such as new suites.
+  saying which jobs it let through. A result is judged by the definition that ran it, also
+  when another workflow's scheduled run of the commit keeps it. For checks still being brought to green, such as new suites.
 - **A job's own output (mf-pvx.1).** Each job gets an empty directory, `$MF_OUT`, beside its
   checkout. After the job, whatever its status, mf copies out what it holds to
   `MF_ROOT/logs/<repo>/<run>-<job>.out/`: plain files and directories only (symlinks and hard
@@ -1309,7 +1310,9 @@ unfinished jobs are all runners' jobs (waiting, or claimed by a runner that beat
 minutes), waits for them, and gives the run its verdict ("… (finished after a restart)"). With
 `sandbox = "spawn"` a job's child box outlives a restart too (mf-vgm): mf records it in `mf.db`, and
 the new mf adopts the boxes wicket still runs, serving their feed slots again; only a box that
-ended meanwhile leaves its run to be queued again. So mf's own deploy can be a job of main's CI,
+ended meanwhile leaves its run to be queued again. A run taken over goes on as it began (a
+scheduled run as its schedule's), and a job of its note that mf no longer plans ends as an error
+saying so. So mf's own deploy can be a job of main's CI,
 after the build, though it restarts the server running it:
 `deploy/wicket/deploy.sh` run as a job (`MF_JOB` set) deploys exactly its own commit, never one
 older than what runs, and its room probe works the same way (turning the drain on only if there is

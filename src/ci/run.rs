@@ -1041,7 +1041,8 @@ impl Run {
         let (forge, job, repo, run, branch, spool) = (&*self.forge, &self.job, &self.repo, self.run, self.branch.as_str(), self.spool);
         let mut note = self.st.lock().unwrap().note.clone();
         // A job marked continue-on-error (mf-pvx.9) keeps its own verdict but doesn't decide the run's.
-        let allowed: Vec<String> = self.plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.clone()).collect();
+        // Over every workflow of the commit: a scheduled run keeps jobs its plan doesn't have.
+        let allowed = continue_on_error_jobs(repo, &job.sha, &job.git_ref);
         // A job a newer main commit's run took over (mf-chb.9) is pending on it (mf-3mx), unless that
         // run has its verdict already.
         settle_pending(forge, &job.repo, repo, &mut note)?;

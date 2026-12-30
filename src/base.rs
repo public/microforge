@@ -42,6 +42,10 @@ pub struct CiNote {
     /// One entry per workflow job, in the order they run.
     #[serde(default)]
     pub jobs: Vec<JobResult>,
+    /// The workflows whose schedules fired this run (`on: schedule`); empty for any other run. A
+    /// restart plans the run it takes over with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled: Vec<String>,
     /// The CI worker running it (mf-chb.3): only it, or recovery after it's gone, ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
@@ -144,6 +148,11 @@ pub struct JobResult {
     /// box-died, never-started, start-timeout, no-room, error). See `crate::ci_causes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<String>,
+    /// Whether the definition this job ran by lets it fail (continue-on-error). Kept with the
+    /// result, so a later run that carries it over judges it the same. None in an older mf's
+    /// note and for a skipped job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_on_error: Option<bool>,
 }
 
 /// A running job's report so far, from its marked log lines (mf-h97j).

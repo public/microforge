@@ -816,7 +816,7 @@ pub(crate) fn release_held(forge: &Forge, repo_name: &str, repo: &Path, note: &C
             let why = mark_publish_failed(n, &pass.gave_up);
             // A continue-on-error job's counts for the run as any failure of such a job does.
             let allowed = crate::ci::continue_on_error_jobs(repo, &n.sha, &n.git_ref);
-            if pass.gave_up.iter().all(|(j, _)| allowed.contains(j)) {
+            if pass.gave_up.iter().all(|(j, _)| n.jobs.iter().any(|r| &r.job == j && crate::ci::may_fail(r, &allowed))) {
                 n.summary = Some(crate::ci::verdict(n, &allowed).1);
             } else {
                 n.summary = Some(why);

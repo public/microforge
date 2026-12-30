@@ -304,12 +304,27 @@ pub(crate) fn run_commit(forge: &Arc<Forge>, job: &Job, spool: Option<i64>) -> R
     run_commit_after_verdict(forge, job, spool, None, || {})
 }
 
+/// The workflows whose schedules fired the run `note` records; none for any other run.
+///
+/// A note an older mf wrote doesn't say, only that "schedule" pushed it. Its own jobs are the ones
+/// with no `run` (a kept one names the run it came from), and a scheduled run keeps no job of a
+/// workflow it fired, so their workflows are the ones that fired.
+fn fired(note: &CiNote) -> Vec<String> {
+    if !note.scheduled.is_empty() || note.pushed_by.as_deref() != Some("schedule") {
+        return note.scheduled.clone();
+    }
+    let mut stems: Vec<String> = note.jobs.iter().filter(|j| j.run.is_none()).filter_map(|j| j.job.split_once('/')).map(|(s, _)| s.to_string()).collect();
+    stems.sort();
+    stems.dedup();
+    stems
+}
+
 /// Finishes a run whose job boxes a restarted mf adopted (mf-vgm): the same path as a run of its
 /// own, from the note the old server was writing, waiting for each adopted box instead of spawning.
 pub(crate) fn resume_run(forge: &Arc<Forge>, repo_name: &str, sha: &str, resume: Resume) -> Result<()> {
     let spool = resume.spool;
     let note = &resume.note;
-    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
+    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: fired(note), candidate: None };
     // In flight while it finishes, as a run of this process would be: a drain waits for it, and
     // a status read sees the run it is writing.
     IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.into(), sha: sha.into(), stage: Stage::Run(note.run), spool, job: None });
@@ -376,6 +391,7 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         compile_s: None,
         test_s: None,
         cause: None,
+        continue_on_error: None,
     };
     let mut note = CiNote {
         status: "superseded".into(),
@@ -393,6 +409,7 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         jobs: kept.iter().cloned().chain(to_run.iter().map(skipped)).collect(),
         worker: Some(me().to_string()),
         cause: None,
+        scheduled: vec![],
     };
     run::finish_note(&mut note, Instant::now(), "superseded", why.clone());
     crate::ci_causes::decide_and_keep(forge, &job.repo, &mut note);
@@ -405,6 +422,73 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         spool_finished(forge, id);
     }
     Ok(true)
+}
+
+fn queued_job(j: &PlannedJob, attempt: u32) -> JobResult {
+    JobResult {
+        job: j.id.clone(),
+        runs_on: j.runs_on.clone(),
+        status: "queued".into(),
+        started: None,
+        duration_s: None,
+        waited_s: None,
+        ran_s: None,
+        summary: None,
+        run: None,
+        attempt: Some(attempt),
+        steps: vec![],
+        box_started: None,
+        mf_setup: None,
+        infra: None,
+        warnings: vec![],
+        live: None,
+        node: None,
+        warm: None,
+        compile_s: None,
+        test_s: None,
+        cause: None,
+        continue_on_error: Some(j.continue_on_error),
+    }
+}
+
+/// Puts a resumed run's jobs in `plan`'s order, by name. A job it has that is no longer planned
+/// goes after them, ended if it hadn't; a planned one it lacks is queued.
+fn match_to_plan(note: &mut CiNote, plan: &[PlannedJob]) {
+    let mut old = std::mem::take(&mut note.jobs);
+    note.jobs = plan.iter().map(|j| match old.iter().position(|o| o.job == j.id) {
+        // An older mf's note says nothing of it: the plan's word is what the job runs by.
+        Some(i) => {
+            let mut o = old.remove(i);
+            o.continue_on_error.get_or_insert(j.continue_on_error);
+            o
+        }
+        None => queued_job(j, 1),
+    }).collect();
+    for j in old.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
+        j.status = "error".into();
+        j.summary = Some("mf restarted during this run and no longer plans this job for it: run it again".into());
+        j.cause = Some(crate::ci_causes::INTERRUPTED.into());
+    }
+    note.jobs.append(&mut old);
+}
+
+/// Stops the boxes a restarted mf took over for jobs its run won't finish.
+fn stop_boxes<'a>(forge: &Forge, boxes: impl Iterator<Item = &'a crate::store::SpawnBox>) {
+    let boxes: Vec<_> = boxes.collect();
+    if boxes.is_empty() {
+        return;
+    }
+    let stop = || -> Result<()> {
+        let Sandbox::Spawn(r) = Settings::load(&forge.root)?.sandbox else { bail!("this server no longer runs jobs in boxes") };
+        let (feed, c) = (ci_spawn::Feed::shared(r.feed_port)?, crate::store::open(&forge.root.dir)?);
+        for b in &boxes {
+            crate::ci_workers::stop_unadopted_box(feed, &c, b);
+        }
+        Ok(())
+    };
+    if let Err(e) = stop() {
+        eprintln!("mf ci: stopping the boxes of jobs a resumed run won't finish: {e:#}");
+    }
 }
 
 /// Plans a run of the commit: its note written (queued), its workflows read, which jobs and their
@@ -496,6 +580,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
                 jobs: vec![],
                 worker: Some(me().to_string()),
                 cause: None,
+                scheduled: job.scheduled.clone(),
             };
             write(&note)?;
             before = Some((prior, kept));
@@ -513,6 +598,12 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
         if let Err(e) = crate::ci_worker::write_log(&log_file(&logs, run, None), &format!("microforge: {why}\n")) {
             eprintln!("mf ci: {}@{}: writing the error log: {e:#}", job.repo, &job.sha[..12.min(job.sha.len())]);
         }
+        // A run a restart took over may have jobs under way: they end with it, and their boxes.
+        for j in note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
+            j.status = "error".into();
+            j.summary = Some(why.clone());
+        }
+        stop_boxes(forge, resume_boxes.values());
         finish(note, "error", why)?;
         if let Some(id) = spool {
             spool_finished(forge, id);
@@ -614,40 +705,20 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
             .iter()
             .map(|j| match kept.iter().find(|k| k.job == j.id) {
                 Some(k) => k.clone(),
-                None => JobResult {
-                    job: j.id.clone(),
-                    runs_on: j.runs_on.clone(),
-                    status: "queued".into(),
-                    started: None,
-                    duration_s: None,
-                    waited_s: None,
-                    ran_s: None,
-                    summary: None,
-                    run: None,
+                None => {
                     // One more than the last run of this commit on this ref had for it, if it had it.
-                    attempt: Some(
-                        prior
-                            .as_ref()
-                            .filter(|n| n.git_ref == job.git_ref)
-                            .and_then(|n| n.jobs.iter().find(|r| r.job == j.id))
-                            .map_or(1, |r| r.attempt.unwrap_or(1) + 1),
-                    ),
-                    steps: vec![],
-                    box_started: None,
-                    mf_setup: None,
-                    infra: None,
-                    warnings: vec![],
-                    live: None,
-                    node: None,
-                    warm: None,
-                    compile_s: None,
-                    test_s: None,
-                    cause: None,
-                },
+                    let last = prior.as_ref().filter(|n| n.git_ref == job.git_ref).and_then(|n| n.jobs.iter().find(|r| r.job == j.id));
+                    queued_job(j, last.map_or(1, |r| r.attempt.unwrap_or(1) + 1))
+                }
             })
             .collect();
         note.jobs.extend(kept.iter().filter(|k| !plan.iter().any(|j| j.id == k.job)).cloned());
-        // A resumed run's note is already the old server's: its jobs keep their statuses.
+        write(&note)?;
+    } else {
+        // A resumed run's note is already the old server's: its jobs keep their statuses, each
+        // found by its name, since the run's jobs are its plan's, in the plan's order.
+        stop_boxes(forge, resume_boxes.iter().filter(|(job, _)| !plan.iter().any(|j| &j.id == *job)).map(|(_, b)| b));
+        match_to_plan(&mut note, &plan);
         write(&note)?;
     }
 
@@ -680,7 +751,8 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
     // A job runs once everything it needs has passed (run.rs): the run is a record of its jobs'
     // states, and a job ending moves it forward. Jobs that passed before (kept) are already done.
     let queue_run = job.pushed_by == "mf-queue";
-    let not_gating: Vec<String> = plan.iter().filter(|j| j.continue_on_error).map(|j| j.id.clone()).collect();
+    let listed = continue_on_error_jobs(&repo, &job.sha, &job.git_ref);
+    let not_gating = note.jobs.iter().filter(|j| may_fail(j, &listed)).map(|j| j.job.clone()).collect();
     Ok(Some(run::Run::new(run::Planned {
         forge: forge.clone(),
         job: job.clone(),
@@ -1638,13 +1710,19 @@ fn warning_text(flaky: usize, quarantined: usize) -> String {
     if parts.is_empty() { "test warnings".into() } else { parts.join(", ") }
 }
 
+/// Whether `j` may fail without failing its run: as the definition it ran by says, and where the
+/// result doesn't say, as `listed` (`continue_on_error_jobs`) does.
+pub(crate) fn may_fail(j: &JobResult, listed: &[String]) -> bool {
+    j.continue_on_error.unwrap_or_else(|| listed.contains(&j.job))
+}
+
 /// A run's verdict from its jobs (mf-3mx). A continue-on-error job (mf-pvx.9) keeps its own result
 /// but decides nothing; a job pending on the newer main run that took it over keeps the run
 /// pending, unless another job failed or errored. A job skipped because main's head runs it
 /// (mf-myo.4) decides nothing either.
 pub(crate) fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, String) {
-    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !allowed.contains(&j.job) && !handed_to_head(j)).collect();
-    let let_through: Vec<&str> = note.jobs.iter().filter(|j| allowed.contains(&j.job) && j.status != "pass" && !handed_to_head(j)).map(|j| j.job.as_str()).collect();
+    let counted: Vec<&JobResult> = note.jobs.iter().filter(|j| !may_fail(j, allowed) && !handed_to_head(j)).collect();
+    let let_through: Vec<&str> = note.jobs.iter().filter(|j| may_fail(j, allowed) && j.status != "pass" && !handed_to_head(j)).map(|j| j.job.as_str()).collect();
     let count = |s: &str| counted.iter().filter(|j| j.status == s).count();
     let failed: Vec<&str> = counted.iter().filter(|j| j.status != "pass" && j.status != "pending").map(|j| j.job.as_str()).collect();
     let pending: Vec<&str> = counted.iter().filter(|j| j.status == "pending").map(|j| j.job.as_str()).collect();
@@ -1669,13 +1747,57 @@ pub(crate) fn verdict(note: &CiNote, allowed: &[String]) -> (&'static str, Strin
     (status, summary)
 }
 
-/// The commit's continue-on-error jobs on `git_ref`, as its workflows plan them.
+/// Every job any run of the commit on `git_ref` may have planned, over all its workflows: a
+/// push's, a merge queue's and each schedule's, on main as `publish_from_main_before` leaves them.
+/// `scheduled` names the workflows whose schedules' plan of a job counts over a push's.
+fn commit_plan(repo: &Path, sha: &str, git_ref: &str, scheduled: &[String]) -> Result<Vec<PlannedJob>> {
+    let files = workflow_files(repo, sha)?;
+    let all: Vec<String> = files.iter().map(|(stem, _)| stem.clone()).collect();
+    let mut jobs: Vec<PlannedJob> = vec![];
+    for trigger in [workflow::Trigger::Schedule(scheduled), workflow::Trigger::Queue, workflow::Trigger::Schedule(&all)] {
+        // Each workflow by itself: one that can't be planned says nothing about the others.
+        for file in files.iter() {
+            let mut plan = match workflow::plan_for(std::slice::from_ref(file), git_ref.trim_start_matches("refs/heads/"), trigger) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("mf ci: {}@{}: reading a workflow's plan: {e:#}", repo.display(), &sha[..12.min(sha.len())]);
+                    continue;
+                }
+            };
+            if git_ref == MAIN {
+                publish_from_main_before(repo, sha, trigger, &mut plan);
+            }
+            plan.retain(|j| !jobs.iter().any(|k| k.id == j.id));
+            jobs.append(&mut plan);
+        }
+    }
+    Ok(jobs)
+}
+
+/// The commit's jobs on `git_ref` that may fail without failing it (continue-on-error), whichever
+/// of its runs planned them: the one list every `verdict` is given, for the results that don't say
+/// it themselves (`may_fail`).
 pub(crate) fn continue_on_error_jobs(repo: &Path, sha: &str, git_ref: &str) -> Vec<String> {
-    match workflow_files(repo, sha).and_then(|f| workflow::plan(&f, git_ref.trim_start_matches("refs/heads/"))) {
+    match commit_plan(repo, sha, git_ref, &[]) {
         Ok(p) => p.into_iter().filter(|j| j.continue_on_error).map(|j| j.id).collect(),
         Err(e) => {
             eprintln!("mf ci: {}@{}: reading continue-on-error jobs: {e:#}", repo.display(), &sha[..12.min(sha.len())]);
             vec![]
+        }
+    }
+}
+
+/// `summary` for the end of `job` of `note`'s run, where mf no longer has the run's plan at hand:
+/// with why it publishes nothing, as the run would have said (`PlannedJob::summed_up`).
+pub(crate) fn summed_up(repo: &Path, note: &CiNote, job: &str, summary: String) -> String {
+    match commit_plan(repo, &note.sha, &note.git_ref, &fired(note)) {
+        Ok(p) => match p.iter().find(|j| j.id == job) {
+            Some(j) => j.summed_up(summary),
+            None => summary,
+        },
+        Err(e) => {
+            eprintln!("mf ci: {}@{}: reading job {job}'s plan: {e:#}", repo.display(), &note.sha[..12.min(note.sha.len())]);
+            summary
         }
     }
 }
@@ -1694,6 +1816,7 @@ pub(crate) fn settle_pending(forge: &Forge, repo_name: &str, repo: &Path, note: 
         return Ok(());
     }
     let c = crate::store::open(&forge.root.dir)?;
+    let head = note.clone();
     for j in note.jobs.iter_mut().filter(|j| j.status == "pending") {
         let Some(r) = crate::store::remote_for(&c, repo_name, &note.sha, note.run as i64, &j.job)? else { continue };
         let Some(by) = r.why.as_deref().and_then(superseder) else { continue };
@@ -1713,7 +1836,8 @@ pub(crate) fn settle_pending(forge: &Forge, repo_name: &str, repo: &Path, note: 
         {
             j.warnings = src.warnings.clone();
         }
-        j.summary = Some(format!("{SUPERSEDED}: {by} ran it, and its run {} ended {}", by_note.run, by_note.status));
+        let summary = format!("{SUPERSEDED}: {by} ran it, and its run {} ended {}", by_note.run, by_note.status);
+        j.summary = Some(summed_up(repo, &head, &j.job, summary));
     }
     Ok(())
 }
@@ -9030,7 +9154,11 @@ exit 55
 
     /// `crash_at_exit`: the old mf was up when its box ended and died before saving its verdict.
     fn ended_box_case_when(script: &str, report: ci_spawn::RestartEnd, workflow: &str, crash_at_exit: bool) -> (crate::testfx::Fx, tempfile::TempDir, tempfile::TempDir, crate::store::SpawnBox, String, &'static ci_spawn::Feed) {
-        let f = crate::testfx::fx();
+        ended_box_case_in(crate::testfx::fx(), script, report, workflow, crash_at_exit)
+    }
+
+    /// As `ended_box_case_when`, with what `f` already has.
+    fn ended_box_case_in(f: crate::testfx::Fx, script: &str, report: ci_spawn::RestartEnd, workflow: &str, crash_at_exit: bool) -> (crate::testfx::Fx, tempfile::TempDir, tempfile::TempDir, crate::store::SpawnBox, String, &'static ci_spawn::Feed) {
         let feed = ci_spawn::Feed::shared(0).unwrap();
         feed.offer_to_children("http://test/mcp").ok();
         let children = tempfile::tempdir().unwrap();
@@ -9189,7 +9317,7 @@ exit 55
     fn wait_for_ended_note(f: &crate::testfx::Fx, sha: &str) -> crate::base::CiNote {
         wait_for("the ended box's run to settle", || {
             let n = f.forge.ci_note(&f.bare, sha).ok().flatten()?;
-            let terminal = matches!(n.status.as_str(), "pass" | "fail" | "timeout" | "stopped");
+            let terminal = matches!(n.status.as_str(), "pass" | "fail" | "error" | "timeout" | "stopped");
             let requeued = n.status == "queued" && n.summary.as_deref() == Some(REQUEUED);
             (terminal || requeued).then_some(n)
         })
@@ -13111,6 +13239,191 @@ test -z "$(git ls-remote origin)"
     }
 
     /// The fixture's mf.toml with CI that runs on this host, plus [lfs] when `lfs` is given.
+/// A workflow with one job `name`, run `on`, that exits `exit`, allowed to fail or not.
+    fn one_job(on: &str, name: &str, exit: i32, allowed: bool) -> String {
+        let allowed = if allowed { "    continue-on-error: true\n" } else { "" };
+        format!("on:\n  {on}\njobs:\n  {name}:\n    runs-on: default\n{allowed}    steps:\n      - run: exit {exit}\n")
+    }
+
+    const NIGHTLY: &str = "schedule:\n    - cron: '0 3 * * *'";
+    const ON_MAIN: &str = "push:\n    branches: [main]";
+
+    fn run_scheduled(f: &crate::testfx::Fx, sha: &str, stem: &str) -> CiNote {
+        let job = crate::hooks::Job { pushed_by: "schedule".into(), scheduled: vec![stem.into()], ..push_job(MAIN, sha) };
+        run_commit(&f.forge, &job, None).unwrap();
+        f.forge.ci_note(&f.bare, sha).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_job_allowed_to_fail_stays_allowed_through_another_workflows_scheduled_run() {
+        // mf-oint: the run of one schedule keeps the others' results; which of those may fail
+        // is every workflow's to say, not the fired one's.
+        for (failed_on, allowed) in [(NIGHTLY, true), (ON_MAIN, true), (NIGHTLY, false), (ON_MAIN, false)] {
+            let f = crate::testfx::fx();
+            ci_config(&f, None);
+            f.commit_file("main", Some("main"), ".mf/workflows/push.yml", &one_job(ON_MAIN, "ok", 0, false));
+            f.commit_file("main", None, ".mf/workflows/a.yml", &one_job(failed_on, "flaky", 1, allowed));
+            // Publishes: its files wait for the run's gating jobs, which the failed job isn't one of.
+            let late = format!("on:\n  {NIGHTLY}\njobs:\n  late:\n    runs-on: default\n    steps:\n      - run: echo hi > out\n    publish:\n      package: p\n      version: ${{MF_SHA}}\n      files: [out]\n");
+            let before = f.commit_file("main", None, ".mf/workflows/b.yml", &late);
+            let sha = f.commit_file("main", None, "later", "x");
+            git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+            run_commit(&f.forge, &push_job(MAIN, &sha), None).unwrap();
+            if failed_on == NIGHTLY {
+                run_scheduled(&f, &sha, "a");
+            }
+            let note = run_scheduled(&f, &sha, "b");
+            assert_eq!(note.scheduled, ["b"], "{note:?}");
+            assert_eq!(main_job(&f, &sha, "a/flaky").status, "fail", "{note:?}");
+            assert_eq!(main_job(&f, &sha, "b/late").status, "pass", "{note:?}");
+            assert_eq!(note.status, if allowed { "pass" } else { "fail" }, "{failed_on} {allowed}: {note:?}");
+            if allowed {
+                until("the publish", || f.forge.package_version("r", "p", &sha).is_ok_and(|v| !v.unfinished));
+            }
+        }
+    }
+
+    /// The box case with the commit on main and its note a scheduled run's of `ci`; `change` has
+    /// the last word on the note.
+    fn scheduled_box_case(f: crate::testfx::Fx, script: &str, report: ci_spawn::RestartEnd, workflow: &str, change: impl FnOnce(&mut CiNote)) -> CiNote {
+        let (f, holder, _children, _record, sha, _feed) = ended_box_case_in(f, script, report, workflow, false);
+        git::update_ref(&f.bare, MAIN, &sha, &git::resolve(&f.bare, MAIN).unwrap().unwrap(), "test").unwrap();
+        change_note(&f, &sha, |n| {
+            n.git_ref = MAIN.into();
+            n.pushed_by = Some("schedule".into());
+            change(n);
+        });
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        let note = wait_for_ended_note(&f, &sha);
+        drop(holder);
+        note
+    }
+
+    #[test]
+    fn a_scheduled_run_taken_over_after_a_restart_is_planned_as_its_schedule() {
+        // mf-oint: planned as a push, a schedule-only workflow had no job to run. An older
+        // mf's note doesn't say which schedules fired; its unfinished jobs do.
+        for recorded in [true, false] {
+            for (exit, allowed, status) in [(0, false, "pass"), (7, true, "pass"), (7, false, "fail")] {
+                let report = if exit == 0 { ci_spawn::RestartEnd::Succeeded } else { ci_spawn::RestartEnd::Failed(exit) };
+                let workflow = one_job(NIGHTLY, "test", 0, allowed);
+                let note = scheduled_box_case(crate::testfx::fx(), &format!("exit {exit}\n"), report, &workflow, |n| {
+                    if recorded {
+                        n.scheduled = vec!["ci".into()];
+                    }
+                });
+                assert_eq!((note.status.as_str(), note.run), (status, 42), "{recorded} {exit} {allowed}: {note:?}");
+                assert_eq!(note.jobs[0].status, if exit == 0 { "pass" } else { "fail" }, "{note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_taken_over_scheduled_run_matches_its_jobs_to_the_plan_by_name() {
+        // mf-oint: a repo with both kinds. The note also holds a kept push job, listed first, and
+        // a job no plan has, which ends saying so.
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/workflows/push.yml", &one_job(ON_MAIN, "ok", 0, false));
+        let workflow = one_job(NIGHTLY, "test", 0, false);
+        let mut kept = None;
+        let note = scheduled_box_case(f, "exit 0\n", ci_spawn::RestartEnd::Succeeded, &workflow, |n| {
+            let test = n.jobs[0].clone();
+            let push = JobResult { job: "push/ok".into(), status: "pass".into(), run: Some(41), ..test.clone() };
+            let gone = JobResult { job: "ci/gone".into(), status: "queued".into(), ..test.clone() };
+            kept = Some(push.clone());
+            n.jobs = vec![push, gone, test];
+        });
+        assert_eq!(note.jobs.iter().map(|j| (j.job.as_str(), j.status.as_str())).collect::<Vec<_>>(), [("ci/test", "pass"), ("push/ok", "pass"), ("ci/gone", "error")], "{note:?}");
+        assert_eq!(note.status, "error", "{note:?}");
+        assert_eq!(Some(&note.jobs[1]), kept.as_ref(), "the kept job is as it was");
+        assert!(note.jobs[2].summary.as_deref().unwrap().contains("no longer plans this job"), "{note:?}");
+    }
+
+    #[test]
+    fn a_job_is_judged_by_the_continue_on_error_of_the_definition_that_ran_it() {
+        // mf-oint review: on main the scheduled run runs `pub` as main had it, gating; the merged
+        // commit's push trigger and continue-on-error must not let it through, then or later.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let publishes = |job: &str, run: &str, package: &str, allowed: &str| format!("  {job}:\n    runs-on: default\n{allowed}    steps:\n      - run: {run}\n    publish:\n      package: {package}\n      version: ${{MF_SHA}}\n      files: [out]\n");
+        let w = |on: &str, allowed: &str| format!("on:\n  {on}\njobs:\n{}{}", publishes("pub", "exit 1", "p", allowed), publishes("other", "echo hi > out", "q", ""));
+        f.commit_file("main", Some("main"), ".mf/workflows/push.yml", &one_job(ON_MAIN, "ok", 0, false));
+        f.commit_file("main", None, ".mf/workflows/x.yml", &one_job(NIGHTLY, "fine", 0, false));
+        let before = f.commit_file("main", None, ".mf/workflows/w.yml", &w(NIGHTLY, ""));
+        let sha = f.commit_file("main", None, ".mf/workflows/w.yml", &w(&format!("{NIGHTLY}\n  {ON_MAIN}"), "    continue-on-error: true\n"));
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &before, git::ZERO, "test").unwrap();
+        for stem in ["w", "x"] {
+            let note = run_scheduled(&f, &sha, stem);
+            assert_eq!(main_job(&f, &sha, "w/pub").status, "fail", "{note:?}");
+            assert_eq!(note.status, "fail", "{stem}: {note:?}");
+            assert!(f.forge.package_version("r", "q", &sha).is_err(), "{stem}: q stays unpublished");
+        }
+    }
+
+    #[test]
+    fn a_workflow_that_cant_be_planned_does_not_empty_the_others_allowed_jobs() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/workflows/push.yml", &one_job(ON_MAIN, "flaky", 1, true));
+        let bad = format!("on:\n  {NIGHTLY}\njobs:\n  b:\n    runs-on: default\n    needs: [nothing]\n    steps:\n      - run: 'true'\n");
+        let sha = f.commit_file("main", None, ".mf/workflows/bad.yml", &bad);
+        assert_eq!(continue_on_error_jobs(&f.bare, &sha, MAIN), ["push/flaky"]);
+    }
+
+    #[test]
+    fn the_fired_schedules_of_an_older_note_leave_out_the_kept_jobs() {
+        let n: CiNote = serde_json::from_value(serde_json::json!({ "status": "running", "run": 2, "sha": "a", "ref": MAIN, "started": now(), "log": "", "pushed_by": "schedule", "jobs": [
+            { "job": "new/a", "runs_on": "p", "status": "running" },
+            { "job": "kept/b", "runs_on": "p", "status": "pass", "run": 1 },
+        ] })).unwrap();
+        assert_eq!(fired(&n), ["new"]);
+    }
+
+    #[test]
+    fn a_taken_over_run_keeps_what_its_job_was_started_with() {
+        // The job was started gating; what the commit's workflows say of it now doesn't count.
+        let note = scheduled_box_case(crate::testfx::fx(), "exit 7\n", ci_spawn::RestartEnd::Failed(7), &one_job(NIGHTLY, "test", 0, true), |n| {
+            n.jobs[0].continue_on_error = Some(false);
+        });
+        assert_eq!(note.status, "fail", "{note:?}");
+    }
+
+    #[test]
+    fn a_taken_over_run_that_cant_be_planned_ends_its_open_jobs() {
+        let note = scheduled_box_case(crate::testfx::fx(), "exit 0\n", ci_spawn::RestartEnd::Succeeded, "on: [\n", |n| n.scheduled = vec!["ci".into()]);
+        assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("error", "error"), "{note:?}");
+    }
+
+    #[test]
+    fn a_job_finished_without_the_runs_plan_still_says_why_it_published_nothing() {
+        // mf-oint: a runner job finished after a restart, and one settled from a newer head's run.
+        let f = crate::testfx::fx();
+        let flow = "jobs:\n  b:\n    steps:\n      - run: 'true'\n    publish:\n      package: p\n      version: v\n      files: [a]\n";
+        f.commit_file("main", Some("main"), ".mf/workflows/w.yml", flow);
+        let sha = f.commit_file("main", None, "older", "x");
+        let newer = f.commit_file("main", None, "newer", "x");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let add = |run: i64| {
+            let job = crate::store::RemoteJob { profile: "p".into(), repo: "r".into(), sha: sha.clone(), git_ref: MAIN.into(), job: "w/b".into(), run, script: "true".into(), env: "{}".into(), timeout_s: 60, log: f.d.path().join("log").display().to_string(), id: 0, state: "queued".into(), claimed_by: None, claimed_at: None, beat: None, exit_code: None, timed_out: None, why: None, created: chrono::Utc::now().timestamp() };
+            crate::store::remote_add(&c, &job).unwrap()
+        };
+        let note = |sha: &str, run: u64, job: &str, status: &str| {
+            let n: CiNote = serde_json::from_value(serde_json::json!({ "status": status, "run": run, "sha": sha, "ref": MAIN, "started": now(), "log": "", "jobs": [{ "job": job, "runs_on": "p", "status": status }] })).unwrap();
+            f.forge.write_ci_note(&f.bare, &n).unwrap();
+            n
+        };
+        let why = "; publishes nothing: mf has no record of main before this merge";
+        note(&sha, 7, "w/b", "running");
+        c.execute("UPDATE remote_jobs SET state = 'done', exit_code = 0 WHERE id = ?1", [add(7)]).unwrap();
+        crate::ci_workers::adopt(&f.forge, "r", &sha).unwrap();
+        assert_eq!(main_job(&f, &sha, "w/b").summary, Some(format!("exit 0{why}")));
+        let mut pending = note(&sha, 8, "w/b", "pending");
+        crate::store::remote_end(&c, add(8), &format!("{SUPERSEDED}: {} runs it", &newer[..12])).unwrap();
+        note(&newer, 9, "w/b", "pass");
+        settle_pending(&f.forge, "r", &f.bare, &mut pending).unwrap();
+        assert!(pending.jobs[0].summary.as_deref().unwrap().ends_with(why), "{pending:?}");
+    }
+
     fn ci_config(f: &crate::testfx::Fx, lfs: Option<&crate::testfx::FakeS3>) {
         let mut cfg = "[ci]\nsandbox = \"none\"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n".to_string();
         if let Some(s3) = lfs {

@@ -1061,8 +1061,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     let again = note.pushed_by.as_deref() != Some("schedule") && cut.iter().all(|j| j.box_started.is_none() || j.attempt.unwrap_or(1) < REQUEUE_MAX);
     // A run that never had a box was only waiting for one (mf-8o9.2): nothing of it was cut
     // off, so it isn't marked or counted as interrupted. It is queued again, as it was.
-    // (A scheduled run, which `again` leaves out, is marked as before: its job can't be built
-    // from its note, since a rerun would plan other workflows.)
+    // (A scheduled run, which `again` leaves out, is marked as before: it isn't queued again.)
     let never_started = note.status == "queued" && cut.iter().all(|j| j.box_started.is_none());
     // ...but only so many times in quick succession (mf-w82b): a run cut off soon after it was
     // taken, each time, may be what stops the server, and past the cap it ends below with
@@ -1226,6 +1225,7 @@ pub(crate) fn adopt(forge: &Forge, repo_name: &str, sha: &str) -> Result<()> {
             Err(e) => ("error", format!("{e:#}")),
         };
         let mut note = forge.ci_note(&repo, sha).map_err(|e| anyhow::anyhow!("{e:?}"))?.context("its note is gone")?;
+        let summary = crate::ci::summed_up(&repo, &note, &job, summary);
         if let Some(j) = note.jobs.iter_mut().find(|j| j.job == job) {
             j.status = status.into();
             j.summary = Some(summary);
