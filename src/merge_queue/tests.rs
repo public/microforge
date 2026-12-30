@@ -4123,6 +4123,176 @@
     }
 
     #[test]
+    fn an_earlier_signature_is_carried_only_to_a_change_that_can_be_signed() {
+        use crate::approvals::testing::MemoryApprovals;
+        use crate::approvals::Signable;
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        let full = "refs/heads/agent/human";
+        let at = |sha: &str| {
+            let main = git::resolve(&f.bare, MAIN).unwrap();
+            crate::policy::merge_action("r", full, sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths).unwrap())
+        };
+        let old = at(&head);
+        f.commit_file("main", Some("main"), "NOTES", "unrelated\n");
+        f.git(&["checkout", "-q", "-B", "rebased", &head]);
+        f.git(&["rebase", "-q", "main"]);
+        let sha = f.publish("rebased");
+        let approvals = MemoryApprovals::pending();
+        *approvals.starts.borrow_mut() = vec![("signed".to_string(), old)];
+        let main = git::resolve(&f.bare, MAIN).unwrap();
+        let carried = |signable: Signable| {
+            *approvals.signable.borrow_mut() = signable;
+            f.forge.approval_carried_over(&f.bare, &f.owner, full, &sha, main.as_deref(), &paths, &at(&sha), &approvals)
+        };
+        assert_eq!(carried(Signable::Yes).unwrap().as_deref(), Some("signed"));
+        assert_eq!(carried(Signable::No("too long".into())).unwrap(), None);
+        assert!(carried(Signable::Unread("git failed".into())).is_err(), "no answer is not a no");
+    }
+
+    /// A new version of the protected file, too long to be shown whole, on `agent/human`.
+    fn too_long_to_show(f: &crate::testfx::Fx) -> String {
+        let mut big = String::from("name: build\nrun: |\n");
+        for i in 0..9000 {
+            big.push_str(&format!("  echo protected line {i:05} abcdefghijklmnopqrstuvwxyz\n"));
+        }
+        let head = f.commit_file("agent/human", Some("agent/human"), ".mf/workflows/build.yml", &big);
+        f.note_on(&head, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        head
+    }
+
+    fn when_green_on(f: &crate::testfx::Fx, sha: &str) {
+        let w = WhenGreen { repo: "r".into(), git_ref: "refs/heads/agent/human".into(), sha: sha.into(), by: "alex".into(), on_behalf_of: None, at: crate::base::now(), seen: None };
+        record_when_green(&f.forge, &w).unwrap();
+    }
+
+    #[test]
+    fn a_request_that_waits_for_what_cant_be_signed_asks_nobody_and_stands() {
+        let f = fx();
+        human_only_branch(&f);
+        let head = too_long_to_show(&f);
+        when_green_on(&f, &head);
+        sweep_when_green_all(&f.forge).unwrap();
+        assert_eq!(waiting_passkeys(&f), 0, "nobody is asked");
+        assert_eq!(when_green_requests(&f.forge).unwrap().len(), 1, "the request stays");
+        // Its row says why, not that a passkey is waited for.
+        let (row, _) = board_row(&f, "agent/human");
+        assert!(row["waits"][0]["text"].as_str().unwrap().starts_with("Can't be signed: "), "{row}");
+    }
+
+    #[test]
+    fn an_open_ask_for_what_cant_be_signed_is_not_on_the_dashboard() {
+        let f = fx();
+        let (head, paths) = human_only_branch(&f);
+        for listed in [1, 0] {
+            // The second time round the branch holds a version that can't be shown whole.
+            let sha = if listed == 1 { head.clone() } else { too_long_to_show(&f) };
+            let main = git::resolve(&f.bare, MAIN).unwrap();
+            let action = crate::policy::merge_action("r", "refs/heads/agent/human", &sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), &sha, &paths).unwrap());
+            when_green_on(&f, &sha);
+            // An ask made before this check, or by a client that didn't go through it.
+            crate::passkeys::approval_for(&f.forge.root, "alex", "alex", &action).unwrap().unwrap_err();
+            assert_eq!(crate::passkeys::waiting_for(&f.forge.root, "alex").unwrap().len(), listed, "{sha}");
+        }
+    }
+
+    #[test]
+    fn a_queued_branch_that_moves_to_what_cant_be_signed_is_dropped_and_nobody_is_asked() {
+        let f = fx();
+        let (head, _) = human_only_branch(&f);
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let head2 = too_long_to_show(&f);
+        f.forge.review_with_queue(&rev1(), "r", "agent/human", "approve", None, true).unwrap();
+        let asked = waiting_passkeys(&f);
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "{head2}: {e:?}");
+        assert!(e.why.contains("can't be signed"), "{}", e.why);
+        assert_eq!(waiting_passkeys(&f), asked);
+    }
+
+    #[test]
+    fn a_moved_head_that_cant_be_checked_stays_queued_and_is_checked_again() {
+        let f = fx();
+        let (head, _) = human_only_branch(&f);
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "reviewers = [\"rev1\"]\n");
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap_err();
+        passkey_approved(&f, "refs/heads/agent/human", &head);
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let head2 = f.commit_file("agent/human", Some("agent/human"), ".mf/workflows/build.yml", "name: build\njobs: {}\n");
+        f.note_on(&head2, "refs/heads/agent/human", "pass", 5, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&rev1(), "r", "agent/human", "approve", None, true).unwrap();
+        for _ in 0..2 {
+            crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+            step(&f.forge).unwrap();
+            let e = f.entry("agent/human");
+            assert!(e.open() && e.why.contains("waiting to try again"), "{e:?}");
+            assert_ne!(e.approved.as_deref(), Some(head2.as_str()), "not taken unchecked: {e:?}");
+        }
+        crate::git::fail_diff_with_for_test(None);
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert!(e.state == "dropped" && e.why.contains("passkey approval: asked again"), "read at last: {e:?}");
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_signed_is_not_asked_for_and_not_queued() {
+        let f = fx();
+        human_only_branch(&f);
+        let mut big = String::from("name: build\nrun: |\n");
+        for i in 0..9000 {
+            big.push_str(&format!("  echo protected line {i:05} abcdefghijklmnopqrstuvwxyz\n"));
+        }
+        let head = f.commit_file("agent/human", None, ".mf/workflows/build.yml", &big);
+        f.note_on(&head, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        let needed = passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &head, "alex").unwrap().unwrap();
+        assert!(needed.cant.as_deref().is_some_and(|w| w.contains("split")), "{needed:?}");
+        assert_eq!(super::unsignable(&f.forge, &f.bare, "r", "refs/heads/agent/human", &head), needed.cant);
+        for when_green in [false, true] {
+            let branches = ["agent/human".to_string()];
+            let err = if when_green { add_when_green(&f.forge, &f.owner, "r", &branches).map(|_| ()) } else { add(&f.forge, &f.owner, "r", &branches, false).map(|_| ()) }.unwrap_err();
+            assert!(format!("{err:#}").contains("can't be signed"), "{err:#}");
+        }
+        assert_eq!(waiting_passkeys(&f), 0, "nobody is asked");
+        assert!(load(&f.forge).unwrap().is_empty() && when_green_requests(&f.forge).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_signed_branch_with_several_merge_bases_keeps_its_signature_and_is_asked_once_at_landing() {
+        let f = fx();
+        enrol_alex(&f);
+        f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+        f.commit_file("main", None, ".mf/workflows/build.yml", "name: build\nrun: main\n");
+        // Each side takes the other's earlier commit: two merge bases.
+        let side = f.commit_file("side", Some("main"), "side", "s\n");
+        let other = f.commit_file("main", Some("main"), "other", "m\n");
+        f.commit_file("agent/human", Some(&side), ".mf/workflows/build.yml", "name: build\nrun: signed\n");
+        f.git(&["merge", "-q", "--no-ff", "-m", "take main", &other]);
+        let head = f.publish("agent/human");
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--no-ff", "-m", "take side", &side]);
+        f.publish("main");
+        assert_eq!(git::merge_bases(&f.bare, &git::resolve(&f.bare, MAIN).unwrap().unwrap(), &head).unwrap().len(), 2);
+        f.note_on(&head, "refs/heads/agent/human", "pass", 1, "2999-01-01T00:00:00Z");
+        f.forge.review_with_queue(&f.owner, "r", "agent/human", "approve", None, true).unwrap();
+        approve_passkey(&f, "old-passkey", "refs/heads/agent/human", &head, &[".mf/workflows/build.yml".to_string()], "approved");
+        assert_eq!(passkey_needed(&f.forge, &f.bare, "r", "refs/heads/agent/human", &head, "alex").unwrap(), None, "signed");
+        add(&f.forge, &f.owner, "r", &["agent/human".to_string()], false).unwrap();
+        step(&f.forge).unwrap();
+        let cand = f.entry("agent/human").sha.unwrap();
+        f.note_on(&cand, "refs/heads/agent/human", "pass", 2, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let e = f.entry("agent/human");
+        assert_eq!(e.state, "dropped", "what lands is compared from main: {e:?}");
+        assert_eq!(waiting_passkeys(&f), 1, "asked once more");
+    }
+
+    #[test]
     fn signing_an_ask_left_open_while_main_changed_the_same_file_does_not_land_the_merged_version() {
         // mf-o17n: mf asked alex for the branch's change to build.yml; before alex signed, main
         // changed the same file elsewhere. Signing the old action (still open on the page) covers
@@ -6241,6 +6411,10 @@ impl crate::approvals::Approvals for PauseOnAsk<'_> {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.inner.ask(action)
+    }
+
+    fn signable(&self, action: &str) -> crate::approvals::Signable {
+        self.inner.signable(action)
     }
 
     fn state(&self, ask: &crate::approvals::Ask) -> crate::base::Result<crate::approvals::Approval> {

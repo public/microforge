@@ -308,6 +308,12 @@ impl<'a> Repo<'a> {
         protected && !self.forge.passkey_signed(self.name, &repo, full, sha)
     }
 
+    /// Why nobody can sign for `sha`'s protected files, when nobody can.
+    fn unsignable(&self, full: &str, sha: &str) -> Option<String> {
+        let repo = self.forge.root.repo_path(self.name).ok()?;
+        crate::merge_queue::unsignable(self.forge, &repo, self.name, full, sha)
+    }
+
     /// When the queue dropped `full` at `sha` saying `why`: the audit log's own time.
     fn dropped_at(&self, full: &str, sha: &str, why: &str) -> Option<i64> {
         let times = self.drop_times.get_or_init(|| {
@@ -384,6 +390,9 @@ impl<'a> Repo<'a> {
                 });
             }
             _ => {}
+        }
+        if b.passkey.is_some() {
+            b.unsignable = self.unsignable(full, sha);
         }
         branch_waits(&b, chrono::Utc::now().timestamp())
     }

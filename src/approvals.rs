@@ -36,12 +36,34 @@ pub enum Approval {
     Expired,
 }
 
+/// Whether a protected merge can be signed as things stand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signable {
+    Yes,
+    /// What the person would sign can't be shown whole: the reason.
+    No(String),
+    /// It can't be checked now: nothing is signed, and no request is ended for it.
+    Unread(String),
+}
+
+impl Signable {
+    /// Why nothing is signed now, if nothing is.
+    pub fn refusal(self) -> Option<String> {
+        match self {
+            Signable::Yes => None,
+            Signable::No(why) | Signable::Unread(why) => Some(why),
+        }
+    }
+}
+
 pub trait Approvals {
     /// What this adapter guarantees about approvals (mf-01i.3).
     fn capabilities() -> Capabilities where Self: Sized;
 
     /// Ask for `action`, or find the approval already given or waiting for it.
     fn ask(&self, action: &Action) -> Result<Ask>;
+    /// Whether `action` can be signed now: all of what it covers can be shown.
+    fn signable(&self, action: &str) -> Signable;
     /// The approval's state now.
     fn state(&self, ask: &Ask) -> Result<Approval>;
     /// Earlier approved actions of `user` starting with `prefix`, newest first (for an approval
@@ -82,6 +104,10 @@ impl Approvals for MfApprovals<'_> {
         }
     }
 
+    fn signable(&self, action: &str) -> Signable {
+        crate::passkeys::merge_signable(self.root, action)
+    }
+
     fn state(&self, ask: &Ask) -> Result<Approval> {
         match crate::passkeys::approval_state(self.root, &ask.user, &ask.action, &ask.id)? {
             "approved" => Ok(Approval::Approved(Proof { id: ask.id.clone() })),
@@ -109,15 +135,16 @@ pub(crate) mod testing {
     /// An in-memory `Approvals` for tests: asks recorded, each ask in one chosen state.
     pub struct MemoryApprovals {
         outcome: RefCell<Approval>,
-        starts: RefCell<Vec<(String, String)>>,
+        pub starts: RefCell<Vec<(String, String)>>,
         pub asks: RefCell<Vec<Action>>,
         pub states: Cell<usize>,
+        pub signable: RefCell<Signable>,
         next: Cell<usize>,
     }
 
     impl MemoryApprovals {
         pub fn new(outcome: Approval) -> Self {
-            Self { outcome: RefCell::new(outcome), starts: RefCell::new(vec![]), asks: RefCell::new(vec![]), states: Cell::new(0), next: Cell::new(0) }
+            Self { outcome: RefCell::new(outcome), starts: RefCell::new(vec![]), asks: RefCell::new(vec![]), states: Cell::new(0), signable: RefCell::new(Signable::Yes), next: Cell::new(0) }
         }
 
         pub fn pending() -> Self {
@@ -139,6 +166,10 @@ pub(crate) mod testing {
             let n = self.next.get() + 1;
             self.next.set(n);
             Ok(Ask { id: format!("ask-{n}"), url: format!("http://passkey.test/approve/ask-{n}"), user: action.user.clone(), action: action.text.clone() })
+        }
+
+        fn signable(&self, _action: &str) -> Signable {
+            self.signable.borrow().clone()
         }
 
         fn state(&self, ask: &Ask) -> Result<Approval> {

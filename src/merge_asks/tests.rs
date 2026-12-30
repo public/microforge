@@ -114,6 +114,78 @@ fn refusal(r: Result<Value, Error>) -> String {
 }
 
 #[test]
+fn a_protected_diff_too_long_to_show_waits_to_be_split() {
+    let (t, _) = setup();
+    let mut big = String::from("name: build\nrun: |\n");
+    for i in 0..9000 {
+        big.push_str(&format!("  echo protected line {i:05} abcdefghijklmnopqrstuvwxyz\n"));
+    }
+    let head = t.f.commit_file(BRANCH, None, WF, &big);
+    t.green(&head);
+    let asked = add_when_green(&t.f.forge, &t.f.owner, "r", &[BRANCH.to_string()]).unwrap_err();
+    assert!(format!("{asked:?}").contains("split"), "{asked:?}");
+    assert!(t.need().is_none(), "it isn't asked for");
+    // One asked before mf stopped asking for these: still shown, and never signed.
+    let main = crate::git::resolve(&t.f.bare, MAIN).unwrap().unwrap();
+    let paths = vec![WF.to_string()];
+    let digest = crate::policy::protected_digest(&t.f.bare, Some(&main), &head, &paths).unwrap();
+    let old = crate::policy::merge_action("r", FULL, &head, &paths, &digest);
+    let id = crate::passkeys::approval_for(&t.f.forge.root, "alex", "mf", &old).unwrap().unwrap_err()["id"].as_str().unwrap().to_string();
+    let v = t.view(&id);
+    assert_eq!(v["state"].as_str(), Some("open"), "{v}");
+    let r = &v["review"];
+    assert_eq!((r["diff_ok"].as_bool(), r["diff_cut"].as_bool()), (Some(false), Some(true)), "{r}");
+    assert!(r["diff_hidden_bytes"].as_u64().unwrap() > 0, "{r}");
+    assert!(r["diff"].as_str().unwrap().len() <= 400_000, "{r}");
+    assert!(r["problem"].as_str().unwrap().contains("split to be approved"), "{r}");
+    for refused in [refusal(t.challenge(&id)), refusal(t.finish(&id, &json!({})))] {
+        assert!(refused.contains("bytes are not shown") && refused.contains("split"), "{refused}");
+    }
+    t.sql().execute("UPDATE approvals SET state = 'approved' WHERE id = ?1", [&id]).unwrap();
+    let action = t.row(&id).action.clone();
+    let main_before = git_resolve(&t.f.bare, "main");
+    let refused = refusal(t.f.forge.merge(&t.f.owner, "r", BRANCH));
+    assert!(refused.contains("split"), "{refused}");
+    assert_eq!(git_resolve(&t.f.bare, "main"), main_before, "main did not move");
+    assert!(crate::merge_queue::passkey_needed(&t.f.forge, &t.f.bare, "r", FULL, &head, "alex").unwrap().is_some(), "the queue still holds it");
+    let refused = crate::passkeys::approval_state(&t.f.forge.root, "alex", &action, &id).unwrap_err().to_string();
+    assert!(refused.contains("split"), "{refused}");
+    let refused = match crate::passkeys::approval_for(&t.f.forge.root, "alex", "mf", &action) {
+        Err(Error::Refused(v)) => v["error"].as_str().unwrap().to_string(),
+        other => panic!("not refused: {other:?}"),
+    };
+    assert!(refused.contains("split"), "{refused}");
+    assert!(t.need().is_none(), "nobody is left to approve what can't be signed");
+}
+
+#[test]
+fn a_protected_diff_git_cannot_print_is_refused_and_not_shown() {
+    let (t, _) = setup();
+    t.ask();
+    let id = t.need().unwrap();
+    crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+    let v = t.view(&id);
+    assert_eq!(v["state"].as_str(), Some("open"), "{v}");
+    assert_eq!(v["review"]["diff_ok"].as_bool(), Some(false), "{v}");
+    assert!(v["review"]["diff"].is_null(), "no error text stands in the diff box: {v}");
+    let problem = v["review"]["problem"].as_str().unwrap();
+    assert!(problem.contains("mf can't show the protected change"), "{problem}");
+    crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+    let refused = refusal(t.challenge(&id));
+    assert!(refused.contains("mf can't show the protected change"), "{refused}");
+    crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+    let refused = refusal(t.finish(&id, &json!({})));
+    assert!(refused.contains("mf can't show the protected change"), "{refused}");
+    t.sql().execute("UPDATE approvals SET state = 'approved' WHERE id = ?1", [&id]).unwrap();
+    let main_before = git_resolve(&t.f.bare, "main");
+    crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+    let refused = refusal(t.f.forge.merge(&t.f.owner, "r", BRANCH));
+    assert!(refused.contains("mf can't show the protected change"), "{refused}");
+    assert_eq!(git_resolve(&t.f.bare, "main"), main_before, "main did not move");
+    crate::git::fail_diff_with_for_test(None);
+}
+
+#[test]
 fn signing_archiving_restoring_and_queueing_asks_for_a_new_approval() {
     let _serial = crate::archive::test_serial();
     let (t, _) = setup();

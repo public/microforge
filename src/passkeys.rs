@@ -262,6 +262,9 @@ pub fn approval_for(root: &Root, user: &str, asked_by: &str, action: &str) -> Re
             .map_err(|e| Error::Internal(e.into()))
     };
     if let Some(id) = found("approved")? {
+        if let Some(why) = merge_signable(root, action).refusal() {
+            return Err(Error::Refused(json!({ "error": why })));
+        }
         return Ok(Ok(id));
     }
     let waiting = |id: &str| -> Result<Value, Error> {
@@ -304,7 +307,7 @@ pub fn approved_starting(root: &Root, user: &str, prefix: &str) -> Result<Vec<(S
     let mut st = c
         .prepare("SELECT id, action FROM approvals WHERE user = ?1 AND state = 'approved' AND substr(action, 1, length(?2)) = ?2 ORDER BY created DESC")
         .map_err(|e| Error::Internal(e.into()))?;
-    let rows = st.query_map(rusqlite::params![user, prefix], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| Error::Internal(e.into()))?.filter_map(|r| r.ok()).collect();
+    let rows: Vec<(String, String)> = st.query_map(rusqlite::params![user, prefix], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| Error::Internal(e.into()))?.filter_map(|r| r.ok()).collect();
     Ok(rows)
 }
 
@@ -318,11 +321,12 @@ pub fn waiting_for(root: &Root, user: &str) -> Result<Vec<Value>, Error> {
     for a in crate::merge_asks::live(&c, Some(user)).map_err(|e| Error::Internal(e.into()))? {
         if let Some(m) = a.merge() {
             let stands = matches!(crate::merge_asks::standing(root, &c, &a, true), Standing::Open | Standing::Unreadable);
-            if !stands || !branches.insert((m.repo, m.git_ref)) {
+            // One that can never be signed as it is waits for nobody.
+            if !stands || matches!(merge_signable(root, &a.action), Signable::No(_)) || !branches.insert((m.repo, m.git_ref)) {
                 continue;
             }
         }
-        out.push(json!({ "id": a.id, "action": a.action, "asked_by": a.asked_by, "created": a.created, "url": format!("/ui/approve/{}", a.id) }));
+        out.push(json!({ "id": a.id, "action": a.action, "shown": spelled(&a.action), "asked_by": a.asked_by, "created": a.created, "url": format!("/ui/approve/{}", a.id) }));
     }
     Ok(out)
 }
@@ -370,6 +374,11 @@ pub fn approval_state(root: &Root, user: &str, action: &str, id: &str) -> Result
     if a.state == "waiting" && a.expires <= now() {
         return Ok("expired");
     }
+    if a.state == "approved"
+        && let Some(why) = merge_signable(root, action).refusal()
+    {
+        return Err(Error::Refused(json!({ "error": why })));
+    }
     Ok(match a.state.as_str() {
         "waiting" => "waiting",
         "approved" => "approved",
@@ -377,40 +386,234 @@ pub fn approval_state(root: &Root, user: &str, action: &str, id: &str) -> Result
     })
 }
 
+const SHOWN: usize = 400_000;
+
+use crate::approvals::Signable;
+
+/// Characters that can hide or reorder what a page shows, or that it shows as nothing.
+fn unsafe_char_reason(ch: char) -> Option<&'static str> {
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180F | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F
+            | 0x3164 | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF
+    ) {
+        return Some("right-to-left or invisible formatting characters");
+    }
+    // A space that isn't the ordinary one, or a blank that looks like it: a shell doesn't split
+    // words on it, so what reads as a comment may run.
+    if matches!(cp, 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x2800 | 0x3000) {
+        return Some("spaces or blanks other than the ordinary space");
+    }
+    ch.is_control().then_some("control characters")
+}
+
+fn unsafe_text_reason(s: &str) -> Option<&'static str> {
+    s.chars().find_map(unsafe_char_reason)
+}
+
+fn spelling(ch: char) -> String {
+    format!("<U+{:04X}>", ch as u32)
+}
+
+/// One line of text with each such character written out.
+fn spelled(s: &str) -> String {
+    s.chars().map(|ch| if unsafe_char_reason(ch).is_some() { spelling(ch) } else { ch.to_string() }).collect()
+}
+
+/// A diff as it is shown: each such character but newline and tab written out, and where each
+/// one stands, so the page can draw it apart from the same letters typed as text.
+struct Marked {
+    text: String,
+    /// (byte offset, UTF-16 offset, length) of each written-out character in `text`.
+    marks: Vec<(usize, usize, usize)>,
+}
+
+fn mark_hidden(diff: &str) -> Marked {
+    let mut out = Marked { text: String::with_capacity(diff.len()), marks: vec![] };
+    let mut units = 0;
+    for ch in diff.chars() {
+        if !matches!(ch, '\n' | '\t') && unsafe_char_reason(ch).is_some() {
+            let s = spelling(ch);
+            out.marks.push((out.text.len(), units, s.len()));
+            units += s.len();
+            out.text.push_str(&s);
+        } else {
+            units += ch.len_utf16();
+            out.text.push(ch);
+        }
+    }
+    out
+}
+
+fn plain_line(s: &str) -> String {
+    let cleaned: String = s.chars().map(|ch| if unsafe_char_reason(ch).is_some() { ' ' } else { ch }).collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() > 200 {
+        let mut out: String = joined.chars().take(200).collect();
+        out.push('…');
+        out
+    } else {
+        joined
+    }
+}
+
+/// What the approval page can show of a protected diff, and whether it is whole and safe to sign.
+enum ProtectedDiff {
+    Whole(Marked),
+    Cut { first: Marked, marked: usize, hidden_bytes: usize },
+    Unshowable(String),
+    /// git couldn't say now: nothing is signed, and nothing is concluded about the change.
+    Unread(String),
+}
+
+impl ProtectedDiff {
+    fn signable(&self) -> bool {
+        matches!(self, ProtectedDiff::Whole(_))
+    }
+
+    fn shown(&self) -> Option<&Marked> {
+        match self {
+            ProtectedDiff::Whole(d) => Some(d),
+            ProtectedDiff::Cut { first, .. } => Some(first),
+            ProtectedDiff::Unshowable(_) | ProtectedDiff::Unread(_) => None,
+        }
+    }
+
+    /// How many characters of the whole diff are written out.
+    fn marked(&self) -> usize {
+        match self {
+            ProtectedDiff::Whole(d) => d.marks.len(),
+            ProtectedDiff::Cut { marked, .. } => *marked,
+            _ => 0,
+        }
+    }
+
+    fn note(&self) -> Option<String> {
+        match self.marked() {
+            0 => None,
+            1 => Some("1 character in this diff can't be seen or changes how text reads. It is written out as a marked <U+…> code.".into()),
+            n => Some(format!("{n} characters in this diff can't be seen or change how text reads. Each is written out as a marked <U+…> code.")),
+        }
+    }
+
+    fn cut(&self) -> bool {
+        matches!(self, ProtectedDiff::Cut { .. })
+    }
+
+    fn hidden_bytes(&self) -> Option<usize> {
+        match self {
+            ProtectedDiff::Cut { hidden_bytes, .. } => Some(*hidden_bytes),
+            _ => None,
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        match self {
+            ProtectedDiff::Whole(_) => None,
+            ProtectedDiff::Cut { first, hidden_bytes, .. } => Some(format!(
+                "Only the first {} bytes of this protected diff are shown; {} bytes are not shown. This change has to be split to be approved.",
+                first.text.len(),
+                hidden_bytes
+            )),
+            ProtectedDiff::Unshowable(why) | ProtectedDiff::Unread(why) => Some(why.clone()),
+        }
+    }
+}
+
+fn protected_diff(dir: &std::path::Path, base: &str, sha: &str, paths: &[String]) -> ProtectedDiff {
+    for p in paths {
+        if let Some(what) = unsafe_text_reason(p) {
+            return ProtectedDiff::Unshowable(format!("mf can't show the protected change, so it can't be signed: a protected path contains {what}. Rename it."));
+        }
+    }
+    let bytes = match crate::git::diff_of_paths_bytes(dir, base, sha, paths) {
+        Ok(b) => b,
+        Err(e) => {
+            let why = plain_line(&format!("{e:#}"));
+            let detail = if why.is_empty() { String::new() } else { format!(": {why}") };
+            return ProtectedDiff::Unread(format!("mf can't show the protected change, so it can't be signed{detail}."));
+        }
+    };
+    if bytes.contains(&0) {
+        return ProtectedDiff::Unshowable("mf can't show the protected change, so it can't be signed: it contains binary data. Split that out of the change.".into());
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(_) => return ProtectedDiff::Unshowable("mf can't show the protected change, so it can't be signed: it contains binary data or bytes that aren't text. Split that out of the change.".into()),
+    };
+    if text.is_empty() && !paths.is_empty() {
+        return ProtectedDiff::Unshowable("mf can't show the protected change, so it can't be signed: git returned no diff.".into());
+    }
+    let mut shown = mark_hidden(&text);
+    if shown.text.len() > SHOWN {
+        let mut n = SHOWN;
+        while n > 0 && !shown.text.is_char_boundary(n) {
+            n -= 1;
+        }
+        // A written-out character is shown whole or not at all.
+        if let Some(&(at, ..)) = shown.marks.iter().find(|&&(at, _, len)| at < n && n < at + len) {
+            n = at;
+        }
+        let hidden_bytes = shown.text.len() - n;
+        let marked = shown.marks.len();
+        shown.text.truncate(n);
+        shown.marks.retain(|&(at, ..)| at < n);
+        return ProtectedDiff::Cut { first: shown, marked, hidden_bytes };
+    }
+    ProtectedDiff::Whole(shown)
+}
+
 /// What the approval page shows of a merge action (mf-sxdi.2): the protected files' diff against
 /// main, first and in full, then the branch's title, author, reviewer and links. mf works the diff
 /// and its digest out from the repo itself, never from the page, and says whether the digest is the
-/// one the action (so the signature) names: if main moved since, the person is told and it isn't
-/// approvable. Null for an action that is no merge.
+/// one the action (so the signature) names and whether the whole protected diff can be shown: if
+/// not, the person is told and it isn't approvable. Null for an action that is no merge.
 fn merge_review(root: &Root, action: &str) -> Value {
     let Some((git_ref, sha, repo, digest)) = crate::policy::parse_merge_action(action) else { return Value::Null };
     let Ok(dir) = crate::base::repo(root, &repo) else { return json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "problem": "that repo is gone" }) };
-    let main = crate::git::resolve(&dir, crate::base::MAIN).ok().flatten();
+    // What can't be worked out is "unread"; a refusal of mf's own is about the change itself.
+    let failed = |what: &str, e: Error| json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "unread": !matches!(e, Error::Refused(_)), "problem": format!("mf can't work out the protected {what}: {e:?}") });
+    let main = match crate::git::resolve(&dir, crate::base::MAIN) {
+        Ok(m) => m,
+        Err(e) => return failed("files", Error::Internal(e)),
+    };
     let paths = match crate::policy::human_only_changes(&dir, main.as_deref(), &sha) {
         Ok(p) => p,
-        Err(e) => return json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "problem": format!("mf can't work out the protected files: {e:?}") }),
+        Err(e) => {
+            let mut said = failed("files", e);
+            // A policy that can't be read is main's trouble and nothing about this change.
+            if crate::policy::human_only(&dir).is_err() {
+                said["unread"] = json!(true);
+            }
+            return said;
+        }
     };
     // The diff shown, the paths and the digest all from one base (mf-o17n): what the branch
     // itself changes in its protected files, the change the signature covers.
     let (base, now) = match crate::policy::protected_base(&dir, main.as_deref(), &sha).and_then(|b| crate::policy::protected_digest(&dir, main.as_deref(), &sha, &paths).map(|d| (b, d))) {
         Ok(x) => x,
-        Err(e) => return json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "problem": format!("mf can't work out the protected change: {e:?}") }),
+        Err(e) => return failed("change", e),
     };
-    const SHOWN: usize = 400_000;
-    let (diff, cut) = match crate::git::diff_of_paths(&dir, &base, &sha, &paths) {
-        Ok(mut d) => {
-            let cut = d.len() > SHOWN;
-            if cut {
-                let mut n = SHOWN;
-                while !d.is_char_boundary(n) {
-                    n -= 1;
-                }
-                d.truncate(n);
-            }
-            (d, cut)
-        }
-        Err(e) => (format!("mf can't print the diff: {e:#}"), false),
-    };
+    let shown = protected_diff(&dir, &base, &sha, &paths);
+    let mut problems = vec![];
+    if now != digest {
+        problems.push("main or the branch has changed since this was asked: the protected change is no longer the one this approval names. Ask again.".to_string());
+    }
+    if paths.is_empty() {
+        problems.push("this request no longer names a protected change: ask again.".to_string());
+    }
+    // The person signs the action's text: none of it may hide or reorder the rest.
+    let named = unsafe_text_reason(action);
+    if let Some(what) = named {
+        problems.push(format!("mf can't sign this: the branch or a protected path named in it contains {what}. Rename it."));
+    }
+    if let Some(p) = shown.problem() {
+        problems.push(p);
+    }
+    let problem = if problems.is_empty() { Value::Null } else { json!(problems.join(" ")) };
+    let diff_ok = now == digest && !paths.is_empty() && named.is_none() && shown.signable();
+    let unread = matches!(shown, ProtectedDiff::Unread(_)) && now == digest && named.is_none();
     let branch = git_ref.trim_start_matches("refs/heads/");
     let (title, commit_author) = crate::git::subject_and_author(&dir, &sha).unwrap_or_default();
     let c = db(root).ok();
@@ -422,12 +625,32 @@ fn merge_review(root: &Root, action: &str) -> Value {
     let co_authors = branch_credits(&dir, main.as_deref(), &sha);
     let origin = web(root).map(|w| w.origin.trim_end_matches('/').to_string()).unwrap_or_default();
     json!({
-        "repo": repo, "ref": git_ref, "branch": branch, "sha": sha, "paths": paths, "diff": diff, "diff_cut": cut,
-        "digest": now, "diff_ok": now == digest,
-        "problem": if now == digest { Value::Null } else { json!("main or the branch has changed since this was asked: the protected change is no longer the one this approval names. Ask again.") },
-        "title": title, "author": author, "commit_author": commit_author, "pushed_by": pushed_by, "co_authors": co_authors, "reviewer": reviewer,
+        "repo": repo, "ref": git_ref, "branch": spelled(branch), "sha": sha, "paths": paths.iter().map(|p| spelled(p)).collect::<Vec<_>>(), "diff": shown.shown().map(|d| &d.text), "diff_cut": shown.cut(),
+        "diff_marks": shown.shown().map(|d| d.marks.iter().map(|&(_, at, len)| [at, len]).collect::<Vec<_>>()), "diff_note": shown.note(), "unread": unread,
+        "diff_hidden_bytes": shown.hidden_bytes(),
+        "digest": now, "diff_ok": diff_ok, "problem": problem,
+        "title": spelled(&title), "author": spelled(&author), "commit_author": spelled(&commit_author), "pushed_by": pushed_by.map(|p| spelled(&p)), "co_authors": co_authors.iter().map(|c| spelled(c)).collect::<Vec<_>>(), "reviewer": reviewer.map(|r| spelled(&r)),
         "links": { "review": format!("{origin}/ui/review/{repo}/{branch}"), "diff": format!("{origin}/ui/review/{repo}/{branch}") },
     })
+}
+
+/// The one check for whether a protected merge may be signed now: the exact `diff_ok` the approval
+/// page's button uses, and the same check for every server path that accepts a signature or an
+/// approval of a protected merge. The reason is the page's own explanation.
+pub(crate) fn merge_signable(root: &Root, action: &str) -> Signable {
+    if crate::policy::parse_merge_action(action).is_none() {
+        return Signable::Yes;
+    }
+    let r = merge_review(root, action);
+    if r["diff_ok"].as_bool() == Some(true) {
+        return Signable::Yes;
+    }
+    let why = r["problem"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mf can't show the protected change, so it can't be signed.")
+        .to_string();
+    if r["unread"].as_bool() == Some(true) { Signable::Unread(why) } else { Signable::No(why) }
 }
 
 /// Everyone the branch's own commits credit (mf-d9bo), once each in any spelling of case: their
@@ -485,13 +708,17 @@ fn stands(root: &Root, c: &rusqlite::Connection, a: &crate::merge_asks::Ask) -> 
     Ok(s)
 }
 
-/// Refuses unless `a` can be signed now.
+/// Refuses unless `a` can be signed now: the request still stands, and a protected merge's whole
+/// diff can be shown.
 fn must_be_open(root: &Root, c: &rusqlite::Connection, a: &crate::merge_asks::Ask) -> Result<(), Error> {
     let (state, message) = said(&stands(root, c, a)?);
-    match message {
-        None => Ok(()),
-        Some(m) => Err(Error::Refused(json!({ "error": m, "state": state }))),
+    if let Some(m) = message {
+        return Err(Error::Refused(json!({ "error": m, "state": state })));
     }
+    if let Some(why) = merge_signable(root, &a.action).refusal() {
+        return Err(Error::Refused(json!({ "error": why })));
+    }
+    Ok(())
 }
 
 /// `GET /api/approvals/<id>/options` (public): what the page shows. It makes no challenge: that
@@ -507,6 +734,7 @@ pub fn approve_options(root: &Root, id: &str) -> Result<Value, Error> {
     Ok(json!({
         "user": a.user,
         "action": a.action,
+        "action_shown": spelled(&a.action),
         "state": state,
         "message": message,
         "current": if open { None } else { crate::merge_asks::current(&c, &a).map(|id| format!("/ui/approve/{id}")) },
@@ -819,12 +1047,21 @@ function callout(text, tone) {{ const c = el('div', 'ma-callout', text); if (ton
 function showReview(r) {{
   const box = document.getElementById('review'); if (!r) return true;
   if (r.problem) box.append(callout(r.problem, 'problem'));
+  if ((r.paths || []).length) box.append(el('h2', null, 'Protected files: ' + r.paths.join(', ')));
+  if (r.diff_note) box.append(callout(r.diff_note));
   if (r.diff != null) {{
-    box.append(el('h2', null, 'Protected files: ' + (r.paths || []).join(', ')));
     const d = el('pre'); d.id = 'diff';
-    for (const line of r.diff.split('\n')) {{ const s = el('span', line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : null, line + '\n'); d.append(s); }}
+    const marks = r.diff_marks || []; let at = 0, m = 0;
+    for (const line of r.diff.split('\n')) {{
+      const s = el('span', line.startsWith('+') && !line.startsWith('+++') ? 'add' : line.startsWith('-') && !line.startsWith('---') ? 'del' : null);
+      let from = 0;
+      while (m < marks.length && marks[m][0] < at + line.length) {{
+        const i = marks[m][0] - at, end = i + marks[m][1];
+        s.append(line.slice(from, i), el('span', 'mark', line.slice(i, end))); from = end; m++;
+      }}
+      s.append(line.slice(from) + '\n'); d.append(s); at += line.length + 1;
+    }}
     box.append(d);
-    if (r.diff_cut) box.append(el('p', null, 'The diff is cut here: read the rest in the full diff.'));
   }}
   const dl = el('dl', 'ma-facts');
   for (const [k, v] of [['Branch', r.branch], ['Title', r.title], ['Author', r.author], ['Commit author', r.commit_author || ''], ['Pushed by', r.pushed_by || 'none recorded'], ['Co-authors', (r.co_authors || []).join(', ') || 'none'], ['Reviewer', r.reviewer || 'none recorded'], ['Commit', r.sha]]) {{
@@ -865,7 +1102,7 @@ async function load() {{
   o = data;
   const who = document.getElementById('who'), action = document.getElementById('action'), go = document.getElementById('go');
   who.hidden = false; action.hidden = false; go.hidden = false;
-  who.textContent = 'Asked of ' + o.user + ':'; action.textContent = o.action;
+  who.textContent = 'Asked of ' + o.user + ':'; action.textContent = o.action_shown || o.action;
   const box = document.getElementById('review'); box.replaceChildren();
   if (o.message) box.append(callout(o.message, ['approved', 'merged'].includes(o.state) ? 'info' : ['parked', 'idle'].includes(o.state) ? null : 'problem'));
   if (o.note) box.append(el('p', null, o.note));
@@ -1091,6 +1328,230 @@ mod review_tests {
     }
 
     #[test]
+    fn a_protected_diff_that_is_not_whole_is_not_signable() {
+        let (f, _) = protected();
+        let mut big = String::from("name: build\nrun: |\n");
+        for i in 0..9000 {
+            big.push_str(&format!("  echo protected line {i:05} abcdefghijklmnopqrstuvwxyz\n"));
+        }
+        let head = f.commit_file("agent/x", None, WF, &big);
+        let action = action_for(&f, &head);
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap();
+        let paths = crate::policy::human_only_changes(&f.bare, main.as_deref(), &head).unwrap();
+        let base = crate::policy::protected_base(&f.bare, main.as_deref(), &head).unwrap();
+        let total = crate::git::diff_of_paths_bytes(&f.bare, &base, &head, &paths).unwrap().len();
+        assert!(total > SHOWN, "the fixture is longer than a page shows: {total}");
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!((r["diff_ok"].as_bool(), r["diff_cut"].as_bool()), (Some(false), Some(true)), "{r}");
+        let first = r["diff"].as_str().unwrap();
+        assert_eq!(r["diff_hidden_bytes"].as_u64(), Some((total - first.len()) as u64), "says how much is not shown");
+        assert_eq!(first.len() + r["diff_hidden_bytes"].as_u64().unwrap() as usize, total);
+        assert!(first.starts_with("diff --git") && first.contains("+  echo protected line"), "the first part stays readable");
+        let problem = r["problem"].as_str().unwrap();
+        assert!(problem.contains("bytes are not shown") && problem.contains("split to be approved"), "{problem}");
+        assert!(merge_signable(&f.forge.root, &action).refusal().unwrap().contains("split"));
+    }
+
+    #[test]
+    fn a_diff_git_cannot_print_is_not_shown_as_a_diff_and_not_signable() {
+        let (f, head) = protected();
+        let action = action_for(&f, &head);
+        crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!((r["diff_ok"].as_bool(), r["diff_cut"].as_bool(), r["diff"].is_null()), (Some(false), Some(false), true), "{r}");
+        let problem = r["problem"].as_str().unwrap();
+        assert!(problem.contains("mf can't show the protected change") && problem.contains("simulated diff failure"), "{problem}");
+        crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+        assert!(merge_signable(&f.forge.root, &action).refusal().unwrap().contains("mf can't show the protected change"));
+        crate::git::fail_diff_with_for_test(None);
+    }
+
+    #[test]
+    fn attributes_binary_control_and_formatting_cannot_hide_a_protected_change() {
+        let (f, _) = protected();
+        let gitdir = f.bare.to_str().unwrap();
+        f.git(&["--git-dir", gitdir, "config", "diff.evil.textconv", "printf HACKED"]);
+        std::fs::write(f.bare.join("info/attributes"), ".mf/workflows/build.yml binary\n.mf/workflows/build.yml diff=evil\n").unwrap();
+        f.commit_file("agent/x", None, ".gitattributes", ".mf/workflows/build.yml -diff\n.mf/workflows/build.yml binary\n.mf/workflows/build.yml diff=evil\n.mf/workflows/build.yml linguist-generated=true\n");
+        let head = f.commit_file("agent/x", None, WF, "name: build\nrun: echo attributes do not hide this\n");
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!(r["diff_ok"].as_bool(), Some(true), "{r}");
+        assert!(r["problem"].is_null(), "{r}");
+        assert!(r["diff"].as_str().unwrap().contains("+run: echo attributes do not hide this"), "{r}");
+
+        let (f, _) = protected();
+        let head = f.commit_file("agent/x", None, WF, "name: build\nrun: echo hi\n\0binary\n");
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!((r["diff_ok"].as_bool(), r["diff"].is_null()), (Some(false), true), "{r}");
+        let p = r["problem"].as_str().unwrap();
+        assert!(p.contains("mf can't show the protected change") && p.contains("binary"), "{p}");
+    }
+
+    #[test]
+    fn what_cant_be_seen_is_written_out_and_marked_and_can_then_be_signed() {
+        let hidden = [
+            0x01, 0x0D, 0x1B, 0x7F, 0x85, 0x9F, 0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x200B, 0x200F, 0x2028, 0x202E, 0x2060, 0x2065, 0x2069, 0x206A, 0x206F,
+            0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0, 0xFFFB, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000, 0xE0001, 0xE007F, 0xE0FFF,
+            0xA0, 0x1680, 0x2000, 0x2007, 0x200A, 0x202F, 0x205F, 0x2800, 0x3000,
+        ];
+        for cp in hidden {
+            let ch = char::from_u32(cp).unwrap();
+            let m = mark_hidden(&format!("a\u{1F600}{ch}b"));
+            let code = format!("<U+{cp:04X}>");
+            assert_eq!(m.text, format!("a\u{1F600}{code}b"), "{cp:04X}");
+            assert_eq!(m.marks, [(5, 3, code.len())], "{cp:04X}");
+            assert_eq!(spelled(&format!("{ch}")), code);
+        }
+        let plain = "a\n\tb <U+202E> é \u{A1}\u{2801}\u{3001}\u{AC}\u{AE}\u{350}\u{1161}\u{17B6}\u{180A}\u{2070}\u{3163}\u{FE10}\u{FFA1}\u{FFFC}\u{1D17B}\u{E1000}";
+        let m = mark_hidden(plain);
+        assert_eq!((m.text.as_str(), m.marks.len()), (plain, 0), "text typed as it is shown isn't marked");
+
+        let (f, _) = protected();
+        let head = f.commit_file("agent/x", None, WF, "name: build\r\nrun: echo <U+202E> hi\u{202E}\u{001b}[31m\n");
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!(r["diff_ok"].as_bool(), Some(true), "{r}");
+        assert_eq!(merge_signable(&f.forge.root, &action), Signable::Yes);
+        let diff: Vec<u16> = r["diff"].as_str().unwrap().encode_utf16().collect();
+        let marked: Vec<String> = r["diff_marks"].as_array().unwrap().iter().map(|m| {
+            let (at, len) = (m[0].as_u64().unwrap() as usize, m[1].as_u64().unwrap() as usize);
+            String::from_utf16(&diff[at..at + len]).unwrap()
+        }).collect();
+        assert_eq!(marked, ["<U+000D>", "<U+202E>", "<U+001B>"], "{r}");
+        assert!(r["diff_note"].as_str().unwrap().starts_with("3 characters "), "{r}");
+        assert!(!r["diff"].as_str().unwrap().contains(['\u{202E}', '\u{1b}', '\r']), "{r}");
+        let page = approve_page();
+        assert!(page.contains("el('span', 'mark'") && page.contains("callout(r.diff_note)"));
+    }
+
+    #[test]
+    fn what_is_written_out_counts_toward_what_is_shown_and_is_never_cut_in_two() {
+        let (f, _) = protected();
+        let head = f.commit_file("agent/x", None, WF, &format!("name: build\n{}\n", "\u{202E}".repeat(60_000)));
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!((r["diff_ok"].as_bool(), r["diff_cut"].as_bool()), (Some(false), Some(true)), "180,000 bytes read, 480,000 shown");
+        let first = r["diff"].as_str().unwrap();
+        assert!(first.len() <= SHOWN && first.ends_with("<U+202E>"), "{}", first.len());
+        assert!(r["diff_note"].as_str().unwrap().starts_with("60000 characters "), "{}", r["diff_note"]);
+        assert!(r["diff_marks"].as_array().unwrap().len() < 60_000);
+    }
+
+    #[test]
+    fn a_name_that_reorders_text_is_not_signed_and_is_shown_written_out() {
+        let (f, head) = protected();
+        let paths = [WF.to_string()];
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap();
+        let digest = crate::policy::protected_digest(&f.bare, main.as_deref(), &head, &paths).unwrap();
+        let action = crate::policy::merge_action("r", "refs/heads/agent/x\u{202E}y", &head, &paths, &digest);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!(r["diff_ok"].as_bool(), Some(false), "{r}");
+        assert_eq!(r["branch"], "agent/x<U+202E>y");
+        assert!(matches!(merge_signable(&f.forge.root, &action), Signable::No(why) if why.contains("Rename it")));
+    }
+
+    #[test]
+    fn a_space_that_is_not_one_is_written_out_in_a_diff_and_refused_in_a_name() {
+        let (f, head) = protected();
+        let paths = [WF.to_string()];
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap();
+        let digest = crate::policy::protected_digest(&f.bare, main.as_deref(), &head, &paths).unwrap();
+        for ch in ['\u{A0}', '\u{2003}', '\u{3000}', '\u{2800}'] {
+            let code = format!("<U+{:04X}>", ch as u32);
+            // In the branch's name, in a path, and so in the text that is signed.
+            let branch = crate::policy::merge_action("r", &format!("refs/heads/agent/x{ch}y"), &head, &paths, &digest);
+            let path = crate::policy::merge_action("r", "refs/heads/agent/x", &head, &[format!("{WF}{ch}")], &digest);
+            for action in [branch, path, format!("deploy{ch}it")] {
+                assert!(unsafe_text_reason(&action).is_some_and(|w| w.contains("spaces")), "{action:?}");
+                assert!(spelled(&action).contains(&code) && !spelled(&action).contains(ch), "{action:?}");
+                if crate::policy::parse_merge_action(&action).is_some() {
+                    assert!(matches!(merge_signable(&f.forge.root, &action), Signable::No(why) if why.contains("Rename it")), "{action:?}");
+                }
+            }
+            let shown = protected_diff(&f.bare, crate::git::EMPTY_TREE, &head, &[format!("{WF}{ch}")]);
+            assert!(matches!(shown, ProtectedDiff::Unshowable(why) if why.contains("path")));
+        }
+        let head = f.commit_file("agent/x", None, WF, "name: build\nrun: true\u{A0}# harmless ; echo more\n");
+        let r = merge_review(&f.forge.root, &action_for(&f, &head));
+        assert!(r["diff"].as_str().unwrap().contains("+run: true<U+00A0># harmless ; echo more"), "{r}");
+        assert_eq!((r["diff_ok"].as_bool(), r["diff_marks"].as_array().unwrap().len()), (Some(true), 1), "{r}");
+    }
+
+    #[test]
+    fn what_is_signed_is_drawn_in_the_order_of_its_characters() {
+        // Right-to-left letters reorder a line with no formatting character in it: every place
+        // that shows the diff, the paths or the signed text overrides the direction.
+        let css = include_str!("../assets/mf.css");
+        let rule = css.split("unicode-bidi: bidi-override").next().unwrap().rsplit('}').next().unwrap();
+        for place in ["#diff", "#action", "#review h2", "#review .ma-exact", "#review > .ma-callout", ".mf-bytes"] {
+            assert!(rule.contains(place), "{place} in {rule}");
+        }
+        assert!(css.contains("direction: ltr; unicode-bidi: bidi-override"));
+        assert!(crate::web::needs_page().contains("el('span', a.shown || a.action, 'mf-bytes')"));
+    }
+
+    #[test]
+    fn a_path_that_reorders_text_has_no_diff_shown() {
+        let (f, head) = protected();
+        let shown = protected_diff(&f.bare, crate::git::EMPTY_TREE, &head, &[format!("{WF}\u{202E}")]);
+        assert!(matches!(shown, ProtectedDiff::Unshowable(why) if why.contains("path")));
+    }
+
+    #[test]
+    fn a_read_that_fails_is_told_apart_from_a_change_that_cant_be_shown() {
+        let (f, head) = protected();
+        let action = action_for(&f, &head);
+        crate::git::fail_diff_with_for_test(Some("simulated diff failure"));
+        assert!(matches!(merge_signable(&f.forge.root, &action), Signable::Unread(_)));
+        assert_eq!(merge_signable(&f.forge.root, &action), Signable::Yes);
+    }
+
+    #[test]
+    fn a_replace_ref_or_an_ignore_setting_changes_nothing_shown() {
+        let (f, head) = protected();
+        let action = action_for(&f, &head);
+        let real = f.git(&["rev-parse", &format!("{head}:{WF}")]);
+        std::fs::write(f.d.path().join("w/other"), "name: build\nrun: true\n").unwrap();
+        let other = f.git(&["--git-dir", f.bare.to_str().unwrap(), "hash-object", "-w", f.d.path().join("w/other").to_str().unwrap()]);
+        f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", &format!("refs/replace/{real}"), &other]);
+        let r = merge_review(&f.forge.root, &action);
+        assert!(r["diff"].as_str().unwrap().contains("+run: echo signed"), "{r}");
+        assert_eq!(action_for(&f, &head), action);
+
+        let gitlink = f.commit_entry("agent/x", None, "160000", ".mf/workflows/sub", &head);
+        f.git(&["--git-dir", f.bare.to_str().unwrap(), "config", "diff.ignoreSubmodules", "all"]);
+        let r = merge_review(&f.forge.root, &action_for(&f, &gitlink));
+        assert!(r["diff"].as_str().unwrap().contains(&format!("+Subproject commit {head}")), "{r}");
+    }
+
+    #[test]
+    fn mode_only_and_symlink_only_protected_changes_are_shown_in_full() {
+        let (f, _) = protected();
+        let oid = f.git(&["rev-parse", &format!("refs/heads/agent/x:{WF}")]);
+        let head = f.commit_entry("agent/x", None, "100755", WF, &oid);
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!(r["diff_ok"].as_bool(), Some(true), "{r}");
+        let diff = r["diff"].as_str().unwrap();
+        assert!(diff.contains("old mode 100644") && diff.contains("new mode 100755"), "{diff}");
+
+        let (f, _) = protected();
+        let w = f.d.path().join("w");
+        std::fs::remove_file(w.join(WF)).unwrap();
+        std::os::unix::fs::symlink("protected-target", w.join(WF)).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "link"]);
+        let head = f.publish("agent/x");
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        assert_eq!(r["diff_ok"].as_bool(), Some(true), "{r}");
+        let diff = r["diff"].as_str().unwrap();
+        assert!(diff.contains("protected-target") && diff.contains("120000"), "{diff}");
+    }
+
+    #[test]
     fn the_approval_page_uses_the_pages_stylesheet_and_puts_its_answer_at_the_button() {
         let page = approve_page();
         assert!(!page.contains("<style") && !page.contains("style="), "no inline style: the server's CSP allows only same-origin stylesheets");
@@ -1119,6 +1580,9 @@ mod review_tests {
         assert!(js.find("r.diff").unwrap() < js.find("r.title").unwrap(), "the diff is drawn before the title, author and reviewer");
         assert!(js.contains("el('dl', 'ma-facts')"), "the facts use ma's part");
         assert!(js.contains("callout(r.problem, 'problem')"), "a problem uses ma's callout");
+        assert!(js.find("r.problem").unwrap() < js.find("r.paths").unwrap(), "a problem callout is drawn above the protected diff");
+        assert!(!js.contains("The diff is cut here"), "no muted line is put after the diff");
+        assert!(js.contains("if (r.diff != null)"), "no diff box is drawn when there is no diff to show");
         assert!(!js.contains("d.tabIndex"), "the diff does not scroll inside itself, so it is not a focus stop");
         assert!(js.contains("say('Waiting for your passkey…')"), "the person sees that the passkey prompt is awaited");
         assert!(js.contains("say('Waiting for your passkey…'); revealAnswer();"), "the waiting answer keeps the button in view");

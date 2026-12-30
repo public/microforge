@@ -104,7 +104,7 @@ fn matches_bytes(pat: &str, path: &[u8]) -> bool {
 
 /// The human-only patterns on main: the policy's, and the policy file itself. A policy that
 /// doesn't parse holds every merge that would change it (and only those), saying why.
-fn human_only(repo: &Path) -> Result<Vec<String>, Error> {
+pub(crate) fn human_only(repo: &Path) -> Result<Vec<String>, Error> {
     let mut pats = vec![PATH.to_string()];
     if let Some(text) = crate::git::read_blob(repo, &format!("{MAIN}:{PATH}"))? {
         let p: Policy = toml::from_str(&text).map_err(|e| Error::Refused(serde_json::json!({ "error": format!("main's {PATH} doesn't parse, so no merge is checked against it: {e}") })))?;

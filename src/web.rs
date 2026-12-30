@@ -666,7 +666,7 @@ async function draw() {
   const needs = await get('/api/needs');
   const approve = needs.approvals.map(a => {
     const go = link(a.url, 'Approve'); go.className = 'ma-btn';
-    return { name: a.action, sub: ['asked by ' + a.asked_by], actions: [go] };
+    return { name: el('span', a.shown || a.action, 'mf-bytes'), sub: ['asked by ' + a.asked_by], actions: [go] };
   });
   const red = needs.mains.filter(m => m.status === 'fail' || m.status === 'error').map(m => ({
     name: link('/ui/ci/' + encodeURIComponent(m.repo) + '/main', m.repo + ' main'),
@@ -1119,6 +1119,7 @@ globalThis.navigator = {};
 globalThis.location = { pathname: PATH, href: PATH };
 globalThis.document = {
   visibilityState: 'visible',
+  body: new El('body'),
   getElementById: id => { if (!byId.has(id)) byId.set(id, new El('div')); return byId.get(id); },
   createElement: t => new El(t),
   createTextNode: t => new Text(t),
@@ -1133,7 +1134,7 @@ globalThis.setTimeout = (f, ms) => ms ? 0 : later(f, 0);
 process.on('unhandledRejection', e => { console.log('UNHANDLED ' + e); });
 later(() => {
   const text = id => document.getElementById(id).textContent.replace(/\s+/g, ' ').trim();
-  const html = Object.fromEntries([...byId].map(([k, e]) => [k, { inner: e.inner(), hidden: !!e.hidden }]));
+  const html = Object.fromEntries([...byId].map(([k, e]) => [k, { inner: e.inner(), hidden: !!e.hidden, disabled: !!e.disabled }]));
   console.log(JSON.stringify({ body: text('body'), sub: text('sub'), out: text('out'), html }));
 }, 200);
 "#;
@@ -1190,6 +1191,50 @@ later(() => {
         let next: Vec<serde_json::Value> = next.iter().enumerate().map(|(i, n)| serde_json::json!({ "place": k + i + 1, "ref": full(n) })).collect();
         let testing = (k > 0).then(|| serde_json::json!({ "place": k, "ref": full(batch[k - 1]), "candidate": format!("{k:040}"), "half": null, "state": "running" }));
         serde_json::json!({ "places": places, "batch": { "batch": in_batch, "batch_size": 4, "testing": testing, "bisect": null, "suspect": null, "next": next } })
+    }
+
+    #[test]
+    fn the_approval_page_disables_signing_and_explains_a_cut_or_unavailable_protected_diff() {
+        let page = crate::passkeys::approve_page();
+        let review = |diff: serde_json::Value, diff_cut: bool, hidden: serde_json::Value, diff_ok: bool, problem: serde_json::Value| {
+            serde_json::json!({
+                "repo": "r", "ref": "refs/heads/agent/x", "branch": "agent/x", "sha": "abc",
+                "paths": [".mf/workflows/build.yml"], "diff": diff, "diff_cut": diff_cut,
+                "diff_hidden_bytes": hidden, "diff_ok": diff_ok, "problem": problem,
+                "title": "t", "author": "a", "commit_author": "a", "pushed_by": "a",
+                "co_authors": [], "reviewer": null,
+                "links": { "review": "http://localhost/ui/review/r/agent/x", "diff": "http://localhost/ui/review/r/agent/x" },
+            })
+        };
+        let options = |r: serde_json::Value| serde_json::json!({
+            "user": "alex", "action": "merge refs/heads/agent/x at abc into main of r", "state": "open",
+            "message": null, "note": null, "current": null, "review": r,
+        });
+
+        let cut_problem = "Only the first 42 bytes of this protected diff are shown; 12345 bytes are not shown. This change has to be split to be approved.";
+        let cut = options(review(serde_json::json!("diff --git a/x b/x\n+first part\n"), true, serde_json::json!(12345), false, serde_json::json!(cut_problem)));
+        let got = run_page(&page, "/ui/approve/abc", serde_json::json!({ "/api/approvals/abc/options": cut }));
+        let inner = got["html"]["review"]["inner"].as_str().unwrap();
+        let callout = inner.find(cut_problem).unwrap_or_else(|| panic!("the cut callout is shown: {inner}"));
+        let diff = inner.find("diff --git a/x b/x").unwrap_or_else(|| panic!("the first diff part is shown: {inner}"));
+        assert!(callout < diff, "the cut callout is above the diff: {inner}");
+        assert!(inner.contains("+first part"), "the first part stays readable: {inner}");
+        assert!(!inner.contains("The diff is cut here"), "no muted line follows the diff: {inner}");
+        assert_eq!(got["html"]["go"]["disabled"].as_bool(), Some(true), "the button is off: {got}");
+
+        let err_problem = "mf can't show the protected change, so it can't be signed: git failed: simulated.";
+        let err = options(review(serde_json::Value::Null, false, serde_json::Value::Null, false, serde_json::json!(err_problem)));
+        let got = run_page(&page, "/ui/approve/abc", serde_json::json!({ "/api/approvals/abc/options": err }));
+        let inner = got["html"]["review"]["inner"].as_str().unwrap();
+        assert!(inner.contains(err_problem), "the problem callout is shown: {inner}");
+        assert!(!inner.contains("<pre"), "no diff box holds the error text: {inner}");
+        assert_eq!(got["html"]["go"]["disabled"].as_bool(), Some(true), "the button is off: {got}");
+
+        let whole = options(review(serde_json::json!("diff --git a/x b/x\n+whole line\n"), false, serde_json::Value::Null, true, serde_json::Value::Null));
+        let got = run_page(&page, "/ui/approve/abc", serde_json::json!({ "/api/approvals/abc/options": whole }));
+        let inner = got["html"]["review"]["inner"].as_str().unwrap();
+        assert!(inner.contains("+whole line"), "the whole diff is shown: {inner}");
+        assert_eq!(got["html"]["go"]["disabled"].as_bool(), Some(false), "a whole diff can be signed: {got}");
     }
 
     /// The finished page as one self-contained HTML file (mf-vkss), for someone with a browser to

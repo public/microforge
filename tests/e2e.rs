@@ -9134,6 +9134,8 @@ fn archive_cli_archives_restores_lists_in_main_and_keeps_the_host_pass() {
     ok(&git(&work, &["add", "-A"]));
     ok(&git(&work, &["commit", "-q", "-m", "pending base"]));
     ok(&git(&work, &["push", "-q", "origin", "agent/pending"]));
+    // The server's own pass finishes pending rows every few seconds: this one it can't read (text
+    // where a number goes), so the row is still there when the push arrives.
     {
         let db = rusqlite::Connection::open(root.join("mf.db")).unwrap();
         db.execute(
@@ -9147,7 +9149,7 @@ fn archive_cli_archives_restores_lists_in_main_and_keeps_the_host_pass() {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO archive_cleanup_pending (repo, git_ref, sha, why, actor, at, failure) VALUES ('r', 'refs/heads/agent/pending', '0000000000000000000000000000000000000000', 'old work', 'alex', '2026-01-01T00:00:00Z', 'injected failure in review')",
+            "INSERT INTO archive_cleanup_pending (repo, git_ref, sha, why, actor, at, queue_max_id, failure) VALUES ('r', 'refs/heads/agent/pending', '0000000000000000000000000000000000000000', 'old work', 'alex', '2026-01-01T00:00:00Z', 'unreadable', 'injected failure in review')",
             [],
         )
         .unwrap();

@@ -86,6 +86,7 @@ fn pack_stamp(repo: &Path) -> u64 {
 impl Reader {
     fn open(program: &str, repo: &Path, packs: u64) -> Result<Reader> {
         let mut child = Command::new(program)
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .arg("--git-dir")
             .arg(repo)
             .args(["cat-file", "--batch-command"])

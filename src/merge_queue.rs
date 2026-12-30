@@ -628,11 +628,17 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
     let mark_for = |full: &str, sha: &str| -> Option<ReviewMark> {
         review_marks.get(full).and_then(|m| m.as_ref()).filter(|m| m.sha == sha).cloned()
     };
-    if !when_green && !holds.is_empty() {
+    // Nobody can sign for one that can't be shown whole: nothing to wait for, so no request is
+    // kept and nobody is asked.
+    if !holds.is_empty() && (!when_green || holds.values().any(|h| h.cant.is_some())) {
         // Plain add is all or nothing, as for a branch whose CI hasn't passed: the request is
         // kept, so the branch queues by itself once approved, and the call says why it didn't.
         let mut why = vec![];
         for (full, hold) in &holds {
+            if let Some(cant) = &hold.cant {
+                why.push(format!("{} isn't queued: it changes human-only paths ({}) and can't be signed: {cant}", full.trim_start_matches("refs/heads/"), hold.paths.join(", ")));
+                continue;
+            }
             record_when_green(forge, &WhenGreen { repo: repo.into(), git_ref: full.clone(), sha: shas[full].clone(), by: by.into(), on_behalf_of: on_behalf_of.map(str::to_string), at: crate::base::now(), seen: mark_for(full, &shas[full]) })?;
             let url = ask_passkey(forge, &r, repo, full, &shas[full], &hold.paths, &hold.user, by);
             why.push(format!("{} isn't queued: it changes human-only paths ({}) and waits for {}'s passkey approval{}; once given, it queues by itself", full.trim_start_matches("refs/heads/"), hold.paths.join(", "), hold.user, if url.is_empty() { String::new() } else { format!(" at {url}") }));
@@ -800,8 +806,12 @@ fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha
         OwnCi::Pass => {}
         OwnCi::Pending(why) | OwnCi::Failed(why) => return Ok(Err(format!("{why}; queue it again once it passes"))),
     }
-    if let Some(paths) = passkey_needed(forge, repo_dir, &e.repo, &e.git_ref, sha, user)? {
-        return Ok(Err(format!("the new head changes human-only paths ({}) and needs {user}'s passkey approval of it first", paths.join(", "))));
+    if let Some(n) = passkey_needed(forge, repo_dir, &e.repo, &e.git_ref, sha, user)? {
+        let paths = n.paths.join(", ");
+        return Ok(Err(match n.cant {
+            Some(why) => format!("the new head changes human-only paths ({paths}) and can't be signed: {why}"),
+            None => format!("the new head changes human-only paths ({paths}) and needs {user}'s passkey approval of it first"),
+        }));
     }
     Ok(Ok(match approval {
         Some(a) => Renewal::Approved(a),
@@ -877,13 +887,14 @@ fn record_when_green(forge: &Forge, w: &WhenGreen) -> Result<()> {
 pub(crate) struct PasskeyHold {
     pub paths: Vec<String>,
     pub user: String,
+    pub cant: Option<String>,
 }
 
 /// Whether `sha`'s merge changes human-only paths without an approval of `user`'s that covers
 /// it: an approval of exactly this head, or of an earlier head of the branch with the same patch
 /// and the same protected files (mf-wbi.6's carry-over, so a queue rebase keeps it). The human-only
 /// paths it changes when it is held.
-pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, user: &str) -> Result<Option<Vec<String>>> {
+pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str, user: &str) -> Result<Option<Needed>> {
     let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN)?;
     // A refusal is said as it is (mf-o17n review: the caller of `mf merge --queue` sees why).
     let said = |e: crate::base::Error| match e {
@@ -896,13 +907,44 @@ pub(crate) fn passkey_needed(forge: &Forge, repo_dir: &Path, repo: &str, full: &
     }
     let digest = crate::policy::protected_digest(repo_dir, main.as_deref(), sha, &paths).map_err(said)?;
     let action = crate::policy::merge_action(repo, full, sha, &paths, &digest);
+    use crate::approvals::{Approvals, Signable};
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
+    match approvals.signable(&action) {
+        Signable::Yes => {}
+        Signable::No(why) => {
+            crate::merge_asks::say_once(format!("mf queue: {repo}: {} at {}: {why}", full.trim_start_matches("refs/heads/"), &sha[..12.min(sha.len())]));
+            return Ok(Some(Needed { paths, cant: Some(why) }));
+        }
+        // Not an answer about the change: the caller keeps what it has and tries again.
+        Signable::Unread(why) => anyhow::bail!("{why}"),
+    }
     if approvals.approved_starting(user, &format!("merge {full} at {sha} ")).map_err(|e| anyhow::anyhow!("{e:?}"))?.iter().any(|(_, a)| *a == action) {
         return Ok(None);
     }
     let p = Principal { user: user.to_string(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     let carried = forge.approval_carried_over(repo_dir, &p, full, sha, main.as_deref(), &paths, &action, &approvals).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    Ok(carried.is_none().then_some(paths))
+    Ok(carried.is_none().then_some(Needed { paths, cant: None }))
+}
+
+/// A head that waits for a passkey: the protected paths it changes, and why nobody can sign for
+/// them, if nobody can. Then nobody is asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Needed {
+    pub paths: Vec<String>,
+    pub cant: Option<String>,
+}
+
+/// Why `sha`'s merge can't be signed for, whoever is asked, when it changes protected files. None
+/// when it can, changes none, or that can't be told now.
+pub(crate) fn unsignable(forge: &Forge, repo_dir: &Path, repo: &str, full: &str, sha: &str) -> Option<String> {
+    use crate::approvals::{Approvals, Signable};
+    let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).ok()?;
+    let paths = crate::policy::human_only_changes(repo_dir, main.as_deref(), sha).ok().filter(|p| !p.is_empty())?;
+    let digest = protected_digest(repo_dir, main.as_deref(), sha, &paths)?;
+    match crate::approvals::MfApprovals::new(&forge.root).signable(&crate::policy::merge_action(repo, full, sha, &paths, &digest)) {
+        Signable::No(why) => Some(why),
+        Signable::Yes | Signable::Unread(_) => None,
+    }
 }
 
 /// A digest of the protected files a merge of `sha` changes: their paths and tree entries, at
@@ -1027,8 +1069,8 @@ fn passkey_holds(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, q: &[Entry]
         if !force && !matches!(own_ci(ci, b, sha)?, OwnCi::Pass) {
             continue;
         }
-        if let Some(paths) = passkey_needed(forge, repo_dir, repo, &full, sha, user)? {
-            out.insert(full, PasskeyHold { paths, user: user.to_string() });
+        if let Some(n) = passkey_needed(forge, repo_dir, repo, &full, sha, user)? {
+            out.insert(full, PasskeyHold { paths: n.paths, cant: n.cant, user: user.to_string() });
         }
     }
     Ok(out)
@@ -1175,21 +1217,23 @@ fn lapse_when_green_changes(forge: &Forge, repo: &str, w: &WhenGreen, by: &str, 
 /// now, said once per request and reason: the request then stays as it is, for the next try
 /// (mf-elq1: a read error never ends a request). A protected name no passkey can ever be asked
 /// about is no read error: nothing waits, and adding the branch says why it can't be queued.
-fn when_green_passkey(forge: &Forge, repo_dir: &Path, repo: &str, w: &WhenGreen) -> std::result::Result<Option<Vec<String>>, ()> {
+fn when_green_passkey(forge: &Forge, repo_dir: &Path, repo: &str, w: &WhenGreen) -> std::result::Result<Option<Needed>, ()> {
     let user = w.on_behalf_of.as_deref().unwrap_or(&w.by);
     passkey_needed(forge, repo_dir, repo, &w.git_ref, &w.sha, user).or_else(|x| {
-        let main = crate::refs::BareRefs::new(repo_dir).resolve(MAIN).map_err(|_| ());
-        let never = main.and_then(|m| match crate::policy::human_only_changes(repo_dir, m.as_deref(), &w.sha) {
-            Err(crate::base::Error::Refused(v)) if v.get("unreadable_paths").is_some() => Ok(()),
-            _ => Err(()),
-        });
-        if never.is_ok() {
+        if never_checkable(repo_dir, &w.sha) {
             return Ok(None);
         }
         let short = &w.sha[..12.min(w.sha.len())];
         crate::merge_asks::say_once(format!("mf queue: {repo}: {} at {short} ({}): can't tell whether it waits for a passkey, so its --when-green request stays: {x:#}", w.git_ref, w.at));
         Err(())
     })
+}
+
+/// Whether no later read can say which protected paths `sha` changes: it has paths that can't be
+/// read at all, which the merge itself refuses.
+fn never_checkable(repo_dir: &Path, sha: &str) -> bool {
+    let Ok(main) = crate::refs::BareRefs::new(repo_dir).resolve(MAIN) else { return false };
+    matches!(crate::policy::human_only_changes(repo_dir, main.as_deref(), sha), Err(crate::base::Error::Refused(v)) if v.get("unreadable_paths").is_some())
 }
 
 /// A run on a branch concluded (mf-6ub): queue a branch whose `--when-green` request named this
@@ -1341,8 +1385,12 @@ pub fn sweep_when_green(forge: &Forge, repo: &str, heads: &std::collections::Has
                 },
                 _ => None,
             };
-            if let Some(paths) = waits {
+            if let Some(Needed { paths, cant }) = waits {
                 use crate::approvals::Approval;
+                // Nobody is asked for what nobody can sign; the request stays for a change of it.
+                if cant.is_some() {
+                    continue;
+                }
                 match passkey_ask_state(forge, &r, repo, &w.git_ref, &w.sha, &paths, user) {
                     // Refused: final for this version. The request lapses and its requester is
                     // told; a new head of other protected files, or a new request, asks again.
@@ -3844,15 +3892,27 @@ fn rebuild_open_candidates(
             let needed = match passkey_needed(forge, repo, name, &e.git_ref, &head, &user) {
                 Ok(n) => n,
                 // Unread is not unprotected (mf-4ep3): a moved head whose protected paths can't be
-                // checked is not taken.
+                // checked is not taken. A failed read ends nothing: the entry waits, still on the
+                // head it was checked on, and blocks those behind it. Paths that can never be read
+                // are about the change itself.
                 Err(x) => {
                     let short = &head[..12.min(head.len())];
                     eprintln!("mf merge queue: {name}: {} at {short}: checking its protected paths: {x:#}", e.git_ref);
-                    drop_entry(forge, name, seams, repo, e, Some(&head), format!("its head moved to {short} and mf can't check which protected paths it changes: queue it again"));
-                    continue;
+                    if never_checkable(repo, &head) {
+                        drop_entry(forge, name, seams, repo, e, Some(&head), format!("its head moved to {short} and mf can't check which protected paths it changes: queue it again"));
+                        continue;
+                    }
+                    e.approved = checked;
+                    e.why = format!("its head moved to {short} and mf can't check which protected paths it changes; waiting to try again");
+                    break;
                 }
             };
-            if let Some(paths) = needed {
+            if let Some(Needed { paths, cant: Some(why) }) = &needed {
+                let short = &head[..12.min(head.len())];
+                drop_entry(forge, name, seams, repo, e, Some(&head), format!("its head moved to {short}, which changes human-only paths ({}) and can't be signed: {why}", paths.join(", ")));
+                continue;
+            }
+            if let Some(Needed { paths, .. }) = needed {
                 let url = ask_passkey(forge, repo, name, &e.git_ref, &head, &paths, &user, &e.by);
                 let w = WhenGreen { repo: name.into(), git_ref: e.git_ref.clone(), sha: head.clone(), by: e.by.clone(), on_behalf_of: e.on_behalf_of.clone(), at: crate::base::now(), seen: Some(seen) };
                 if let Err(x) = record_when_green(forge, &w) {

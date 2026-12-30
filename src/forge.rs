@@ -1142,6 +1142,11 @@ impl Forge {
     /// path must hold the same tree entry (mode, type and object) in the approved and rebased trees; anything else asks again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn approval_carried_over(&self, repo: &Path, p: &Principal, full: &str, sha: &str, main: Option<&str>, human_only: &[String], action: &str, approvals: &dyn crate::approvals::Approvals) -> Result<Option<String>> {
+        match approvals.signable(action) {
+            crate::approvals::Signable::Yes => {}
+            crate::approvals::Signable::No(_) => return Ok(None),
+            crate::approvals::Signable::Unread(why) => return Err(Error::Internal(anyhow::anyhow!("{why}"))),
+        }
         let Some(now_patch) = git::carried_patch_id(repo, main, sha) else { return Ok(None) };
         for (id, approved) in approvals.approved_starting(&p.user, &format!("merge {full} at "))? {
             let Some(old) = crate::policy::approved_sha(&approved, action, full, sha) else { continue };
@@ -1234,6 +1239,12 @@ impl Forge {
         if !human_only.is_empty() {
             let digest = crate::policy::protected_digest(&repo, main.as_deref(), &sha, &human_only)?;
             let action_text = crate::policy::merge_action(repo_name, &full, &sha, &human_only, &digest);
+            if let Some(why) = approvals.signable(&action_text).refusal() {
+                return Err(Error::Refused(json!({
+                    "error": why.clone(), "ref": full, "sha": sha, "human_only": human_only,
+                    "reasons": [why],
+                })));
+            }
             let carried = self.approval_carried_over(&repo, p, &full, &sha, main.as_deref(), &human_only, &action_text, approvals)?;
             let found: std::result::Result<String, Value> = match carried {
                 Some(id) => Ok(id),

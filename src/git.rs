@@ -19,6 +19,8 @@ pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 fn git(repo: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("--git-dir").arg(repo);
+    // What is read, shown and signed is the object named, never one a replace ref stands in for it.
+    c.env("GIT_NO_REPLACE_OBJECTS", "1");
     // The server writes notes and refs as itself, not as any user.
     c.env("GIT_AUTHOR_NAME", "microforge")
         .env("GIT_AUTHOR_EMAIL", "mf@localhost")
@@ -736,6 +738,7 @@ enum PatchId {
 /// direction).
 fn patch_id_outcome(repo: &Path, from: &str, to: &str, max_bytes: u64) -> Result<PatchId> {
     let mut diff = Command::new("git")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .arg("--git-dir")
         .arg(repo)
         .args(["diff", "--binary", "--no-renames", from, to, "--"])
@@ -904,21 +907,45 @@ pub fn changed_paths(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
 /// `changed_paths` as git wrote them: the exact bytes, not trimmed, not made UTF-8 (mf-o17n
 /// review: a name that isn't UTF-8 read as U+FFFD, and a first name's leading spaces were lost).
 pub fn changed_path_bytes(repo: &Path, from: &str, to: &str) -> Result<Vec<Vec<u8>>> {
-    let out = git(repo).args(["diff", "--name-only", "--no-renames", "-z", from, to, "--"]).stderr(Stdio::piped()).output().context("running git diff")?;
+    let out = git(repo).args(["diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", from, to, "--"]).stderr(Stdio::piped()).output().context("running git diff")?;
     if !out.status.success() {
         bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
-/// The diff from `from` to `to` limited to `paths` (taken literally), as git prints it.
-pub fn diff_of_paths(repo: &Path, from: &str, to: &str, paths: &[String]) -> Result<String> {
+#[cfg(test)]
+thread_local! {
+    static FAIL_DIFF_WITH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: make the next `diff_of_paths_bytes` on this thread fail with `msg` (None clears it),
+/// returning the previous setting.
+#[cfg(test)]
+pub(crate) fn fail_diff_with_for_test(msg: Option<&str>) -> Option<String> {
+    FAIL_DIFF_WITH.with(|f| f.replace(msg.map(str::to_string)))
+}
+
+/// The exact bytes of the diff from `from` to `to` limited to `paths` (taken literally).
+/// `--text --no-textconv` and an empty attributes file keep attributes from hiding or rewriting
+/// a protected change; the caller decides whether the bytes can be shown as text.
+pub fn diff_of_paths_bytes(repo: &Path, from: &str, to: &str, paths: &[String]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    if let Some(why) = FAIL_DIFF_WITH.with(|f| f.borrow_mut().take()) {
+        bail!("{why}");
+    }
     let mut c = git(repo);
-    c.args(["diff", "--no-renames", "--no-color", "--no-ext-diff", from, to, "--"]);
+    c.env("GIT_ATTR_NOSYSTEM", "1");
+    c.arg("-c").arg("core.attributesFile=/dev/null");
+    c.args(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--ignore-submodules=none", from, to, "--"]);
     for p in paths {
         c.arg(format!(":(literal){p}"));
     }
-    run(c)
+    let out = c.stderr(Stdio::piped()).output().context("running git diff")?;
+    if !out.status.success() {
+        bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
 }
 
 /// A commit's subject and author name.

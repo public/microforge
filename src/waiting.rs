@@ -301,6 +301,8 @@ pub struct Branch {
     pub review: Option<Option<i64>>,
     /// A passkey is needed: since when it was asked for, or `None` when nobody has been asked.
     pub passkey: Option<Option<i64>>,
+    /// Why nobody can sign for its protected files, when nobody can.
+    pub unsignable: Option<String>,
     /// It queues by itself once this run passes; true when it has.
     pub when_green: Option<(Option<u64>, Option<i64>, bool)>,
     pub ready: Option<Option<i64>>,
@@ -483,6 +485,9 @@ fn own_waits(b: &Branch, now: i64) -> Vec<Wait> {
         all
     };
     // A passkey asked for comes first: it is what a person can do now.
+    if let Some(why) = &b.unsignable {
+        return vec![wait("passkey", format!("Can't be signed: {why}"), None, true)];
+    }
     if let Some(since @ Some(_)) = b.passkey {
         return vec![wait("passkey", "Waits for a passkey: approve it on What needs you.".to_string(), since, true)];
     }

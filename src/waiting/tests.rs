@@ -212,6 +212,9 @@ fn a_branch_waiting_for_a_review_or_a_passkey_is_listed() {
     assert_eq!((w.kind, w.listed, w.since.as_deref()), ("review", true, Some("2026-12-26T10:30:00Z")));
     let w = only(branch_waits(&Branch { passkey: Some(Some(NOW)), ..Branch::default() }, NOW));
     assert_eq!((w.kind, w.listed, w.text.as_str()), ("passkey", true, "Waits for a passkey: approve it on What needs you."));
+    let b = Branch { unsignable: Some("Split it.".into()), when_green: Some((Some(4), None, true)), ..Branch::default() };
+    let w = only(branch_waits(&b, NOW));
+    assert_eq!((w.kind, w.listed, w.text.as_str()), ("passkey", true, "Can't be signed: Split it."));
 }
 
 #[test]
