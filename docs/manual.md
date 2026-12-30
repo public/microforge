@@ -918,7 +918,14 @@ git config --global credential.https://home1.local:20000.helper \
   `"wicket"`. Each box records the node it ran on (spawn's answer, else its `run_finished`); a
   box that ends for the infrastructure's sake, not the job's (no status, its payload never
   fetched, or a fetch box with no output or network errors), runs once more with that node
-  avoided, saying `retried on <node>: <why>` in the job log. A failure of mf's own setup before
+  avoided, saying `retried on <node>: <why>` in the job log. A job's box that reaches its time
+  limit runs once more too, on main as on a branch, since a busy node can take a passing job past
+  it (mf-9sp4): the log says `retried on <node>: its box reached its <N>s time limit`, then where
+  the retry ran (avoiding a node is a preference, so it may be the same one). A second time limit
+  is the job's own failure; the first counts against its node only when the retry passes on
+  another. A job gets one retry in all, whatever the causes. A publishing job is run again only
+  if mf took none of the first box's files. Jobs on a runner or on GitHub are not run again, and
+  running out of the box's own memory is still the job's own failure. A failure of mf's own setup before
   the box starts (packing its payload, writing its files, taking a fetched archive's copy) is
   mf's too: it is tried once more, saying `retried: mf's own setup failed: <why>`, and a second
   one ends the job as an error whose summary starts `mf:` (its result records `mf_setup`, so the

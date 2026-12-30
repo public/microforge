@@ -55,6 +55,11 @@ pub fn create_log(log: &Path) -> Result<std::fs::File> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
+    // Nor where an earlier log's retry started (mf-9sp4).
+    match std::fs::remove_file(log.with_extension("attempt")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("mf ci: removing an earlier retry's note for {}: {e}", log.display()),
+        _ => {}
+    }
     std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))
 }
 
@@ -65,12 +70,17 @@ pub fn write_log(log: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open a job's log to add to it, creating it if absent.
+pub fn open_log_to_append(log: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).append(true).open(log).with_context(|| format!("opening {}", log.display()))
+}
+
 /// Append bytes to a log file, creating it if absent.
 pub fn append_log(log: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).with_context(|| format!("opening {}", log.display()))?;
+    let mut f = open_log_to_append(log)?;
     f.write_all(bytes)?;
     Ok(())
 }

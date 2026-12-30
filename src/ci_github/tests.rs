@@ -1194,6 +1194,7 @@ fn a_second_repo_naming_the_same_github_repo_sends_no_test_box_or_request() {
         scheduled: false,
         mark: "",
         queue_run: false,
+        retry: None,
     };
     assert!(try_job(&ctx, &t.job, &t.log, Duration::from_secs(60), Some(&r), &never).is_none());
     assert!(asks.lock().unwrap().is_empty(), "no box asked for: {:?}", asks.lock().unwrap());

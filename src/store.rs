@@ -376,6 +376,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     // NULL (old row) means the old mf recorded it only to adopt it, so it is read as fetched.
     retry_busy(|| add_column(&c, "spawn_boxes", "name", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spawn_boxes", "fetched", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    // Where a box runs, and whether it is its job's one retry (mf-9sp4); NULL in an older mf's rows.
+    retry_busy(|| add_column(&c, "spawn_boxes", "node", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spawn_boxes", "retry_of", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     // When each token was last used, and its renewal asks (mf-hz1.6).
     retry_busy(|| crate::token_renewal::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
@@ -1336,6 +1339,8 @@ mod tests {
             sha: "a".repeat(40), run: 7, job: "ci/test".into(), log: "/logs/7.log".into(), timeout_s: 60, started: 10,
             dir: "/work/box".into(), tarball: Some("/work/box.tar".into()), result: None, out: Some("/work/out.tar".into()), job_box: true,
             name: Some("mf-ci-x".into()), fetched: true,
+            node: None,
+            retry_of: None,
         };
         spawn_box_add(&c, &b).unwrap();
         assert_eq!(spawn_boxes(&c).unwrap(), vec![b.clone()]);
@@ -2083,16 +2088,21 @@ pub struct SpawnBox {
     pub out: Option<String>,
     /// Whether this is the job's own box rather than a fetch box before it.
     pub job_box: bool,
+    /// The node its spawn's answer named.
+    pub node: Option<String>,
+    /// None for the job's first box; for its one retry, the node whose time limit the first box
+    /// reached (mf-9sp4), or `''` for any other cause.
+    pub retry_of: Option<String>,
 }
 
 /// Record a spawned box, replacing what an earlier spawn of the same secret left (a no-room retry
 /// uses the same secret, and the run id it ends with is the one wicket will know).
 pub fn spawn_box_add(c: &Connection, b: &SpawnBox) -> Result<()> {
     c.execute(
-        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box, name = excluded.name, fetched = excluded.fetched",
-        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box, b.name, b.fetched],
+        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched, node, retry_of)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box, name = excluded.name, fetched = excluded.fetched, node = excluded.node, retry_of = excluded.retry_of",
+        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box, b.name, b.fetched, b.node, b.retry_of],
     )?;
     Ok(())
 }
@@ -2138,12 +2148,14 @@ fn spawn_box_row(r: &rusqlite::Row) -> rusqlite::Result<SpawnBox> {
         job_box: r.get(15)?,
         name: r.get(16)?,
         fetched: r.get::<_, Option<i64>>(17)? != Some(0),
+        node: r.get(18)?,
+        retry_of: r.get(19)?,
     })
 }
 
 /// Every box on record, oldest first.
 pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
-    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched FROM spawn_boxes ORDER BY started, secret")?;
+    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched, node, retry_of FROM spawn_boxes ORDER BY started, secret")?;
     let v = st.query_map([], spawn_box_row)?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }

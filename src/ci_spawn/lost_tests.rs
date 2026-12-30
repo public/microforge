@@ -468,7 +468,7 @@ fn a_box_name_has_an_id_of_its_own_and_nothing_of_a_secret() {
     let feed = Feed::start(0).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
-    feed.slots.lock().unwrap().insert("k3y".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert("k3y".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
     let (s0, n0) = feed.current_box("k3y");
     assert_eq!(s0, "k3y");
     assert!(feed.revoke_unfetched("k3y"));
@@ -613,7 +613,7 @@ fn a_known_run_whose_deadline_probe_never_answers_is_asked_for_again_after_90_se
     let feed = Feed::start(0).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
-    feed.slots.lock().unwrap().insert("s-probe".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log: log.clone(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert("s-probe".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log: log.clone(), over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
     let now = Instant::now();
     let mut w = Watch {
         secret: "s-probe".into(), box_secret: "s-probe".into(), record: None, run: Some("run_01stuck".into()),
@@ -833,7 +833,7 @@ fn park_job_on(r: &SpawnRunner, feed: &'static Feed, root: &Path, job: &str, chi
     set_current_job("r20", 7, job);
     let (tx, rx) = mpsc::channel();
     let c = Child { name: child, image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
-    run_parked(r, feed, &c, dir.path(), &log, Duration::from_secs(60), None, None, root, Box::new(move |end, slot| {
+    run_parked(r, feed, &c, dir.path(), &log, Duration::from_secs(60), None, None, root, None, Box::new(move |end, slot| {
         drop(slot);
         tx.send(end).ok();
     }));
@@ -941,7 +941,7 @@ fn a_payload_fetch_claims_its_slot_atomically_against_revocation() {
     let secret = "s-old".to_string();
     feed.slots.lock().unwrap().insert(
         secret.clone(),
-        Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(payload)), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+        Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(payload)), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
     );
     let (hit_tx, hit_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();
@@ -971,7 +971,7 @@ fn a_run_learned_after_its_spawn_is_recorded_under_its_boxs_secret() {
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
     let now = Instant::now();
-    let job = BoxJob { root: root.path().to_path_buf(), repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: "sha1".into(), run: 7, attempt: Some(1), job: "ci/test".into() };
+    let job = BoxJob { root: root.path().to_path_buf(), repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: "sha1".into(), run: 7, attempt: Some(1), job: "ci/test".into(), retry_of: None };
     let rec = BoxRecord { job, job_box: true, boxdir: dir.path().to_path_buf(), log: dir.path().join("l"), timeout: Duration::from_secs(60), result: None, out: None, recorded: Arc::default() };
     let watch = |secret: &str, box_secret: &str, name: Option<&str>, queued: Option<&str>, log: Arc<Mutex<File>>| Watch {
         secret: secret.into(), box_secret: box_secret.into(), record: Some(rec.clone()), run: None,
@@ -1115,7 +1115,7 @@ fn a_box_that_fetches_before_its_run_is_learned_is_recorded_and_kept_for_a_resta
     let child = Child { name: "mf-ci-fetched", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
     set_current_job("r", 7, "ci/test");
     with_box_job(root.path(), "r", "refs/heads/agent/x", "abc", 7, 1, "ci/test", || {
-        run_parked(&r, feed, &child, dir.path(), &log, Duration::from_secs(60), None, None, root.path(), Box::new(move |end, slot| {
+        run_parked(&r, feed, &child, dir.path(), &log, Duration::from_secs(60), None, None, root.path(), None, Box::new(move |end, slot| {
             drop(slot);
             tx.send(end).ok();
         }));

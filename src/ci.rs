@@ -1517,8 +1517,12 @@ pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::base::StepR
     let mut ended: Vec<Option<(i32, u64)>> = vec![None; job.steps.len()];
     match std::fs::File::open(log_path) {
         Ok(f) => {
-            use std::io::BufRead as _;
+            use std::io::{BufRead as _, Seek as _};
             let mut r = std::io::BufReader::new(f);
+            // A step an earlier attempt ran is not one this attempt ran (mf-9sp4).
+            if let Err(e) = r.seek(std::io::SeekFrom::Start(ci_spawn::attempt_start(log_path))) {
+                eprintln!("mf ci: reading job log {}: {e}", log_path.display());
+            }
             let mut line = Vec::new();
             loop {
                 let n = match r.read_until(b'\n', &mut line) {
@@ -2017,11 +2021,6 @@ const MESSAGE_MAX: usize = 8 << 10;
 const ANNOTATIONS_READ_MAX: u64 = 4 << 20;
 /// The most of one JUnit report read (mf-ni4): a bigger file is named and skipped.
 const JUNIT_READ_MAX: u64 = 8 << 20;
-
-/// As `read_capped`, for other modules (mf-h97j: a job's log, for its marks).
-pub(crate) fn read_capped_text(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
-    read_capped(path, max)
-}
 
 /// The first `max` bytes of a file as text, and whether it had more (mf-ni4).
 fn read_capped(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
@@ -3411,6 +3410,9 @@ pub(crate) struct JobCtx<'a> {
     pub(crate) mark: &'a str,
     /// A merge queue candidate's run (mf-zgot: its prior failures come from the batch it retests).
     pub(crate) queue_run: bool,
+    /// The job runs again after its box reached its time limit (mf-9sp4), its log carried on: only
+    /// an adopted box's retry comes here; a parked box's runs in its own wait.
+    pub(crate) retry: Option<&'a ci_spawn::LimitRetry>,
 }
 
 
@@ -3957,7 +3959,9 @@ fn mean_memory_of(log: &str) -> Option<u64> {
 /// reserve its next box asks for (mf-a0a).
 fn record_job_memory(ctx: &JobCtx, job: &PlannedJob, log_path: &Path) {
     // Its last 4 KiB: the box's own lines come at the end (the reviewer's note: not the whole log).
-    let Some(log) = tail_of(log_path, 4096) else { return };
+    // Never an earlier attempt's (mf-9sp4).
+    let len = std::fs::metadata(log_path).map_or(0, |m| m.len());
+    let Some(log) = tail_of(log_path, len.saturating_sub(ci_spawn::attempt_start(log_path)).min(4096)) else { return };
     let Some(mb) = mean_memory_of(&log) else { return };
     if let Ok(c) = crate::store::open(&ctx.forge.root.dir)
         && let Err(e) = crate::store::job_memory_add(&c, ctx.repo_name, &job.id, mb, chrono::Utc::now().timestamp())
@@ -3976,8 +3980,8 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
     // (mf-sa6t): only for this job's own publishing directories, filed under mf's key for each, and
     // "cold" from mf's own record of the box's start, never from what a log says.
     if !end.publishing.is_empty()
-        && let Ok(log) = std::fs::read_to_string(log_path)
-        && let Err(e) = crate::ci_prune::record_base(&ctx.forge.root.dir, &end.publishing, &|p| end.warm.1.iter().any(|(d, s)| d == p && *s == "cold"), &log)
+        && let Ok(log) = std::fs::read(log_path)
+        && let Err(e) = crate::ci_prune::record_base(&ctx.forge.root.dir, &end.publishing, &|p| end.warm.1.iter().any(|(d, s)| d == p && *s == "cold"), &String::from_utf8_lossy(log.get(usize::try_from(ci_spawn::attempt_start(log_path)).unwrap_or(usize::MAX)..).unwrap_or_default()))
     {
         eprintln!("mf ci: {}: recording job {} warm base size: {e:#}", ctx.repo_name, job.id);
     }
@@ -4181,6 +4185,10 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
     // mf's, not the job's, so each is tried once more and a second failure is reported as mf's
     // (mf-cgr); the log says so in the same words a retried box's does.
     let log = setup_retrying(log_path, || {
+        if ctx.retry.is_some() {
+            // The first attempt's log is kept, with the line that says why it runs again.
+            return crate::ci_worker::open_log_to_append(log_path);
+        }
         let mut log = crate::ci_worker::create_log(log_path)?;
         if let Some(n) = &job.notice {
             std::io::Write::write_all(&mut log, format!("{n}\n").as_bytes())?;
@@ -4276,7 +4284,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         if let Some(then) = park.take() {
             let result = publish.map(|_| sent.clone());
             let kept = SpawnKept { _tmp: tmp, sent, out_tar: out_tar.clone() };
-            ci_spawn::run_parked(r, feed, &child, &boxdir, log_path, timeout, result.as_deref(), Some(&out_tar), &ctx.forge.root.dir, Box::new(move |end, slot| then(end, kept, slot)));
+            ci_spawn::run_parked(r, feed, &child, &boxdir, log_path, timeout, result.as_deref(), Some(&out_tar), &ctx.forge.root.dir, ctx.retry, Box::new(move |end, slot| then(end, kept, slot)));
             return Ok((Outcome::Exited(0), None));
         }
         // A box that ended for the infrastructure's sake runs once more on another node (mf-30k);
@@ -8521,7 +8529,7 @@ exit 55
         std::fs::write(&log, "").unwrap();
         let f = fetch_cfg(&t.path().join("seed"));
         let feed = ci_spawn::Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
+        let (gw, asks) = box_gateway(&feed, t.path().join("boxes"), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true, timeout: false }]);
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: Some(f.clone()), git: Default::default(), local_node: None, github_boxes: 6 };
         feed.offer_to_children(&r.gateway).unwrap();
         let profile = Profile { timeout: Duration::from_secs(60), ro_binds: vec![], overlays: vec![], env: BTreeMap::new(), boxed: BoxSpec { image: None, memory: "1g".into(), cpus: 1 }, fetch: true, runner: None, warm: None, warm_target: false, prefer: vec![], only: vec![], cpu_reserve: Default::default() };
@@ -8705,6 +8713,8 @@ exit 55
             result: None,
             out: None,
             job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &record).unwrap();
@@ -9460,6 +9470,8 @@ exit 55
                 result: None,
                 out: None,
                 job_box: true,
+                node: None,
+                retry_of: None,
             };
             let c = crate::store::open(&f.forge.root.dir).unwrap();
             crate::store::spawn_box_add(&c, &row).unwrap();
@@ -9698,6 +9710,16 @@ exit 55
 
     #[test]
     fn a_box_started_long_ago_times_out_at_once_when_a_restart_adopts_it() {
+        adopted_long_ago(true);
+    }
+
+    #[test]
+    fn an_adopted_box_past_its_time_limit_runs_once_more() {
+        adopted_long_ago(false);
+    }
+
+    /// A box adopted past its time limit. `was_retry`: it was already its job's one retry.
+    fn adopted_long_ago(was_retry: bool) {
         // mf-0uzg: an adopted box's time counts from its recorded start, not from the restart. A box
         // whose spawn was answered an hour ago, with a 60s timeout, is past it: the restart that
         // adopts it ends its job as timed out at once, instead of giving it 60s (and grace) again.
@@ -9724,6 +9746,10 @@ exit 55
         assert!(old.join().is_err(), "the old worker stopped after spawning its box");
         let mut record = wait_for_record(&f.forge.root.dir, &sha);
         update_old_box(&f.forge.root.dir, &mut record, "old:gone", Some(chrono::Utc::now().timestamp() - 3600));
+        if was_retry {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            c.execute("UPDATE spawn_boxes SET retry_of = 'n1' WHERE secret = ?1", [&record.secret]).unwrap();
+        }
         wait_for("the old box to fetch its payload and run", || children.path().join("started").exists().then_some(()));
         feed.drop_slot(&record.secret);
 
@@ -9736,10 +9762,115 @@ exit 55
         });
         let took = restarted.elapsed();
         std::fs::write(&go, "").unwrap();
-        assert_eq!(note.jobs[0].status, "fail", "{note:?}");
-        assert!(note.jobs[0].summary.as_deref().is_some_and(|s| s.contains("timed out")), "{note:?}");
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert!(took < Duration::from_secs(60), "timed out at once, not after a fresh timeout: {took:?}");
+        if was_retry {
+            assert_eq!(note.jobs[0].status, "fail", "{note:?}");
+            assert!(note.jobs[0].summary.as_deref().is_some_and(|s| s.contains("timed out")), "{note:?}");
+            assert!(!log.contains("microforge: retried"), "{log}");
+        } else {
+            assert_eq!(note.jobs[0].status, "pass", "{note:?} {log}");
+            assert!(log.contains("adopted its job's box"), "the first attempt's log is kept: {log}");
+            assert!(log.contains("microforge: retried on local: its box reached its 60s time limit"), "{log}");
+        }
         drop(holder);
+    }
+
+    /// A restart adopts a box of `PASSES_ONCE`'s job that is about to reach its time limit.
+    /// `before` sets up what the old server left; `after` runs once the box is adopted. The verdict,
+    /// the job's log, and how many boxes the restarted mf asked for.
+    fn adopted_at_limit(before: impl FnOnce(&crate::testfx::Fx, &crate::store::SpawnBox, &Path), after: impl FnOnce(&crate::testfx::Fx, &Arc<Forge>)) -> (CiNote, String, usize) {
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        feed.offer_to_children("http://test/mcp").ok();
+        let children = tempfile::tempdir().unwrap();
+        let (gw, spawns) = multi_restart_gateway(feed, children.path().to_path_buf());
+        crate::ci_spawn::set_test_grace(&gw, Duration::from_secs(1));
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        // The retry's step 1 fails: this is there already.
+        let marker = children.path().join("ran-once");
+        std::fs::write(&marker, "").unwrap();
+        let workflow = PASSES_ONCE.replace("MARKER", &marker.display().to_string());
+        let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", &workflow);
+        let go = children.path().join("go");
+        let script = format!("echo started > \"$MF_BOX/started\"\nwhile [ ! -e {} ]; do sleep 0.05; done\nexit 0\n", go.display());
+        let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+        assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        wait_for("the old box's job to start", || children.path().join("box0/started").exists().then_some(()));
+        let log_path = log_file(&f.forge.root.logs_dir().join("r"), 42, Some("ci/test"));
+        before(&f, &record, &log_path);
+        // Its 60 s and the grace of 1 s are up a few seconds from now.
+        update_old_box(&f.forge.root.dir, &mut record, "old:gone", Some(chrono::Utc::now().timestamp() - 56));
+        feed.drop_slot(&record.secret);
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        recover(&forge, chrono::Utc::now());
+        wait_for("the adopted box's slot", || feed_alive(feed, &record.secret).ok().filter(|r| r.status() == 200).map(|_| ()));
+        after(&f, &forge);
+        let note = wait_for("the adopted job's verdict", || {
+            let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+            (n.status != "running" && n.status != "queued").then_some(n)
+        });
+        std::fs::write(&go, "").unwrap();
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        // The first box was the old server's.
+        let asked = spawns.lock().unwrap().len() - 1;
+        drop(holder);
+        (note, log, asked)
+    }
+
+    #[test]
+    fn an_adopted_boxs_retry_reads_its_own_steps_and_marked_lines() {
+        let (note, log, asked) = adopted_at_limit(
+            |f, _, log| {
+                crate::marks::remember(&f.forge.root.dir, log, "0123456789abcdef0123456789abcdef").unwrap();
+                let said = "::: step 1: exit 0 after 0s\n::: step 2: exit 0 after 0s\n::0123456789abcdef0123456789abcdef test-failed test=old::boom\n";
+                crate::ci_worker::append_log(log, said.as_bytes()).unwrap();
+            },
+            |_, _| {},
+        );
+        assert_eq!(asked, 1, "{log}");
+        assert_eq!(note.jobs[0].status, "fail", "{note:?} {log}");
+        assert_eq!(step_statuses(&note), ["fail", "skipped"], "{log}");
+        assert!(!log.contains("annotation(s) kept"), "{log}");
+    }
+
+    #[test]
+    fn an_adopted_box_at_its_limit_after_an_upload_was_taken_is_not_run_again() {
+        let sent = tempfile::tempdir().unwrap();
+        let dest = sent.path().join("publish.tar");
+        std::fs::write(dest.with_extension("taken"), "").unwrap();
+        let (note, log, asked) = adopted_at_limit(
+            |f, b, _| {
+                let c = crate::store::open(&f.forge.root.dir).unwrap();
+                c.execute("UPDATE spawn_boxes SET result = ?1 WHERE secret = ?2", [dest.to_str().unwrap(), &b.secret]).unwrap();
+            },
+            |_, _| {},
+        );
+        assert_eq!(asked, 0, "{log}");
+        assert_eq!(note.jobs[0].status, "fail", "{note:?} {log}");
+        assert!(log.contains("microforge: not retried: mf had taken"), "{log}");
+    }
+
+    #[test]
+    fn an_adopted_box_at_its_limit_whose_job_was_stopped_is_not_run_again() {
+        let (note, log, asked) = adopted_at_limit(
+            |_, _, _| {},
+            |f, forge| {
+                f.commit("agent/mf-vgm", None, "g");
+                assert_eq!(cancel_unneeded(forge), 1);
+            },
+        );
+        assert_eq!(asked, 0, "{log}");
+        assert_eq!(note.status, "superseded", "{note:?} {log}");
+        assert!(!log.contains("microforge: retried"), "{log}");
     }
 
     #[test]
@@ -10197,6 +10328,8 @@ exit 55
             job_box: false,
             name: None,
             fetched: true,
+            node: None,
+            retry_of: None,
         };
         crate::store::spawn_box_add(&c, &fetch).unwrap();
         drop(c);
@@ -10502,6 +10635,8 @@ exit 55
             job_box: true,
             name: None,
             fetched: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &mk("h1", "run_old_up", "ci/up")).unwrap();
@@ -10562,6 +10697,8 @@ exit 55
             repo: "r".into(), git_ref: "refs/heads/agent/mf-hg1.1-dupe".into(), sha: sha.clone(), run: 42, job: "ci/test".into(),
             log: dirs.path().join(format!("{secret}.log")).display().to_string(), timeout_s: 60, started,
             dir: dirs.path().join(format!("{secret}-dir")).display().to_string(), tarball: None, result: None, out: None, job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &mk("old", "run_old_ended", "mf-ci-old", 1)).unwrap();
@@ -10610,6 +10747,8 @@ exit 55
             repo: "r".into(), git_ref: "refs/heads/agent/mf-hg1.3-named".into(), sha: sha.clone(),
             run: 42, job: "ci/test".into(), log: dirs.path().join("named.log").display().to_string(), timeout_s: 60,
             started: 12345, dir: dirs.path().join("named-dir").display().to_string(), tarball: None, result: None, out: None, job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &row).unwrap();
@@ -10672,6 +10811,8 @@ exit 55
                 repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(),
                 run: 42, job: "ci/test".into(), log: dirs.path().join("held-end.log").display().to_string(), timeout_s: 60,
                 started: 12345, dir: dirs.path().join("held-end-dir").display().to_string(), tarball: None, result: None, out: None, job_box: true,
+                node: None,
+                retry_of: None,
             };
             let c = crate::store::open(&f.forge.root.dir).unwrap();
             crate::store::spawn_box_add(&c, &row).unwrap();
@@ -10724,6 +10865,8 @@ exit 55
             repo: "r".into(), git_ref: "refs/heads/agent/mf-hg1.3-unfetched".into(), sha: sha.clone(),
             run: 42, job: "ci/test".into(), log: dirs.path().join("unfetched.log").display().to_string(), timeout_s: 60,
             started: 12345, dir: dirs.path().join("unfetched-dir").display().to_string(), tarball: None, result: None, out: None, job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &row).unwrap();
@@ -10774,6 +10917,8 @@ exit 55
             repo: "r".into(), git_ref: "refs/heads/agent/mf-hg1.3-partial".into(), sha: sha.clone(),
             run: 42, job: "ci/test".into(), log: dirs.path().join("partial.log").display().to_string(), timeout_s: 60,
             started: 12345, dir: dirs.path().join("partial-dir").display().to_string(), tarball: None, result: None, out: None, job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &row).unwrap();
@@ -10820,6 +10965,8 @@ exit 55
             repo: "r".into(), git_ref: "refs/heads/agent/mf-hg1.3-absent".into(), sha: sha.clone(),
             run: 42, job: "ci/test".into(), log: dirs.path().join("absent.log").display().to_string(), timeout_s: 60,
             started: 12345, dir: dirs.path().join("absent-dir").display().to_string(), tarball: None, result: None, out: None, job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &row).unwrap();
@@ -10864,6 +11011,8 @@ exit 55
             repo: "r".into(), git_ref: "refs/heads/agent/mf-hg1.3-failed".into(), sha: sha.clone(),
             run: 42, job: "ci/test".into(), log: dirs.path().join("failed.log").display().to_string(), timeout_s: 60,
             started: 12345, dir: dirs.path().join("failed-dir").display().to_string(), tarball: None, result: None, out: None, job_box: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         crate::store::spawn_box_add(&c, &row).unwrap();
@@ -10939,6 +11088,8 @@ exit 55
             job_box: true,
             name: None,
             fetched: true,
+            node: None,
+            retry_of: None,
         };
         crate::store::spawn_box_add(&crate::store::open(&f.forge.root.dir).unwrap(), &b).unwrap();
         let (adoptions, _) = adopt_boxes(&f.forge, &[]);
@@ -11021,6 +11172,8 @@ exit 55
             job_box,
             name: None,
             fetched: true,
+            node: None,
+            retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let first = mk("s1", "run_old_first", "ci/first", true, 42);
@@ -11428,8 +11581,8 @@ test -z "$(git ls-remote origin)"
         // The process has one job feed, on one port; it's this test's [ci.spawn] feed_port.
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [
-            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
-            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false },
         ]);
         std::fs::write(
             &f.forge.root.config,
@@ -11456,6 +11609,162 @@ test -z "$(git ls-remote origin)"
         assert_eq!(log.matches("microforge: retried: mf's own setup failed").count(), 1, "retried once, then reported: {log}");
     }
 
+    /// One run of `workflow` on main, or a branch, over boxes that end as `plans` say: the run's
+    /// note, its job's log, the nodes each spawn avoided and the failures counted against n1.
+    fn time_limit_case<const N: usize>(git_ref: &str, workflow: &str, plans: [crate::ci_spawn::BoxPlan; N]) -> (CiNote, String, Vec<Vec<String>>, Option<String>) {
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes-limit"), plans);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {port}\nstart_timeout_s = 60\n",
+                port = feed.port
+            ),
+        )
+        .unwrap();
+        let workflow = workflow.replace("MARKER", &f.d.path().join("ran-once").display().to_string());
+        // Main had the workflow before this commit, so a publishing job of it publishes (mf-spl.6).
+        let before = f.commit_file(git_ref, Some("main"), ".mf/workflows/ci.yml", &workflow);
+        let sha = f.commit_file(git_ref, None, "change.txt", "x\n");
+        let base = crate::ci_publish::base_ref(&sha);
+        assert!(Command::new("git").arg("--git-dir").arg(&f.bare).args(["update-ref", &base, &before]).status().unwrap().success());
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{git_ref}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some(&note.jobs[0].job))).unwrap();
+        let avoided = asks.lock().unwrap().iter().map(|a| a.0.clone()).collect();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        use rusqlite::OptionalExtension as _;
+        let counted = c.query_row("SELECT failures FROM node_health WHERE node = 'n1'", [], |r| r.get(0)).optional().unwrap();
+        (note, log, avoided, counted)
+    }
+
+    fn limit_box(node: &'static str) -> crate::ci_spawn::BoxPlan {
+        crate::ci_spawn::BoxPlan { spawn: Some(node), end: Some(node), fails: true, timeout: true }
+    }
+
+    fn whole_box(node: &'static str) -> crate::ci_spawn::BoxPlan {
+        crate::ci_spawn::BoxPlan { spawn: Some(node), end: Some(node), fails: false, timeout: false }
+    }
+
+    const ONE_JOB: &str = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+
+    #[test]
+    fn a_job_that_reaches_its_time_limit_once_runs_again_and_passes_elsewhere() {
+        // mf-9sp4: a busy node can take a job past its limit. It runs once more, avoiding that
+        // node, and only a pass elsewhere counts against the node.
+        let (note, log, avoided, counted) = time_limit_case("main", ONE_JOB, [limit_box("n1"), whole_box("n2")]);
+        assert_eq!(note.jobs[0].status, "pass", "{note:?} {log}");
+        assert!(log.contains("microforge: retried on n1: its box reached its 60s time limit"), "{log}");
+        assert!(log.contains("microforge: the retry ran on n2\n"), "{log}");
+        assert_eq!(avoided.len(), 2, "{log}");
+        assert!(avoided[1].contains(&"n1".to_string()), "{avoided:?}");
+        assert!(counted.is_some(), "the slow node is counted");
+    }
+
+    #[test]
+    fn a_job_that_reaches_its_time_limit_twice_fails_as_its_own() {
+        // Its retry ran where it could (`avoid` is soft), and the second limit is the job's: no
+        // third box, and no node is counted for a test that hangs.
+        let (note, log, avoided, counted) = time_limit_case("main", ONE_JOB, [limit_box("n1"), limit_box("n1")]);
+        assert_eq!(note.jobs[0].status, "fail", "{note:?} {log}");
+        assert_eq!(avoided.len(), 2, "{log}");
+        assert!(log.contains("microforge: the retry ran on n1, the node that reached the time limit"), "{log}");
+        assert_eq!(log.matches("microforge: retried").count(), 1, "{log}");
+        assert_eq!(counted, None);
+    }
+
+    /// Passes both steps the first time; the second time step 1 fails.
+    const PASSES_ONCE: &str = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'test ! -e MARKER'\n      - run: 'touch MARKER'\n";
+
+    fn step_statuses(note: &CiNote) -> Vec<&str> {
+        note.jobs[0].steps.iter().map(|s| s.status.as_str()).collect()
+    }
+
+    #[test]
+    fn a_retrys_steps_are_its_own_not_the_first_attempts() {
+        // mf-9sp4: the log keeps both attempts; only the retry's step lines are the job's, after
+        // a time limit and after an infrastructure end.
+        let lost = crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false };
+        for first in [limit_box("n1"), lost] {
+            let (note, log, _, _) = time_limit_case("main", PASSES_ONCE, [first, whole_box("n2")]);
+            assert!(log.contains("::: step 2: exit 0"), "the first attempt's log is kept: {log}");
+            assert_eq!(note.jobs[0].status, "fail", "{note:?} {log}");
+            assert_eq!(step_statuses(&note), ["fail", "skipped"], "{log}");
+        }
+    }
+
+    #[test]
+    fn a_retrys_marked_lines_are_its_own_not_the_first_attempts() {
+        let flow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'test -e MARKER || { echo \"::$MF_MARK test-failed test=old::boom\"; touch MARKER; }'\n";
+        let (note, log, _, _) = time_limit_case("main", flow, [limit_box("n1"), whole_box("n2")]);
+        assert_eq!(note.jobs[0].status, "pass", "{note:?} {log}");
+        assert!(log.contains("test-failed test=old::boom"), "the first attempt said it: {log}");
+        assert!(!log.contains("annotation(s) kept"), "{log}");
+    }
+
+    #[test]
+    fn a_job_stopped_as_its_box_reaches_its_time_limit_is_not_run_again() {
+        // The box is told to stop (410), and wicket's word on its end is a timeout.
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let (gw, asks) = crate::ci_spawn::box_gateway(feed, t.path().join("boxes"), [limit_box("n1"), whole_box("n2")]);
+        std::fs::write(
+            &f.forge.root.config,
+            format!(
+                "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                feed.port
+            ),
+        )
+        .unwrap();
+        // The box asks `alive` every second here, not every 10.
+        let started = t.path().join("started");
+        let workflow = format!("jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'touch {}; sleep 30'\n", started.display());
+        let sha = f.commit_file("agent/stopped", Some("main"), ".mf/workflows/ci.yml", &workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/stopped".into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let run = { let (forge, job) = (forge.clone(), job.clone()); std::thread::spawn(move || run_commit(&forge, &job, None)) };
+        wait_for("the job's step to start", || started.exists().then_some(()));
+        f.commit_file("agent/stopped", None, "later.txt", "x");
+        assert_eq!(cancel_unneeded(&forge), 1);
+        run.join().unwrap().unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+        assert_eq!(note.status, "superseded", "{note:?} {log}");
+        assert_eq!(asks.lock().unwrap().len(), 1, "{log}");
+        assert!(!log.contains("microforge: retried"), "{log}");
+    }
+
+    #[test]
+    fn a_time_limit_after_an_infrastructure_retry_gets_no_third_box() {
+        let lost = crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false };
+        let (note, log, avoided, _) = time_limit_case("main", ONE_JOB, [lost, limit_box("n2")]);
+        assert_eq!(note.jobs[0].status, "fail", "{note:?} {log}");
+        assert_eq!(avoided.len(), 2, "one retry in all: {log}");
+    }
+
+    #[test]
+    fn a_publishing_job_that_reached_its_time_limit_before_its_upload_runs_again() {
+        // The first box stops before it has anything to publish.
+        let flow = publishing_flow(ON_PUSH, "app-main", false).replace("- run: 'true'", "- run: 'test -e MARKER || { touch MARKER; exit 1; }; echo x > app-1.0.0-x'");
+        let (note, log, avoided, _) = time_limit_case("main", &flow, [limit_box("n1"), whole_box("n2")]);
+        assert_eq!(note.jobs[0].status, "pass", "{note:?} {log}");
+        assert_eq!(note.jobs[0].summary.as_deref(), Some("exit 0"), "it published: {note:?} {log}");
+        assert_eq!(avoided.len(), 2, "{log}");
+    }
+
+    #[test]
+    fn a_publishing_job_whose_upload_mf_took_is_not_run_again() {
+        // The box sends its files and is then stopped at its limit: mf holds them, so no retry.
+        let flow = publishing_flow(ON_PUSH, "app-main", false).replace("- run: 'true'", "- run: 'echo x > app-1.0.0-x'");
+        let (note, log, avoided, _) = time_limit_case("main", &flow, [limit_box("n1"), whole_box("n2")]);
+        assert_eq!(note.jobs[0].status, "fail", "{note:?} {log}");
+        assert_eq!(avoided.len(), 1, "{log}");
+        assert!(log.contains("microforge: not retried: mf had taken"), "{log}");
+    }
+
     #[test]
     fn a_job_whose_box_dies_twice_ends_as_an_error_naming_both_ends_never_a_failure() {
         // mf-gdya: a box that ended for the infrastructure's sake, and its retry on another node the
@@ -11464,8 +11773,8 @@ test -z "$(git ls-remote origin)"
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes-gdya"), [
-            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true },
-            crate::ci_spawn::BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true, timeout: false },
         ]);
         std::fs::write(
             &f.forge.root.config,
@@ -11500,7 +11809,7 @@ test -z "$(git ls-remote origin)"
         // annotations, no flaky or quarantine counts, no prior-failure hints followed, silently.
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
-        let plan = crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let plan = crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false };
         let (gw, _asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [plan, plan]);
         std::fs::write(
             &f.forge.root.config,
@@ -11859,8 +12168,8 @@ test -z "$(git ls-remote origin)"
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [
-            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
-            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false },
+            crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false },
         ]);
         std::fs::write(
             &f.forge.root.config,
@@ -11906,7 +12215,7 @@ test -z "$(git ls-remote origin)"
         // mf-9yp review: at execute's level. A branch's run reads the base and publishes nothing.
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
-        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false };
         let boxes = f.d.path().join("boxes");
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, boxes.clone(), [plan(), plan()]);
         std::fs::write(
@@ -11944,7 +12253,7 @@ test -z "$(git ls-remote origin)"
         // and posting its own warm report to the feed changes nothing.
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
-        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false };
         let boxes = f.d.path().join("boxes");
         let (gw, _asks) = crate::ci_spawn::box_gateway(feed, boxes.clone(), [plan(), plan()]);
         std::fs::write(
@@ -12003,7 +12312,7 @@ test -z "$(git ls-remote origin)"
         // the job's note takes it (its log's "got room" line, written at spawn, can't say it).
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
-        let plan = || crate::ci_spawn::BoxPlan { spawn: None, end: Some("n3"), fails: true };
+        let plan = || crate::ci_spawn::BoxPlan { spawn: None, end: Some("n3"), fails: true, timeout: false };
         let (gw, _asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [plan(), plan(), plan()]);
         std::fs::write(
             &f.forge.root.config,
@@ -12027,7 +12336,7 @@ test -z "$(git ls-remote origin)"
         // branch declaring warm directories publishes none of them.
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
-        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false };
         let boxes = f.d.path().join("boxes");
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, boxes.clone(), [plan(), plan(), plan(), plan(), plan(), plan()]);
         std::fs::write(
@@ -12081,7 +12390,7 @@ test -z "$(git ls-remote origin)"
         // claiming a candidate ref that doesn't name its commit.
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
-        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false };
+        let plan = || crate::ci_spawn::BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false };
         let (gw, asks) = crate::ci_spawn::box_gateway(feed, f.d.path().join("boxes"), [plan(), plan(), plan(), plan()]);
         std::fs::write(
             &f.forge.root.config,

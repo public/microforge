@@ -288,6 +288,7 @@ impl Marks {
     }
 
     /// A whole log's marks.
+    #[cfg(test)]
     pub fn of_text(text: &str, mark: &str) -> Marks {
         let mut m = Marks::default();
         for (i, l) in text.lines().enumerate() {
@@ -353,9 +354,29 @@ impl Marks {
 
 /// A finished job's marks, from its whole log.
 pub fn of_log(root: &Path, log: &Path) -> Option<Marks> {
+    use std::io::{BufRead as _, Read as _};
     let mark = mark_of(root, log)?;
-    let (text, _) = crate::ci::read_capped_text(log, 64 << 20).ok()?;
-    Some(Marks::of_text(&text, &mark))
+    // Of a job run again, only its latest attempt's (mf-9sp4). By bytes of the file (output need
+    // not be UTF-8); lines are still numbered as the whole log's.
+    let mut r = std::io::BufReader::new(std::fs::File::open(log).ok()?);
+    let (mut left, mut before) = (crate::ci_spawn::attempt_start(log), 0);
+    while left > 0 {
+        let chunk = r.fill_buf().ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let n = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        before += chunk[..n].iter().filter(|b| **b == b'\n').count();
+        r.consume(n);
+        left -= n as u64;
+    }
+    let mut bytes = Vec::new();
+    r.take(64 << 20).read_to_end(&mut bytes).ok()?;
+    let mut m = Marks::default();
+    for (i, l) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+        m.add_line(l, &mark, before + i + 1);
+    }
+    Some(m)
 }
 
 /// What a running job's watcher calls with its live report, on a thread of its own (a slow note
@@ -414,6 +435,16 @@ pub fn watch(log: &Path, mark: &str, on_live: OnLive) {
 #[cfg(test)]
 fn watching(log: &Path) -> bool {
     WATCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|w| w.log == log)
+}
+
+/// What `log`'s watch has gathered was an earlier attempt's: it reads on from `from` (mf-9sp4).
+pub fn restart(log: &Path, from: u64) {
+    for w in WATCHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().filter(|w| w.log == log) {
+        w.offset = from;
+        w.partial.clear();
+        w.marks = Marks::default();
+        w.news_since = None;
+    }
 }
 
 /// Stops tailing `log`.

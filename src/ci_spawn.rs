@@ -695,6 +695,8 @@ struct UploadSlotState {
     next_id: u64,
     active: Option<ActiveUpload>,
     accepted: bool,
+    /// Its attempt is over: an upload that starts now is none of the job's (mf-9sp4).
+    closed: bool,
 }
 
 struct ActiveUpload {
@@ -704,7 +706,7 @@ struct ActiveUpload {
 }
 
 fn upload_slot(dest: std::path::PathBuf) -> Arc<UploadSlot> {
-    Arc::new(UploadSlot { dest, state: Mutex::new(UploadSlotState { next_id: 0, active: None, accepted: false }) })
+    Arc::new(UploadSlot { dest, state: Mutex::new(UploadSlotState { next_id: 0, active: None, accepted: false, closed: false }) })
 }
 
 enum UploadError {
@@ -727,7 +729,7 @@ impl UploadSlot {
 /// it, and one arriving after a lost answer reads its body out and is answered ok.
 fn take_upload(target: &UploadSlot, cap: u64, req: &mut crate::http::Request) -> std::result::Result<(), UploadError> {
     let mut st = target.state.lock().unwrap();
-    if st.accepted {
+    if st.accepted || st.closed {
         drop(st);
         let _ = std::io::copy(req.as_reader(), &mut std::io::sink());
         return Ok(());
@@ -762,10 +764,24 @@ fn take_upload(target: &UploadSlot, cap: u64, req: &mut crate::http::Request) ->
             }
         };
         let mut st = target.state.lock().unwrap();
+        // Its attempt ended before any of it came: none of it is taken.
+        if total == 0 && st.closed {
+            st.active = None;
+            drop(st);
+            remove_file_best_effort(&part);
+            return Ok(());
+        }
         if !st.active.as_ref().is_some_and(|a| a.id == id) {
             drop(st);
             remove_file_best_effort(&part);
             return Err(UploadError::Replaced);
+        }
+        // Noted before anything can cut it off: a part of an upload is removed, and its attempt
+        // is still one mf took bytes of (mf-9sp4). Unnoted, the part stays to say so.
+        if total == 0
+            && let Err(e) = std::fs::write(target.dest.with_extension("taken"), b"")
+        {
+            return Err(UploadError::Io(e));
         }
         if total.saturating_add(n as u64) > cap {
             let a = st.active.take().unwrap();
@@ -815,10 +831,11 @@ fn upload_response(target: &UploadSlot, cap: u64, req: &mut crate::http::Request
             crate::http::Response::from_string("ok\n")
         }
         Err(UploadError::TooBig) => {
+            // For a publish upload too: mf took some of it, so it isn't run again (mf-9sp4).
+            if let Err(e) = File::create(target.dest.with_extension("toobig")) {
+                eprintln!("mf ci: marking {} too big: {e}", target.dest.display());
+            }
             if out {
-                if let Err(e) = File::create(target.dest.with_extension("toobig")) {
-                    eprintln!("mf ci: marking {} too big: {e}", target.dest.display());
-                }
                 crate::http::Response::from_string("too big\n").with_status_code(413)
             } else {
                 crate::http::Response::from_string(format!("the upload is larger than the {} mf takes\n", limit_text(cap))).with_status_code(413)
@@ -845,6 +862,9 @@ struct Slot {
     /// The job's payload, streamed: a checkout can be large, and mf's box small.
     payload: Arc<Payload>,
     log: Arc<Mutex<File>>,
+    /// Its attempt is over: what its box still streams is no part of the job's log (mf-9sp4).
+    /// Set and read under the log's lock.
+    over: Arc<std::sync::atomic::AtomicBool>,
     exit: Option<i32>,
     /// Whether its box has asked for its payload yet.
     fetched: bool,
@@ -992,6 +1012,9 @@ pub struct BoxJob {
     pub run: u64,
     pub attempt: Option<u32>,
     pub job: String,
+    /// None for the job's first box. A later one is the job's one retry: it says the node whose time
+    /// limit the first reached (mf-9sp4), or nothing for any other cause.
+    pub retry_of: Option<String>,
 }
 
 thread_local! {
@@ -1001,7 +1024,7 @@ thread_local! {
 /// Runs `f` with a spawned box's record saying whose job it is.
 #[allow(clippy::too_many_arguments)]
 pub fn with_box_job<T>(root: &Path, repo: &str, git_ref: &str, sha: &str, run: u64, attempt: u32, job: &str, f: impl FnOnce() -> T) -> T {
-    BOX_JOB.with(|c| *c.borrow_mut() = Some(BoxJob { root: root.to_path_buf(), repo: repo.into(), git_ref: git_ref.into(), sha: sha.into(), run, attempt: Some(attempt), job: job.into() }));
+    BOX_JOB.with(|c| *c.borrow_mut() = Some(BoxJob { root: root.to_path_buf(), repo: repo.into(), git_ref: git_ref.into(), sha: sha.into(), run, attempt: Some(attempt), job: job.into(), retry_of: None }));
     let out = f();
     BOX_JOB.with(|c| *c.borrow_mut() = None);
     out
@@ -1052,6 +1075,8 @@ impl BoxRecord {
             result: self.result.as_ref().map(|p| p.display().to_string()),
             out: self.out.as_ref().map(|p| p.display().to_string()),
             job_box: self.job_box,
+            node: None,
+            retry_of: self.job.retry_of.clone(),
         }
     }
 
@@ -1072,7 +1097,9 @@ impl BoxRecord {
             let slots = feed.slots.lock().unwrap();
             slots.iter().any(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret) && v.fetched)
         };
-        let b = self.row(secret, run_id, name, started, fetched_before);
+        let mut b = self.row(secret, run_id, name, started, fetched_before);
+        // Kept for a restart: the node an adopted box's time limit is counted against (mf-9sp4).
+        b.node = feed.slots.lock().unwrap().iter().find(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret)).and_then(|(_, v)| v.node.clone());
         if let Err(e) = crate::store::spawn_box_add(&c, &b) {
             eprintln!("mf ci: recording the box of run {} {}: {e:#}", b.run, b.job);
             return;
@@ -1295,6 +1322,7 @@ impl Feed {
             Slot { generation: 0, current: None, name_id: name_id(),
                 payload: Arc::new(Payload::File(tarball.unwrap_or_default())),
                 log: Arc::new(Mutex::new(log)),
+                over: Default::default(),
                 exit: None,
                 fetched: false,
                 result: result.map(upload_slot),
@@ -1336,7 +1364,7 @@ impl Feed {
         let log = Arc::new(Mutex::new(File::create(dir.join(format!("{secret}.log")))?));
         self.slots.lock().unwrap().insert(
             secret.into(),
-            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, exit: None, fetched: false, result: Some(upload_slot(result)), out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, over: Default::default(), exit: None, fetched: false, result: Some(upload_slot(result)), out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
         );
         Ok(())
     }
@@ -1406,8 +1434,9 @@ fn append_log_best_effort(f: &mut File, text: &str) {
     }
 }
 
-/// A retry notice is a record of its own even if the interrupted box left a partial line.
-fn append_retry_notice(log: &Path, line: &str) {
+/// Appends mf's own `line` to a job's log: a record of its own even if the interrupted box left a
+/// partial line.
+pub fn append_line(log: &Path, line: &str) {
     use std::io::{Read, Seek, SeekFrom};
     let result = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(log)?;
@@ -1420,7 +1449,7 @@ fn append_retry_notice(log: &Path, line: &str) {
         f.write_all(line.as_bytes())
     })();
     // Best effort: a missing retry notice must not stop the job.
-    if let Err(e) = result { eprintln!("mf ci: writing a retry notice to {}: {e}", log.display()); }
+    if let Err(e) = result { eprintln!("mf ci: writing to {}: {e}", log.display()); }
 }
 
 /// (tests only) Runs once after a payload request claimed its slot, before it is served: a test
@@ -1709,9 +1738,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
             // that has the job.
             mark_fetched = roots.lock().unwrap().get(&secret).cloned();
         }
-        Some((s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone()))
+        Some((s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone(), s.over.clone()))
     };
-    let Some((payload, log, result, received, out, stop)) = found else {
+    let Some((payload, log, result, received, out, stop, over)) = found else {
         respond_best_effort(req, not_found());
         return;
     };
@@ -1758,6 +1787,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let mut f = log.lock().unwrap();
+                        if over.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
                         if let Err(e) = f.write_all(&buf[..n]) {
                             eprintln!("mf ci: writing a box's log: {e}");
                         }
@@ -2492,6 +2524,16 @@ pub fn infra_twice(first: Option<&str>, second: &str, node: Option<String>, star
         Some(first) => format!("its box ended for the infrastructure's sake twice: first {first}; then, retried, {second}"),
         None => format!("its box ended for the infrastructure's sake after mf's own setup was retried: {second}"),
     };
+    infra_error(why, second, node, started)
+}
+
+/// The error of a job whose one retry went on a time limit (mf-9sp4), and whose retry then ended
+/// for the infrastructure's sake: `second`.
+fn infra_after_limit(second: &str, node: Option<String>, started: bool) -> anyhow::Error {
+    infra_error(format!("its box ended for the infrastructure's sake, retried after its time limit: {second}"), second, node, started)
+}
+
+fn infra_error(why: String, second: &str, node: Option<String>, started: bool) -> anyhow::Error {
     // Boxes of which one had started the job died (mf-gdya review: the job may have done it);
     // else none started: twice not fetching its payload timed out on start (mf-pg06.7).
     let kind = if started {
@@ -2556,7 +2598,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), exit: None, fetched: false, result: result.map(|p| upload_slot(p.to_path_buf())), out: mf_out.map(|p| upload_slot(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), over: Default::default(), exit: None, fetched: false, result: result.map(|p| upload_slot(p.to_path_buf())), out: mf_out.map(|p| upload_slot(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -2568,6 +2610,18 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
         recorded: Arc::default(),
     });
     Ok(Attempt { secret, log, record })
+}
+
+impl Feed {
+    /// Removes a job's box's slot: what its box still streams or starts to upload is dropped.
+    fn close_slot(&self, secret: &str) {
+        let Some(slot) = self.slots.lock().unwrap().remove(secret) else { return };
+        for u in [slot.result, slot.out].into_iter().flatten() {
+            u.state.lock().unwrap().closed = true;
+        }
+        let _log = slot.log.lock().unwrap();
+        slot.over.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The attempt is over: its slot and payload go, and its end is said with the node it ran on.
@@ -2583,7 +2637,7 @@ fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> 
     }
     let (node, state, fetched) = (feed.node(&a.secret), feed.warm(&a.secret), feed.fetched(&a.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
-    feed.slots.lock().unwrap().remove(&a.secret);
+    feed.close_slot(&a.secret);
     ended.map(|ended| BoxEnd { ended, fetched, node, warm, publishing, start })
 }
 
@@ -2856,7 +2910,7 @@ where
             Err(e) if is_setup_failure(&e) && !retried_setup => {
                 retried_setup = true;
                 let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
-                append_retry_notice(log, &line);
+                append_line(log, &line);
             }
             Err(e) => return Err(e),
         }
@@ -2873,7 +2927,7 @@ where
         Some(n) => format!("microforge: retried on {n}: {why}\n"),
         None => format!("microforge: retried: {why}\n"),
     };
-    append_retry_notice(log, &line);
+    append_line(log, &line);
     // The failed node too, and any node that became suspect since the first spawn.
     if let Some(n) = &node
         && !avoid.contains(n) {
@@ -2889,8 +2943,10 @@ where
     for p in [result, mf_out].into_iter().flatten() {
         remove_file_best_effort(p);
         remove_file_best_effort(&p.with_extension("toobig"));
+        remove_file_best_effort(&p.with_extension("taken"));
     }
     let asked = Nodes { avoid: &avoid, prefer: child.nodes.prefer, only: child.nodes.only };
+    new_attempt(log);
     let from = log_len(log);
     let second = run(r, feed, &Child { nodes: asked, ..*child }, boxdir, log, timeout, result, mf_out)?;
     if let Some(again) = infra(&second.ended, &log_since(log, from)) {
@@ -2940,6 +2996,87 @@ fn record_failure(root: &Path, node: Option<&str>, why: &str) {
     }
 }
 
+/// Whether a job's box ended because it reached its time limit (mf-9sp4): wicket's "timeout", or
+/// mf's own deadline for it. A busy node can do that to a job that passes elsewhere, so it runs
+/// once more. A box that never fetched its payload is the infrastructure's (`job_infrastructure`).
+pub fn reached_time_limit(e: &Ended) -> bool {
+    match e {
+        Ended::TimedOut => true,
+        Ended::Box(why) => !ended_unfetched(why) && serde_json::from_str::<Value>(why).is_ok_and(|v| end_str(&v, "status").is_some_and(|s| s.eq_ignore_ascii_case("timeout"))),
+        Ended::Exited(_) => false,
+    }
+}
+
+/// Whether mf took any of the publish upload that goes to `dest`: all of it, a part, or one too
+/// large. Such an attempt isn't run again (mf-9sp4). When that can't be read, it counts as taken.
+pub fn upload_taken(dest: &Path) -> bool {
+    if dest.exists() || dest.with_extension("toobig").exists() || dest.with_extension("taken").exists() {
+        return true;
+    }
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else { return true };
+    let part = format!("{}.part.", name.to_string_lossy());
+    let found = std::fs::read_dir(dir).and_then(|entries| {
+        for entry in entries {
+            if entry?.file_name().to_string_lossy().starts_with(&part) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    });
+    match found {
+        Ok(found) => found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            eprintln!("mf ci: looking for an upload in {}: {e}", dir.display());
+            true
+        }
+    }
+}
+
+/// A job's one retry, spent on a time limit: the node it was reached on.
+#[derive(Debug, Clone)]
+pub struct LimitRetry {
+    pub node: Option<String>,
+}
+
+pub const NOT_RETRIED_TAKEN: &str = "microforge: not retried: mf had taken some of this attempt's files to publish\n";
+
+/// The job's log line for a retry after a time limit, in the words of an infrastructure end's.
+pub fn limit_retry_line(node: Option<&str>, timeout: Duration) -> String {
+    let on = node.map(|n| format!(" on {n}")).unwrap_or_default();
+    format!("microforge: retried{on}: its box reached its {}s time limit\n", timeout.as_secs())
+}
+
+/// The retry after a time limit on `first` is over. Its log says where it ran (`avoid` is only a
+/// preference), and if it passed on another node, the first is counted as having failed a box.
+pub fn limit_retry_ran(root: &Path, log: &Path, first: Option<&str>, end: &BoxEnd) {
+    let Some(ran) = end.node.as_deref() else { return };
+    if first == Some(ran) {
+        append_line(log, &format!("microforge: the retry ran on {ran}, the node that reached the time limit\n"));
+        return;
+    }
+    append_line(log, &format!("microforge: the retry ran on {ran}\n"));
+    if end.ended == Ended::Exited(0) {
+        record_failure(root, first, "its box reached its time limit, and the job passed elsewhere");
+    }
+}
+
+/// A job's log keeps every attempt's lines, and only the latest one's steps, marks and reports are
+/// the job's (mf-9sp4). Where that one starts is noted in a file beside the log, not in a line of
+/// it, which a job's output could forge. Said before the retried box starts.
+pub fn new_attempt(log: &Path) {
+    let from = log_len(log);
+    if let Err(e) = std::fs::write(log.with_extension("attempt"), from.to_string()) {
+        eprintln!("mf ci: noting where the retry starts in {}: {e}", log.display());
+    }
+    crate::marks::restart(log, from);
+}
+
+/// The byte of a job's log its latest attempt starts at: 0 for one that wasn't run again.
+pub fn attempt_start(log: &Path) -> u64 {
+    std::fs::read_to_string(log.with_extension("attempt")).ok().and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
 /// Why a job box's end is the infrastructure's failure, not the job's own; None when the job
 /// failed as itself (a real exit code, or its own timeout).
 pub fn job_infrastructure(e: &Ended) -> Option<String> {
@@ -2958,7 +3095,8 @@ pub fn job_infrastructure(e: &Ended) -> Option<String> {
 
 /// Whether wicket's word on a box's end (its run_finished) says the job ended it: its own
 /// memory (an OOM kill) or its own time (wicket's "timeout" status). Running it elsewhere would
-/// end the same way, and the node did nothing wrong, so it is neither retried nor scored.
+/// end the same way for its memory; its time may not on a less busy node, which `reached_time_limit`
+/// sees to (mf-9sp4).
 fn jobs_own_end(why: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(why) else { return false };
     let field = |k: &str| end_str(&v, k).unwrap_or_default().to_ascii_lowercase();
@@ -3772,9 +3910,9 @@ pub(crate) type BoxDone = Box<dyn FnOnce(Result<BoxEnd>, Option<JobThread>) + Se
 /// ticker; a stopped run or a wait for room run out ends it at the line's next walk. `done` gets
 /// its end. The job's own thread-locals (its class, job, run, hooks and prepare ticket) go with it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, done: BoxDone) {
+pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, boxdir: &Path, log: &Path, timeout: Duration, result: Option<&Path>, mf_out: Option<&Path>, root: &Path, retry: Option<&LimitRetry>, done: BoxDone) {
     let mut spec = ChildSpec::of(child);
-    for n in avoid_or_empty(root, None) {
+    for n in retry.and_then(|r| r.node.clone()).into_iter().chain(avoid_or_empty(root, None)) {
         if !spec.avoid.contains(&n) {
             spec.avoid.push(n);
         }
@@ -3792,11 +3930,19 @@ pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, bo
         room_wait: ROOM_WAIT_MAX,
         locals: JobLocals::take(),
         retried_setup: false,
-        second: None,
+        spent: retry.map(|r| Spent::Limit(r.node.clone())),
         first_started: false,
         done: Some(done),
     };
     p.start(None);
+}
+
+/// Why a job's one retry was spent on the box that runs now.
+enum Spent {
+    /// The first box ended for the infrastructure's sake (mf-30k): why.
+    Infra(String),
+    /// The first box reached its time limit (mf-9sp4): on which node, if wicket named one.
+    Limit(Option<String>),
 }
 
 /// A parked job box, across its attempts.
@@ -3814,8 +3960,8 @@ struct Parked {
     locals: JobLocals,
     /// mf's own setup failed once and was tried again (mf-cgr): the one retry is spent.
     retried_setup: bool,
-    /// This is the box run again after an infrastructure end (mf-30k): why the first ended.
-    second: Option<String>,
+    /// This is the box run again, the job's one retry: why.
+    spent: Option<Spent>,
     /// Whether the first box had started the job before it ended (mf-gdya review: `BoxEnd::fetched`).
     first_started: bool,
     done: Option<BoxDone>,
@@ -3829,14 +3975,22 @@ impl Parked {
         let begun = loop {
             let child = self.spec.child();
             let stop = self.locals.stop.clone();
+            // Recorded with its box: a restarted mf gives a job that had its retry no other.
+            if let Some(job) = self.locals.box_job.as_mut() {
+                job.retry_of = match &self.spent {
+                    Some(Spent::Limit(node)) => Some(node.clone().unwrap_or_default()),
+                    Some(Spent::Infra(_)) => Some(String::new()),
+                    None => self.retried_setup.then(String::new),
+                };
+            }
             match begin_attempt(self.feed, &child, &self.boxdir, &self.log_path, self.timeout, self.result.as_deref(), self.mf_out.as_deref(), self.locals.box_job.clone(), stop) {
                 Ok(a) => break Ok(a),
                 // mf's own setup failing (packing the payload, say) never started the box, so it isn't
                 // the job's: it gets the one retry an infrastructure end gets (mf-cgr).
-                Err(e) if is_setup_failure(&e) && !self.retried_setup && self.second.is_none() => {
+                Err(e) if is_setup_failure(&e) && !self.retried_setup && self.spent.is_none() => {
                     self.retried_setup = true;
                     let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
-                    append_retry_notice(&self.log_path, &line);
+                    append_line(&self.log_path, &line);
                 }
                 Err(e) => break Err(e),
             }
@@ -3858,27 +4012,53 @@ impl Parked {
         Waiting { p: self, att, seat, since: Instant::now(), no_room_said: None }.park();
     }
 
-    /// The attempt is over: the job ends with it, or (an infrastructure end, the first time) runs
-    /// once more on another node.
+    /// The attempt is over: the job ends with it, or runs once more on another node: one retry in
+    /// all, for an infrastructure end (mf-30k) or a time limit reached (mf-9sp4).
     fn finish(mut self, att: Attempt, ended: Result<Ended>, slot: Option<JobThread>) {
         let end = match end_attempt(self.feed, att, ended) {
             Ok(end) => end,
             Err(e) => return self.end(Err(e), slot),
         };
-        let Some(why) = job_infrastructure(&end.ended) else { return self.end(Ok(end), slot) };
-        record_failure(&self.root, end.node.as_deref(), &why);
-        // A second infrastructure end, or one after mf's setup had its retry, ends the job as an
-        // error naming both ends (mf-gdya): never the job's failure.
-        if self.second.is_some() || self.retried_setup {
-            let started = self.first_started || end.fetched;
-            let e = infra_twice(self.second.as_deref(), &why, end.node.clone(), started);
-            return self.end(Err(e), slot);
+        if let Some(Spent::Limit(first)) = &self.spent {
+            limit_retry_ran(&self.root, &self.log_path, first.as_deref(), &end);
         }
-        let line = match &end.node {
-            Some(n) => format!("microforge: retried on {n}: {why}\n"),
-            None => format!("microforge: retried: {why}\n"),
-        };
-        append_retry_notice(&self.log_path, &line);
+        if let Some(why) = job_infrastructure(&end.ended) {
+            record_failure(&self.root, end.node.as_deref(), &why);
+            // An infrastructure end after the retry is spent ends the job as an error naming both
+            // ends (mf-gdya): never the job's failure.
+            if self.spent.is_some() || self.retried_setup {
+                let started = self.first_started || end.fetched;
+                let node = end.node.clone();
+                let e = match &self.spent {
+                    Some(Spent::Infra(first)) => infra_twice(Some(first), &why, node, started),
+                    Some(Spent::Limit(_)) => infra_after_limit(&why, node, started),
+                    None => infra_twice(None, &why, node, started),
+                };
+                return self.end(Err(e), slot);
+            }
+            let line = match &end.node {
+                Some(n) => format!("microforge: retried on {n}: {why}\n"),
+                None => format!("microforge: retried: {why}\n"),
+            };
+            self.spent = Some(Spent::Infra(why));
+            return self.again(end, &line, slot);
+        }
+        if self.spent.is_some() || self.retried_setup || !reached_time_limit(&end.ended) || self.locals.stopped() {
+            return self.end(Ok(end), slot);
+        }
+        if self.result.as_deref().is_some_and(upload_taken) {
+            append_line(&self.log_path, NOT_RETRIED_TAKEN);
+            return self.end(Ok(end), slot);
+        }
+        let line = limit_retry_line(end.node.as_deref(), self.timeout);
+        self.spent = Some(Spent::Limit(end.node.clone()));
+        self.again(end, &line, slot);
+    }
+
+    /// Starts the job's one retry after `end`, saying `line` in its log.
+    fn again(mut self, end: BoxEnd, line: &str, slot: Option<JobThread>) {
+        append_line(&self.log_path, line);
+        new_attempt(&self.log_path);
         // The failed node too, and any node that became suspect since the first spawn.
         for n in end.node.into_iter().chain(avoid_or_empty(&self.root, None)) {
             if !self.spec.avoid.contains(&n) {
@@ -3889,8 +4069,8 @@ impl Parked {
         for p in [self.result.as_deref(), self.mf_out.as_deref()].into_iter().flatten() {
             remove_file_best_effort(p);
             remove_file_best_effort(&p.with_extension("toobig"));
+            remove_file_best_effort(&p.with_extension("taken"));
         }
-        self.second = Some(why);
         self.first_started = end.fetched;
         self.start(slot);
     }
@@ -5692,6 +5872,8 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
     let spawned_at = Instant::now();
     let spawned_unix = chrono::Utc::now().timestamp();
     let run = first_run_id(&said);
+    // The node it ran on: spawn's answer names it, or its run_finished does later (mf-30k).
+    feed.set_node(secret, node_of_answer(&said));
     if let Some(rec) = record {
         // Under the secret its box uses, with '' while no run is known: a restart adopting it
         // makes its slot under that, or finds it by name (mf-hg1.3 review round 2).
@@ -5708,8 +5890,6 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
         let mut f = log.lock().unwrap();
         append_log_best_effort(&mut f, &format!("{line}\n"));
     }
-    // The node it ran on: spawn's answer names it, or its run_finished does later (mf-30k).
-    feed.set_node(secret, node_of_answer(&said));
     {
         let mut f = log.lock().unwrap();
         let on = feed.node(secret).map(|n| format!(" on node {n}")).unwrap_or_default();
@@ -6067,7 +6247,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
     let limit = timeout + grace(&r.gateway);
     let deadline = adopted_deadline(b.started, limit, chrono::Utc::now().timestamp(), Instant::now());
     let record = BoxRecord {
-        job: BoxJob { root: root.to_path_buf(), repo: b.repo.clone(), git_ref: b.git_ref.clone(), sha: b.sha.clone(), run: b.run.max(0) as u64, attempt, job: b.job.clone() },
+        job: BoxJob { root: root.to_path_buf(), repo: b.repo.clone(), git_ref: b.git_ref.clone(), sha: b.sha.clone(), run: b.run.max(0) as u64, attempt, job: b.job.clone(), retry_of: b.retry_of.clone() },
         job_box: b.job_box,
         boxdir: std::path::PathBuf::from(&b.dir),
         log: std::path::PathBuf::from(&b.log),
@@ -6135,11 +6315,12 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
     feed.slots.lock().unwrap().insert(b.secret.clone(), Slot { generation: 0, current: None, name_id: name_id(),
         payload: Arc::new(payload),
         log: Arc::clone(&log),
+        over: Default::default(),
         exit: None,
         fetched: b.fetched,
         result: b.result.clone().map(|p| upload_slot(std::path::PathBuf::from(p))),
         out: b.out.clone().map(|p| upload_slot(std::path::PathBuf::from(p))),
-        node: None,
+        node: b.node.clone(),
         received: Default::default(),
         // Its run's stop flag (mf-mwwx): without it a cancelled run's adopted box ran on.
         stop,
@@ -6163,7 +6344,7 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
 fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: Result<Ended>) -> Result<BoxEnd> {
     let (node, state) = (feed.node(&b.secret), feed.warm(&b.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
-    feed.slots.lock().unwrap().remove(&b.secret);
+    feed.close_slot(&b.secret);
     if let Ok(c) = crate::store::open(root)
         && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
     {

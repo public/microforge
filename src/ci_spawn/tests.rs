@@ -7,9 +7,23 @@
         let log = d.path().join("job.log");
         for (before, expected) in [("", ""), ("output\n", "output\n"), ("output", "output\n"), ("progress\r", "progress\r\n")] {
             std::fs::write(&log, before).unwrap();
-            append_retry_notice(&log, "microforge: retried: box lost\n");
+            append_line(&log, "microforge: retried: box lost\n");
             assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{expected}microforge: retried: box lost\n"));
         }
+    }
+
+    #[test]
+    fn a_retry_notice_is_no_part_of_the_retrys_output() {
+        // The first box left a partial line: the newline mf adds and the notice are both before
+        // where the retry is judged from (mf-9sp4).
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("job.log");
+        std::fs::write(&log, "partial").unwrap();
+        append_line(&log, &limit_retry_line(Some("n1"), Duration::from_secs(60)));
+        new_attempt(&log);
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"second box\n").unwrap();
+        assert_eq!(log_since(&log, attempt_start(&log)), "second box\n");
+        assert!(std::fs::read_to_string(&log).unwrap().starts_with("partial\nmicroforge: retried on n1: "));
     }
 
     /// A run id no other test's box answers to. mf files a box's end under the run ids its message
@@ -448,7 +462,7 @@
         let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
         feed.slots.lock().unwrap().insert(
             secret.clone(),
-            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
         );
         {
             let mut g = feed.slots.lock().unwrap();
@@ -1072,6 +1086,7 @@
             name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            over: Default::default(),
             exit: None,
             fetched: true,
             result: None,
@@ -1149,6 +1164,7 @@
             name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            over: Default::default(),
             exit: None,
             fetched: true,
             result: None,
@@ -1190,7 +1206,7 @@
         let log = Arc::new(Mutex::new(std::fs::File::create(dir.join(format!("{secret}.log"))).unwrap()));
         feed.slots.lock().unwrap().insert(
             secret.into(),
-            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, exit: None, fetched: false, result: result.map(upload_slot), out: out.map(upload_slot), node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, over: Default::default(), exit: None, fetched: false, result: result.map(upload_slot), out: out.map(upload_slot), node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
         );
     }
 
@@ -1272,6 +1288,49 @@
         }
         assert!(dest_files(dir.path(), "broken.tar").is_empty(), "a broken-off upload leaves no temporary");
         assert!(!dest2.exists(), "nor a result");
+        // mf took bytes of it, so the attempt that sent it isn't run again (mf-9sp4).
+        assert!(upload_taken(&dest2), "a cut upload still counts as taken");
+    }
+
+    #[test]
+    fn what_a_box_sends_after_its_attempt_is_over_is_dropped() {
+        // mf-9sp4: an old box can run on beside its job's retry.
+        use std::io::Write as _;
+        let feed = Feed::test_with_caps(0, 1024, 1024).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("late.tar");
+        let boxdir = dir.path().join("box");
+        std::fs::create_dir(&boxdir).unwrap();
+        let path = dir.path().join("late.log");
+        let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
+        let attempt = begin_attempt(&feed, &c, &boxdir, &path, Duration::from_secs(30), Some(&dest), None, None, None).unwrap();
+        let secret = attempt.secret.clone();
+        let open = |kind: &str| {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", feed.port)).unwrap();
+            write!(s, "PUT /job/{secret}/{kind} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n").unwrap();
+            s.flush().unwrap();
+            s
+        };
+        let mut log = open("log");
+        let mut upload = open("result");
+        log.write_all(b"early").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(&path).unwrap() != b"early" || dest_files(dir.path(), "late.tar").is_empty() {
+            assert!(Instant::now() < deadline, "both streams are being read: {:?}", std::fs::read(&path));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        end_attempt(&feed, attempt, Ok(Ended::TimedOut)).unwrap();
+        log.write_all(b"later").unwrap();
+        upload.write_all(b"0123456789").unwrap();
+        for s in [&mut log, &mut upload] {
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut got = [0u8; 12];
+            std::io::Read::read_exact(s, &mut got).unwrap();
+            assert_eq!(&got, b"HTTP/1.1 200");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"early");
+        assert!(!dest.exists() && dest_files(dir.path(), "late.tar").is_empty(), "{:?}", dest_files(dir.path(), "late"));
+        assert!(!upload_taken(&dest), "none of it was taken");
     }
 
     #[test]
@@ -1365,6 +1424,8 @@
             job_box: false,
             name: None,
             fetched: true,
+            node: None,
+            retry_of: None,
         };
         adopt_slot(&feed, &b, dir.path(), None).unwrap();
         let (code, body) = put_result(&feed, "adopted", &[b'z'; 17]);
@@ -1399,6 +1460,8 @@
             job_box,
             name: None,
             fetched: true,
+            node: None,
+            retry_of: None,
         };
         adopt_slot(&feed, &b("jobbox", true), root.path(), None).unwrap();
         adopt_slot(&feed, &b("fetchbox", false), root.path(), None).unwrap();
@@ -1433,6 +1496,7 @@
             name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            over: Default::default(),
             exit: None,
             fetched: false,
             result: None,
@@ -1534,6 +1598,7 @@
                 Payload::File(p)
             }),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            over: Default::default(),
             exit: None,
             fetched: false,
             result: None,
@@ -1568,6 +1633,7 @@
             name_id: name_id(),
             payload: Arc::new(Payload::File(logdir.path().join("p.tar"))),
             log: Arc::new(Mutex::new(File::create(logdir.path().join("l")).unwrap())),
+            over: Default::default(),
             exit: None,
             fetched: false,
             result: None,
@@ -1637,7 +1703,7 @@
     fn a_spawn_carries_zone_warm_only_for_a_child_that_has_warm_directories() {
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let plan = || BoxPlan { spawn: None, end: None, fails: false };
+        let plan = || BoxPlan { spawn: None, end: None, fails: false, timeout: false };
         let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [plan(), plan()]);
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
         feed.offer_to_children(&r.gateway).unwrap();
@@ -2120,6 +2186,8 @@
         pub(crate) spawn: Option<&'static str>,
         pub(crate) end: Option<&'static str>,
         pub(crate) fails: bool,
+        /// A failing box's end says wicket stopped it at its time limit.
+        pub(crate) timeout: bool,
     }
 
     /// A gateway for the boxes one run starts: each spawn runs the bootstrap here, in a directory
@@ -2187,7 +2255,8 @@
                         let at = i.saturating_sub(1);
                         if plans[at].fails && done.load(Ordering::SeqCst) {
                             let node = plans[at].end.map(|n| format!(",\"node\":\"{n}\"")).unwrap_or_default();
-                            format!(r#"{{"kind":"run_finished","run":"{last}"{node},"status":"failed","cause":"its box didn't start: node lost"}}"#)
+                            let (status, cause) = if plans[at].timeout { ("timeout", "stopped by wicket: past its timeout") } else { ("failed", "its box didn't start: node lost") };
+                            format!(r#"{{"kind":"run_finished","run":"{last}"{node},"status":"{status}","cause":"{cause}"}}"#)
                         } else {
                             "no message".into()
                         }
@@ -2648,7 +2717,7 @@
         // spawn's answer names it (and then its run_finished need not).
         let feed = Feed::start(0).unwrap();
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: None, fails: true, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let end = run_one(gw, &feed, dir.path(), &log);
@@ -2659,7 +2728,7 @@
         // An answer that names none (an older wicket): its run_finished does.
         let feed = Feed::start(0).unwrap();
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: Some("n3"), fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: Some("n3"), fails: true, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let end = run_one(gw, &feed, dir.path(), &log);
@@ -2668,7 +2737,7 @@
         // Neither does: mf has no node to score or avoid.
         let feed = Feed::start(0).unwrap();
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let end = run_one(gw, &feed, dir.path(), &root.path().join("job.log"));
         assert_eq!(end.node, None);
@@ -2733,7 +2802,7 @@
     fn an_infrastructure_failure_runs_the_job_once_more_on_another_node() {
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false }, BoxPlan { spawn: Some("n2"), end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         // What the failed box (or a test) left where its outputs go isn't the retry's.
@@ -2744,6 +2813,7 @@
         feed.offer_to_children(&r.gateway).unwrap();
         let c = Child { name: "mf-ci-test", image: None, memory: "1g", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
         let end = run_retrying(&r, &feed, &c, dir.path(), &log, Duration::from_secs(30), Some(&sent), Some(&out), root.path(), |e, _| job_infrastructure(e)).unwrap();
+        assert!(attempt_start(&log) > 0, "the second box's part of the log is noted (mf-9sp4)");
         assert_eq!(end.ended, Ended::Exited(0), "the retry ran, and its status came back");
         assert!(!sent.exists() && !out.with_extension("toobig").exists(), "the failed box's outputs and marks went before the retry");
         assert_eq!(end.node.as_deref(), Some("n2"));
@@ -2764,7 +2834,7 @@
         // ever, never searched. Whether the job started is the feed's record of its fetch.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("exit 97");
         let log = root.path().join("job.log");
         let end = run_job(gw, &feed, root.path(), dir.path(), &log);
@@ -2790,7 +2860,7 @@
         // is mf's setup, before the box starts: it is tried once more, and the log says so.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         fail_packing(dir.path(), 1, "tar: ./.mf-fetched.tar: file changed as we read it");
         let log = root.path().join("job.log");
@@ -2808,7 +2878,7 @@
         // and is reported as it is. No box ever started, so there is no job to have failed.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         fail_packing(dir.path(), 2, "tar: ./.mf-fetched.tar: file changed as we read it");
         let log = root.path().join("job.log");
@@ -2828,7 +2898,7 @@
         // An older wicket names no node: the retry can't avoid one, and says just why.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: None, end: None, fails: true, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let end = run_job(gw, &feed, root.path(), dir.path(), &log);
@@ -2842,7 +2912,7 @@
         // both ends (mf-gdya: infrastructure twice is never the job's failure).
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true }]);
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false }, BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: true, timeout: false }]);
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -2863,7 +2933,7 @@
         // for it on the first box and on the retry after an infrastructure failure.
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true }, BoxPlan { spawn: Some("local"), end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: Some("n1"), fails: true, timeout: false }, BoxPlan { spawn: Some("local"), end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
         feed.offer_to_children(&r.gateway).unwrap();
@@ -2895,7 +2965,7 @@
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
         let refusal = "starting the job's box: gateway spawn: not started: this zone is not within yours:\n- reach rule 0: decode_slash segment 1 for registry.npmjs.org: this zone doesn't decide an encoded slash there\nNarrow it, or call spawn again with escalate: true to ask for exactly this zone to be approved.";
-        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -2930,7 +3000,7 @@
             let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let feed = Feed::start(0).unwrap();
             // The refusal comes once: the second of two faults in it is met by the next ask's answer.
-            let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(Box::leak(refusal.into_boxed_str())));
+            let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }], Some(Box::leak(refusal.into_boxed_str())));
             let dir = job_dir("true");
             let log = root.path().join("job.log");
             let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -2964,7 +3034,7 @@
         ] {
             let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let feed = Feed::start(0).unwrap();
-            let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+            let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }], Some(refusal));
             let dir = job_dir("true");
             let log = root.path().join("job.log");
             let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -2988,7 +3058,7 @@
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
         let refusal = "starting the job's box: gateway spawn: not started: survive_parent is only for a child within your zone, and this one isn't: - memory_reserve 512m: less than this zone's 8g (a child reserves at least what its parent does, up to its own memory)";
-        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -3021,7 +3091,7 @@
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
         let refusal = "starting the job's box: gateway spawn: not started: survive_parent is only for a child within your zone, and this one isn't: - cpus_reserve 0.5: less than this zone's 1 (a child reserves at least what its parent does, up to its own cpus)";
-        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -3046,7 +3116,7 @@
         let (base, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
         let refusal = "starting the job's box: gateway spawn: not started: this zone can't be started, with or without approval:\n- warm directory /workspace/target (key \"mf-ci/v2/microforge/ci/test//workspace/target\"): not one this zone declares, so its box would start a new cache";
-        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }], Some(refusal));
+        let (gw, asks) = box_gateway_refusing(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }], Some(refusal));
         let dir = job_dir("true");
         let log = root.path().join("job.log");
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
@@ -3074,7 +3144,7 @@
         }
         let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n1"), end: None, fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let dir = job_dir("true");
         let end = run_job(gw, &feed, root.path(), dir.path(), &logs.path().join("job.log"));
         assert_eq!(end.ended, Ended::Exited(0));
@@ -3092,7 +3162,7 @@
         }
         let (base, logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
-        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, asks) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n2"), end: Some("n2"), fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
         assert!(canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "the canary passed on n2");
         let left = crate::ci_nodes::suspects(root.path()).unwrap();
@@ -3135,7 +3205,7 @@
         let (base, _logs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let feed = Feed::start(0).unwrap();
         // An older wicket (it ignores `only`) placed it on n3, and says so.
-        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n3"), end: Some("n3"), fails: false }, BoxPlan { spawn: None, end: None, fails: false }]);
+        let (gw, _) = box_gateway(&feed, base.path().to_path_buf(), [BoxPlan { spawn: Some("n3"), end: Some("n3"), fails: false, timeout: false }, BoxPlan { spawn: None, end: None, fails: false, timeout: false }]);
         let r = SpawnRunner { gateway: gw, feed_port: feed.port, start_timeout: Duration::from_secs(30), fetch: None, git: Default::default(), local_node: None, github_boxes: 6 };
         assert!(!canary(&r, &feed, "n2", None, "1g", 1, root.path()).unwrap(), "a box on n3 didn't test n2");
         assert_eq!(crate::ci_nodes::suspects(root.path()).unwrap().len(), 1, "n2 is still avoided");
@@ -3325,6 +3395,7 @@
             name_id: name_id(),
             payload: Arc::new(Payload::pack(dir)),
             log: Arc::new(Mutex::new(File::create(log).unwrap())),
+            over: Default::default(),
             exit: None,
             fetched: false,
             result: None,
@@ -3515,7 +3586,7 @@
         let (tx, rx) = std::sync::mpsc::channel();
         // A size of these tests' own: nothing else asks this gateway's line for room.
         let c = Child { name: "mf-ci-ticker", image: None, memory: "321m", cpus: 1, reach: &[], job_box: true, nodes: Nodes::default(), git: None, memory_reserve: None, cpus_reserve: None, warm: &[], zone: None };
-        run_parked(r, feed, &c, dir.path(), &log, timeout, None, None, root, Box::new(move |end, slot| {
+        run_parked(r, feed, &c, dir.path(), &log, timeout, None, None, root, None, Box::new(move |end, slot| {
             drop(slot);
             tx.send(end).ok();
         }));
@@ -3568,9 +3639,12 @@
         let job = park_job(&r, feed, root.path(), "deadline", Duration::from_secs(1));
         until("its box to be spawned", || script.count() == 1);
         script.fetch(&script.spawned(0).unwrap().1);
+        // A busy node can do that, so it runs once more (mf-9sp4); the second time is the job's own.
+        until("its retry to be spawned", || script.count() == 2);
+        script.fetch(&script.spawned(1).unwrap().1);
         let end = job.ended().unwrap();
-        assert_eq!(end.ended, Ended::TimedOut, "its timeout is the job's own: not run again");
-        assert_eq!(script.count(), 1);
+        assert_eq!(end.ended, Ended::TimedOut);
+        assert_eq!(script.count(), 2);
     }
 
     #[test]

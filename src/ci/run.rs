@@ -229,6 +229,8 @@ pub(super) struct Run {
     pub(super) cancelled: Arc<Mutex<Option<String>>>,
     pub(super) resume_boxes: HashMap<String, crate::store::SpawnBox>,
     pub(super) resume_ends: HashMap<String, ci_spawn::BoxEnd>,
+    /// Jobs whose adopted box reached its time limit, to run once more as new ones (mf-9sp4).
+    again: Mutex<HashMap<usize, ci_spawn::LimitRetry>>,
     pub(super) t0: Instant,
     /// Run once the verdict is written and the spool row released (a test holds it there).
     pub(super) after_verdict: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -342,6 +344,7 @@ impl Run {
             cancelled,
             resume_boxes: p.resume_boxes,
             resume_ends: p.resume_ends,
+            again: Mutex::default(),
             t0: p.t0,
             after_verdict: Mutex::new(Some(p.after_verdict)),
             st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, publish_failed: None, unread_since: None, said_at: None, waiting: HashMap::new() }),
@@ -486,7 +489,13 @@ impl Run {
     /// sandbox's own box (a runner's, an adopted box's and a local process's start at once).
     fn waits_for_grant(&self, i: usize) -> bool {
         let pj = &self.plan[i];
-        matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() && !self.resume_boxes.contains_key(&pj.id) && !self.resume_ends.contains_key(&pj.id)
+        let new = self.retry_of(i).is_some() || (!self.resume_boxes.contains_key(&pj.id) && !self.resume_ends.contains_key(&pj.id));
+        matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() && new
+    }
+
+    /// Job `i`'s retry after its adopted box reached its time limit, if that is what runs now.
+    fn retry_of(&self, i: usize) -> Option<ci_spawn::LimitRetry> {
+        self.again.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&i).cloned()
     }
 
     /// Main's jobs, then a merge queue candidate's, then a branch's get a slot and room first, each
@@ -784,7 +793,8 @@ impl Run {
         let (settings, repo, main, work_dir, logs) = (&self.settings, &self.repo, &self.main, &self.work_dir, &self.logs);
         let stop = &self.stop;
         let profile = &settings.profiles[&pj.runs_on];
-        let adopted = self.resume_boxes.get(&pj.id).cloned();
+        let retry = self.retry_of(i);
+        let adopted = self.resume_boxes.get(&pj.id).filter(|_| retry.is_none()).cloned();
         let hold_publish = hold_publish(&self.plan, pj);
         // Main's jobs, then a merge queue candidate's, then a branch's get a slot and
         // room first, each oldest first (mf-126, mf-h19, mf-8o9.1): its place in the line.
@@ -857,7 +867,7 @@ impl Run {
                 r.box_started(i);
             }
         })));
-        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty(), mark: &mark, queue_run: self.queue_run };
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish, repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: main.as_deref(), work: work_dir, scheduled: !job.scheduled.is_empty(), mark: &mark, queue_run: self.queue_run, retry: retry.as_ref() };
         // An adopted box is watched by its gateway's ticker, as a box this process started is
         // (mf-8o9.3.3): no thread waits for it, and its end comes to `adopted_end`.
         if let (Some(b), Sandbox::Spawn(r)) = (&adopted, &settings.sandbox) {
@@ -888,7 +898,7 @@ impl Run {
         // A job its repo sends to GitHub (mf-200p) runs there, unless GitHub gives no verdict:
         // then here, as planned.
         let on_github = match &adopted {
-            None => {
+            None if retry.is_none() => {
                 let my_stop = Arc::clone(self.box_stop(i));
                 let sandbox = match &settings.sandbox {
                     Sandbox::Spawn(r) => Some(r),
@@ -896,7 +906,7 @@ impl Run {
                 };
                 crate::ci_github::try_job(&ctx, pj, &log, timeout, sandbox, &move || my_stop.load(SeqCst))
             }
-            Some(_) => None,
+            _ => None,
         };
         let outcome: Result<(Outcome, Option<String>)> = match (&adopted, &profile.runner) {
             _ if on_github.is_some() => on_github.expect("checked just above").map(|o| (o, None)),
@@ -963,18 +973,32 @@ impl Run {
     fn adopted_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, b: &crate::store::SpawnBox, end: Result<ci_spawn::BoxEnd>, slot: Option<ci_spawn::JobThread>) {
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
-        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run };
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run, retry: None };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
         let (sent, out) = (b.result.as_ref().map(std::path::PathBuf::from), b.out.as_ref().map(std::path::PathBuf::from));
+        if let (Ok(end), Some(first)) = (&end, b.retry_of.as_deref().filter(|n| !n.is_empty())) {
+            ci_spawn::limit_retry_ran(&forge.root.dir, log, Some(first), end);
+        }
+        // Its box reached its time limit: once more, as a new box of this job (mf-9sp4).
+        if let Ok(end) = &end
+            && b.job_box
+            && b.retry_of.is_none()
+            && ci_spawn::reached_time_limit(&end.ended)
+            && matches!(self.settings.sandbox, Sandbox::Spawn(_))
+            && self.settings.profiles[&pj.runs_on].runner.is_none()
+            && !self.box_stop(i).load(SeqCst)
+        {
+            if sent.as_deref().is_some_and(ci_spawn::upload_taken) {
+                ci_spawn::append_line(log, ci_spawn::NOT_RETRIED_TAKEN);
+            } else {
+                drop(slot);
+                return self.run_again(i, log, timeout, b, end.node.clone());
+            }
+        }
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, sent.as_deref(), out.as_deref(), end));
         // Its working directory was the old server's tempdir; its files are read now, so it can go
         // as a finished job's does.
-        let boxdir = std::path::PathBuf::from(&b.dir);
-        if let Some(tmp) = boxdir.parent()
-            && tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-"))
-        {
-            remove_dir_best_effort(tmp);
-        }
+        remove_adopted_dir(b);
         // When its box started running, under the old server.
         let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
         let stopped_summary = || self.stopped_summary();
@@ -982,14 +1006,34 @@ impl Run {
         // Forget the row before writing the verdict: if mf dies between the two, the note still
         // says running with no row, so the next restart queues the commit again (the job repeats;
         // it is never lost, and no pass exists without the note's own verdict).
-        if let Ok(c) = crate::store::open(&forge.root.dir)
-            && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
-        {
-            eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
-        }
+        self.forget_box(b);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
         self.job_ended(i, verdict, jt, box_started);
+    }
+
+    /// Job `i`'s one retry after its adopted box reached its time limit on `node` (mf-9sp4): it
+    /// waits in the line as a new job does, for a box of its own.
+    fn run_again(self: &Arc<Run>, i: usize, log: &std::path::Path, timeout: Duration, b: &crate::store::SpawnBox, node: Option<String>) {
+        ci_spawn::append_line(log, &ci_spawn::limit_retry_line(node.as_deref(), timeout));
+        ci_spawn::new_attempt(log);
+        remove_adopted_dir(b);
+        self.forget_box(b);
+        self.again.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(i, ci_spawn::LimitRetry { node });
+        let mut st = self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let st = &mut *st;
+        st.note.jobs[i].started = Some(now());
+        if let Err(e) = self.write(&st.note) {
+            eprintln!("mf ci: {}@{}: writing that job {} runs again: {e:#}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
+        }
+        // A job that waits for its grant is always taken on.
+        self.launch(i, &mut st.waiting);
+    }
+
+    fn forget_box(&self, b: &crate::store::SpawnBox) {
+        if let Err(e) = crate::store::open(&self.forge.root.dir).and_then(|c| crate::store::spawn_box_remove(&c, &b.secret)) {
+            eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
+        }
     }
 
     /// A parked job box's end (mf-8o9.3.2), on whichever thread ended it: read as `execute` reads a
@@ -999,7 +1043,7 @@ impl Run {
     fn parked_end(self: &Arc<Run>, i: usize, attempt: u32, jt: Instant, log: &std::path::Path, timeout: Duration, end: Result<ci_spawn::BoxEnd>, kept: SpawnKept, slot: Option<ci_spawn::JobThread>) {
         let (job, run, pj) = (&self.job, self.run, &self.plan[i]);
         let forge: &Forge = &self.forge;
-        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run };
+        let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run, retry: None };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, publish.map(|_| kept.sent.as_path()), Some(&kept.out_tar), end));
         // Its checkout goes once its box's files are read.
@@ -1319,6 +1363,15 @@ fn start_deferred_ticker(d: &mut Deferred) {
     };
     // Without a thread, the next defer or the dispatcher's next pass tries again (mf-w82b).
     d.ticking = ci_spawn::try_spawn("the deferred runs' ticker", ticker).is_ok();
+}
+
+/// Removes an adopted box's working directory, the old server's tempdir.
+fn remove_adopted_dir(b: &crate::store::SpawnBox) {
+    if let Some(tmp) = std::path::Path::new(&b.dir).parent()
+        && tmp.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mf-ci-"))
+    {
+        remove_dir_best_effort(tmp);
+    }
 }
 
 #[cfg(test)]
