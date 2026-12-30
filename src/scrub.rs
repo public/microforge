@@ -112,6 +112,10 @@ impl ScrubReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupStatus {
     pub every_hours: u64,
+    /// `[backup] at` (UTC HH:MM), when the daily time is set (mf-g6fs).
+    pub at: Option<String>,
+    /// When the next backup is due (RFC 3339); now when one is due already.
+    pub next_due: Option<String>,
     pub keep: usize,
     pub endpoint: String,
     pub bucket: String,
@@ -126,14 +130,23 @@ pub struct BackupStatus {
 
 impl BackupStatus {
     pub fn text(&self) -> String {
-        let mut out = format!(
-            "backups: every {}h to s3://{}/{} (prefix {:?}), keeping {}\n",
-            self.every_hours, self.bucket, self.prefix.trim_end_matches('/'), self.prefix, self.keep
-        );
+        let mut out = match &self.at {
+            Some(at) => format!(
+                "backups: daily at {at} UTC to s3://{}/{} (prefix {:?}), keeping {}\n",
+                self.bucket, self.prefix.trim_end_matches('/'), self.prefix, self.keep
+            ),
+            None => format!(
+                "backups: every {}h to s3://{}/{} (prefix {:?}), keeping {}\n",
+                self.every_hours, self.bucket, self.prefix.trim_end_matches('/'), self.prefix, self.keep
+            ),
+        };
         out.push_str(&format!("endpoint: {}\n", self.endpoint));
         match &self.last_uploaded {
             Some(t) => out.push_str(&format!("last uploaded: {t}\n")),
             None => out.push_str("last uploaded: never\n"),
+        }
+        if let Some(t) = &self.next_due {
+            out.push_str(&format!("next backup due: {t}\n"));
         }
         if let Some(w) = &self.last_log_warnings {
             out.push_str(&format!("last backup CI log warning(s): {w}\n"));
@@ -349,8 +362,12 @@ pub fn status(root: &Root, c: &BackupConfig) -> Result<BackupStatus> {
     let db = crate::store::open(&root.dir)?;
     let last_uploaded = std::fs::read_to_string(c.dir.join("last-uploaded")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let last_log_warnings = std::fs::read_to_string(c.dir.join(".backup-logs-status")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let last = last_uploaded.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
+    let next_due = Some(crate::backup::next_due(c, last, chrono::Utc::now()).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     Ok(BackupStatus {
         every_hours: c.every_hours,
+        at: c.at.clone(),
+        next_due,
         keep: c.keep,
         endpoint: c.s3.endpoint.clone(),
         bucket: c.s3.bucket.clone(),
@@ -406,6 +423,7 @@ mod tests {
         .unwrap();
         let c = BackupConfig {
             every_hours: 24,
+            at: None,
             script: PathBuf::from("/unused"),
             dir: root.dir.join("backups"),
             keep_local: 1,
@@ -487,6 +505,12 @@ mod tests {
         let st = status(&f.root, &f.c).unwrap();
         let t = st.text();
         assert!(t.contains("last uploaded: never") && t.contains("last scrub: clean at") && t.contains(&f.backup_name), "{t}");
+        assert!(t.contains("backups: every 24h to s3://b/mf ") && t.contains("next backup due: "), "{t}");
+        // With a daily time, the schedule line names it and the next one is at that time.
+        let mut daily = f.c.clone();
+        daily.at = Some("22:00".into());
+        let t = status(&f.root, &daily).unwrap().text();
+        assert!(t.contains("backups: daily at 22:00 UTC to s3://b/mf ") && t.contains("next backup due: "), "{t}");
         let lfs = crate::lfs::status_pass(&f.root).unwrap().unwrap();
         assert!(lfs.last_scrub.as_ref().is_some_and(|r| r.ok));
         let lt = lfs.text();

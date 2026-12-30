@@ -13,6 +13,7 @@
 //! a failure stays a line on stderr.
 
 use crate::config::Root;
+use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use crate::package_store::{LocalPackageStore, PackageStore};
 use crate::s3::{Client, S3Config};
 use anyhow::{Context, Result, bail};
@@ -32,8 +33,12 @@ const PINNED_PUBLIC: &str = include_str!("../deploy/backup-signing.pub");
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupConfig {
-    /// How often mf serve makes one.
+    /// How often mf serve makes one. With `at`, must be 24.
     pub every_hours: u64,
+    /// A time of day in UTC (`HH:MM`, e.g. "22:00") at which mf serve makes one; unset, every
+    /// `every_hours` counted from the last that succeeded (mf-g6fs).
+    #[serde(default)]
+    pub at: Option<String>,
     /// deploy/backup.sh (shipped beside mf in a box).
     pub script: PathBuf,
     /// Where tarballs are made, on the data root's disk.
@@ -65,6 +70,16 @@ impl BackupConfig {
                 if c.every_hours == 0 || c.keep == 0 {
                     bail!("{}: [backup] every_hours and keep must be at least 1", root.config.display());
                 }
+                if let Some(at) = &c.at {
+                    parse_at(at).map_err(|e| anyhow::anyhow!("{}: [backup] at = {at:?}: {e}", root.config.display()))?;
+                    if c.every_hours != 24 {
+                        bail!(
+                            "{}: [backup] at sets a daily time of day, so every_hours beside it must be 24, not {}",
+                            root.config.display(),
+                            c.every_hours
+                        );
+                    }
+                }
                 if c.signing_key_file.is_none() {
                     eprintln!("mf backup: {}: [backup] signing_key_file is not set: backups will upload without a signed manifest", root.config.display());
                 }
@@ -72,6 +87,17 @@ impl BackupConfig {
             }
         }
     }
+}
+
+/// `[backup] at`: a time of day in UTC, `HH:MM` (00:00 to 23:59).
+fn parse_at(s: &str) -> Result<NaiveTime> {
+    let b = s.as_bytes();
+    let shape = b.len() == 5 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b':' && b[3].is_ascii_digit() && b[4].is_ascii_digit();
+    if !shape {
+        bail!("not a time of day in UTC as HH:MM");
+    }
+    let t = NaiveTime::parse_from_str(s, "%H:%M").map_err(|_| anyhow::anyhow!("not a time of day in UTC as HH:MM"))?;
+    Ok(t)
 }
 
 /// The backup signing public key: its base64url raw Ed25519 bytes (as mf's release keys are named),
@@ -2125,15 +2151,42 @@ fn stored_digest(store: &dyn crate::package_store::PackageStore, rel: &str) -> R
     Ok((len, hex::encode(h.finalize())))
 }
 
-/// mf serve's schedule: one backup every `every_hours`, counted from the last
-/// that succeeded (`<dir>/last-uploaded`), checked every few minutes.
+/// The latest time of day `at` (UTC) at or before `now`.
+fn latest_at(at: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
+    let today = Utc.from_utc_datetime(&now.date_naive().and_time(at));
+    if today <= now { today } else { today - chrono::Duration::days(1) }
+}
+
+/// Whether a backup is due at `now` (`[backup] at` or `every_hours`), given when one last
+/// succeeded (`<dir>/last-uploaded`). A stamp ahead of `now` (the clock went back) is no success,
+/// so a clock that jumps can't stop the backups.
+pub fn backup_due(c: &BackupConfig, last_success: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    let last = last_success.filter(|s| *s <= now);
+    let Some(at) = c.at.as_deref().and_then(|s| parse_at(s).ok()) else {
+        return last.is_none_or(|s| now - s >= chrono::Duration::hours(c.every_hours as i64));
+    };
+    last.is_none_or(|s| s < latest_at(at, now))
+}
+
+/// When the next backup is due: `now` when one is due now; otherwise the next time of day `at`
+/// after the last one succeeded, or `every_hours` after it.
+pub fn next_due(c: &BackupConfig, last_success: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
+    if backup_due(c, last_success, now) {
+        return now;
+    }
+    if let Some(at) = c.at.as_deref().and_then(|s| parse_at(s).ok()) {
+        return latest_at(at, now) + chrono::Duration::days(1);
+    }
+    (last_success.expect("not due without a success") + chrono::Duration::hours(c.every_hours as i64)).max(now)
+}
+
+/// mf serve's schedule: a backup is due at `[backup] at` each day (latest such time since the
+/// last that succeeded), or every `every_hours` from it (`<dir>/last-uploaded`), checked every
+/// few minutes.
 pub fn spawn(root: Root, c: BackupConfig) {
     std::thread::spawn(move || {
         loop {
-            let due = std::fs::metadata(c.dir.join(SUCCEEDED)).and_then(|m| m.modified()).map_or(true, |t| {
-                t.elapsed().unwrap_or_default() >= Duration::from_secs(c.every_hours * 3600)
-            });
-            if due {
+            if backup_due(&c, stamp_time(&c.dir.join(SUCCEEDED)), Utc::now()) {
                 crate::serve_lock::as_leader(|| attempt(&root, &c));
             }
             std::thread::sleep(Duration::from_secs(300));
@@ -2437,6 +2490,7 @@ mod tests {
         let (signing_key_file, signing_public_key_file) = test_signing_key(d);
         BackupConfig {
             every_hours: 1,
+            at: None,
             script,
             dir: d.join("backups"),
             keep_local: 2,
@@ -2472,6 +2526,141 @@ mod tests {
     /// Writes `hours_ago` into a stamp, as an attempt that long before would have.
     fn backdate(p: &Path, hours_ago: i64) {
         std::fs::write(p, (chrono::Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap();
+    }
+
+    /// A config for the due rule's tests: `at` and `every_hours` as given.
+    fn due_config(at: Option<&str>, every_hours: u64) -> BackupConfig {
+        let d = std::env::temp_dir();
+        BackupConfig {
+            every_hours,
+            at: at.map(str::to_string),
+            script: d.join("unused.sh"),
+            dir: d.join("unused-backups"),
+            keep_local: 1,
+            keep: 1,
+            signing_key_file: None,
+            signing_public_key_file: None,
+            s3: S3Config { endpoint: "http://127.0.0.1:1".into(), bucket: "b".into(), region: "r".into(), prefix: "mf/".into(), access_key_id: "k".into(), secret_file: d.join("unused-secret"), ca_file: None },
+        }
+    }
+
+    fn at_t(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_daily_time_is_due_once_a_day_whenever_the_last_one_ran() {
+        // mf-g6fs: a backup at 22:00 does not drift by its own length, and a missed day is made up
+        // once, then the next is at 22:00 again.
+        let c = due_config(Some("22:00"), 24);
+        let (y_2310, t_2159, t_2200, t_2205) = (at_t("2026-12-26T23:10:00Z"), at_t("2026-12-27T21:59:59Z"), at_t("2026-12-27T22:00:00Z"), at_t("2026-12-27T22:05:00Z"));
+        // No success at all: due whenever it is checked (after `at` has ever passed).
+        assert!(backup_due(&c, None, t_2159));
+        // Yesterday's 23:10 succeeded: no second one on the 27th until 22:00.
+        assert!(!backup_due(&c, Some(y_2310), t_2159));
+        assert!(backup_due(&c, Some(y_2310), t_2200), "just after the time: due");
+        assert!(backup_due(&c, Some(y_2310), t_2205));
+        // A success at exactly the time still counts for that day: not due again 22:10.
+        assert!(!backup_due(&c, Some(t_2200), at_t("2026-12-27T22:10:00Z")));
+        // It ran and succeeded at 22:05 on the 27th: not twice that day.
+        assert!(!backup_due(&c, Some(t_2205), at_t("2026-12-27T22:10:00Z")));
+        assert!(!backup_due(&c, Some(t_2205), at_t("2026-12-27T23:59:59Z")));
+        assert!(!backup_due(&c, Some(t_2205), at_t("2026-12-28T21:59:59Z")));
+        assert!(backup_due(&c, Some(t_2205), at_t("2026-12-28T22:00:00Z")));
+        // A long backup that ended at 22:40 does not move the next one (yesterday's 22:00 is not
+        // the slot any more): at 22:00 the next day, not 22:40.
+        let long = at_t("2026-12-27T22:40:00Z");
+        assert!(!backup_due(&c, Some(long), at_t("2026-12-28T21:59:00Z")));
+        assert!(backup_due(&c, Some(long), at_t("2026-12-28T22:00:00Z")));
+        assert_eq!(next_due(&c, Some(long), at_t("2026-12-28T09:00:00Z")), at_t("2026-12-28T22:00:00Z"));
+        assert_eq!(next_due(&c, Some(at_t("2026-12-28T22:05:00Z")), at_t("2026-12-28T22:10:00Z")), at_t("2026-12-29T22:00:00Z"));
+        // Down for days: due when it comes back, once; then 22:00 the same day if that passed.
+        let old = at_t("2026-12-24T22:10:00Z");
+        assert!(backup_due(&c, Some(old), at_t("2026-12-28T09:00:00Z")));
+        assert!(!backup_due(&c, Some(at_t("2026-12-28T09:00:00Z")), at_t("2026-12-28T09:05:00Z")), "one make-up only");
+        assert!(backup_due(&c, Some(at_t("2026-12-28T09:00:00Z")), at_t("2026-12-28T22:00:00Z")), "and 22:00 is still due");
+        // Across midnight: 23:30 on the 27th succeeded; at 00:10 on the 28th it is not due again,
+        // and the next one is 23:30 on the 28th.
+        let late = due_config(Some("23:30"), 24);
+        assert!(!backup_due(&late, Some(at_t("2026-12-27T23:30:10Z")), at_t("2026-12-28T00:10:00Z")));
+        assert!(backup_due(&late, Some(at_t("2026-12-25T23:30:10Z")), at_t("2026-12-27T00:10:00Z")), "the 26th 23:30 was missed");
+        assert_eq!(next_due(&late, Some(at_t("2026-12-25T23:30:10Z")), at_t("2026-12-27T00:10:00Z")), at_t("2026-12-27T00:10:00Z"));
+        assert_eq!(next_due(&late, Some(at_t("2026-12-27T23:30:10Z")), at_t("2026-12-28T00:10:00Z")), at_t("2026-12-28T23:30:00Z"));
+        assert_eq!(next_due(&late, Some(at_t("2026-12-26T23:30:10Z")), at_t("2026-12-27T23:31:00Z")), at_t("2026-12-27T23:31:00Z"), "the 27th 23:30 is due now");
+        assert_eq!(next_due(&late, Some(at_t("2026-12-27T23:30:10Z")), at_t("2026-12-27T23:31:00Z")), at_t("2026-12-28T23:30:00Z"));
+        // Midnight itself: at 00:00 a success from 23:50 yesterday is before today's slot.
+        let midnight = due_config(Some("00:00"), 24);
+        assert!(!backup_due(&midnight, Some(at_t("2026-12-27T00:00:05Z")), at_t("2026-12-27T23:59:59Z")));
+        assert!(backup_due(&midnight, Some(at_t("2026-12-27T00:00:05Z")), at_t("2026-12-28T00:00:00Z")));
+    }
+
+    #[test]
+    fn without_a_daily_time_the_schedule_is_every_hours_as_before_and_a_clock_jump_never_stops_it() {
+        let c = due_config(None, 24);
+        let now = at_t("2026-12-27T12:00:00Z");
+        assert!(!backup_due(&c, Some(now - chrono::Duration::hours(23)), now));
+        assert!(backup_due(&c, Some(now - chrono::Duration::hours(24)), now));
+        assert!(backup_due(&c, None, now));
+        assert_eq!(next_due(&c, Some(now - chrono::Duration::hours(3)), now), now + chrono::Duration::hours(21));
+        let six = due_config(None, 6);
+        assert!(!backup_due(&six, Some(now - chrono::Duration::hours(5)), now));
+        assert!(backup_due(&six, Some(now - chrono::Duration::hours(6)), now));
+        assert_eq!(next_due(&six, Some(now), now), now + chrono::Duration::hours(6));
+        // A last-uploaded stamp ahead of now (the clock went back, or a stamp written before a
+        // jump) is no success: due now, with or without `at`, rather than never.
+        let ahead = now + chrono::Duration::days(400);
+        assert!(backup_due(&c, Some(ahead), now), "every_hours: due when nothing has succeeded since now");
+        assert!(backup_due(&due_config(Some("22:00"), 24), Some(ahead), now));
+        assert_eq!(next_due(&c, Some(ahead), now), now);
+    }
+
+    #[test]
+    fn the_deployed_mf_toml_sets_a_daily_backup_time() {
+        // deploy/wicket/program/mf.toml: the live server backs up at 22:00 UTC, not 24h after the
+        // last one ended (which pushed it later every day).
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        std::fs::write(&root.config, include_str!("../deploy/wicket/program/mf.toml")).unwrap();
+        let c = BackupConfig::load(&root).unwrap().unwrap();
+        assert_eq!((c.at.as_deref(), c.every_hours), (Some("22:00"), 24));
+        assert!(crate::scrub::status(&root, &c).is_ok(), "the deployed [backup] loads in mf backup status");
+    }
+
+    #[test]
+    fn a_bad_backup_time_is_refused_with_a_clear_message() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let write = |at: &str, every: u64| {
+            std::fs::write(
+                &root.config,
+                format!(
+                    "[backup]\nevery_hours = {every}\n{at}script = \"/x\"\ndir = \"/x\"\nkeep_local = 1\nkeep = 1\n[backup.s3]\nendpoint = \"https://s3.example\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"p/\"\naccess_key_id = \"k\"\nsecret_file = \"/s\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("at = \"22:00\"\n", 24);
+        let c = BackupConfig::load(&root).unwrap().unwrap();
+        assert_eq!(c.at.as_deref(), Some("22:00"));
+        for bad in ["24:00", "22:60", "9:00", "22", "2200", "10pm", "22:00:00", " 22:00", "-1:00", ""] {
+            write(&format!("at = \"{bad}\"\n"), 24);
+            let e = format!("{:#}", BackupConfig::load(&root).unwrap_err());
+            assert!(e.contains("[backup] at") && e.contains("not a time of day in UTC as HH:MM"), "{bad:?}: {e}");
+        }
+        write("at = \"25:00\"\n", 24);
+        let e = format!("{:#}", BackupConfig::load(&root).unwrap_err());
+        assert!(e.contains("[backup] at = \"25:00\"") && e.contains("not a time of day in UTC as HH:MM"), "{e}");
+        // `at` with every_hours other than 24 makes no sense and is refused, not ignored.
+        for every in ["1", "6", "12", "48"] {
+            write("at = \"22:00\"\n", every.parse().unwrap());
+            let e = format!("{:#}", BackupConfig::load(&root).unwrap_err());
+            assert!(e.contains("every_hours beside it must be 24") && e.contains(every), "{e}");
+        }
+        // Without `at`, every_hours is any positive number as before.
+        write("", 6);
+        assert_eq!(BackupConfig::load(&root).unwrap().unwrap().every_hours, 6);
     }
 
     #[test]
@@ -2949,6 +3138,7 @@ mod tests {
         let (signing_key_file, signing_public_key_file) = test_signing_key(d.path());
         let c = BackupConfig {
             every_hours: 1,
+            at: None,
             script,
             dir: d.path().join("backups"),
             keep_local: 2,

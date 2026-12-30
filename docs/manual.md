@@ -1140,7 +1140,7 @@ rather than naming an object the chain lacks); restore skips with a warning a `r
 entry whose object is absent (an ephemeral queue candidate) while any other missing ref fails.
 
 Where mf can't reach another machine by ssh (mf in a wicket box), mf.toml's `[backup]` has mf
-serve make one every `every_hours` itself: it runs backup.sh, uploads the tarball and any package
+serve make one every `every_hours` itself, or at a fixed time of day in UTC with `at = "22:00"` (then `every_hours` must be 24; a backup is due once none has succeeded since that time, so its own length never moves the next one): it runs backup.sh, uploads the tarball and any package
 files the store lacks to an S3 store (`[backup.s3]`: endpoint, bucket, region, prefix, key id,
 and the file holding the secret; signed with SigV4), and keeps the newest `keep` tarballs there.
 `mf backup now` makes one at once. It makes a full backup every seven days and an incremental

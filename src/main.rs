@@ -1729,7 +1729,10 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             // is ours: two servers starting at once would tell of each other.
             restart::on_start(&root);
             if let Some(b) = backup::BackupConfig::load(&root)? {
-                eprintln!("mf serve: backing up every {}h to {} (bucket {}), scrubbing weekly", b.every_hours, b.s3.endpoint, b.s3.bucket);
+                match &b.at {
+                    Some(at) => eprintln!("mf serve: backing up daily at {at} UTC to {} (bucket {}), scrubbing weekly", b.s3.endpoint, b.s3.bucket),
+                    None => eprintln!("mf serve: backing up every {}h to {} (bucket {}), scrubbing weekly", b.every_hours, b.s3.endpoint, b.s3.bucket),
+                }
                 backup::spawn(root.clone(), b.clone());
                 scrub::spawn(root.clone(), b);
             }

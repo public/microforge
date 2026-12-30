@@ -237,11 +237,14 @@ HOME = "/home/ci"
 # (deploy.sh, mf.yaml, Alex, 2026-12-22; the last three, Alex, 2026-12-25; not all of deploy/), so
 # the rest of this file merges on green CI.
 
-# Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day, plus the package files
+# Backups to Backblaze B2 over S3 (mf-7b2.8): backup.sh's tarball once a day at 22:00 UTC, plus the package files
 # the store lacks; the newest 14 tarballs kept there. The key is the vault secret mf.yaml mounts
 # (program.secrets); its zone reaches the endpoint.
 [backup]
 every_hours = 24
+# The time of day in UTC; a backup is due once none has succeeded since it (mf-g6fs), so a
+# backup's own length does not push the next one later.
+at = "22:00"
 script = "/workspace/backup.sh"
 dir = "/volumes/mf/backups"
 keep_local = 2
