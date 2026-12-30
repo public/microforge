@@ -50,6 +50,14 @@ pub struct RepoConfig {
     /// branch's own reviewer, spawned by its developer, hears later requests (mf-dlf.8).
     #[serde(default)]
     pub reviewers: Vec<String>,
+    /// Concurrent automatic reviewers for this repo. Unset or zero means off.
+    #[allow(dead_code)] // Used when the automatic-review dispatcher is wired in.
+    #[serde(default)]
+    pub auto_reviewer_count: Option<u32>,
+    /// Main's list of paths whose changes require a human visual review instead.
+    #[allow(dead_code)] // Used when the automatic-review dispatcher is wired in.
+    #[serde(default)]
+    pub auto_reviewer_page_globs: Vec<String>,
     /// Where an issue id parsed from a branch name links (mf-gs3): a template with `{issue}`,
     /// e.g. `https://beads.example/microforge/{issue}`. mf knows nothing more of the tracker.
     #[serde(default)]
@@ -93,8 +101,8 @@ pub struct RepoConfig {
 
 /// The keys `RepoConfig` knows: another key is ignored at load (an older or newer mf's file), and
 /// refused by the CI check.
-const KNOWN_KEYS: [&str; 13] = [
-    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author", "squash_title",
+const KNOWN_KEYS: [&str; 15] = [
+    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "auto_reviewer_count", "auto_reviewer_page_globs", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author", "squash_title",
 ];
 
 /// Which commit's subject titles a squashed merge-queue commit (mf-9r2u).
@@ -381,6 +389,17 @@ fn glob(pattern: &str, s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_review_is_disabled_unless_main_sets_a_count() {
+        let absent = super::RepoConfig::parse("").unwrap();
+        assert_eq!(absent.auto_reviewer_count, None);
+        assert!(absent.auto_reviewer_page_globs.is_empty());
+        let enabled = super::RepoConfig::parse("auto_reviewer_count = 1\nauto_reviewer_page_globs = ['assets/**', 'src/web.rs']\n").unwrap();
+        assert_eq!(enabled.auto_reviewer_count, Some(1));
+        assert_eq!(enabled.auto_reviewer_page_globs, ["assets/**", "src/web.rs"]);
+        assert!(super::RepoConfig::parse("auto_reviewer_count = -1").is_err());
+    }
+
     use super::*;
 
     #[test]

@@ -125,6 +125,16 @@ impl std::fmt::Display for BranchMoved {
 
 impl std::error::Error for BranchMoved {}
 
+/// A durable policy refusal, rather than a transient storage or Git failure.
+#[derive(Debug)]
+pub(crate) struct QueueRefusal(pub String);
+
+impl std::fmt::Display for QueueRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for QueueRefusal {}
+
 /// A branch whose own CI was still running when its queueing was asked for (mf-6ub): mf queues it
 /// when that head passes, and lapses the request (telling `by`) if it fails or the head moves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -551,7 +561,21 @@ pub(crate) fn add_when_green_approved(forge: &Forge, p: &Principal, repo: &str, 
     let mut marks = std::collections::HashMap::new();
     marks.insert(full.to_string(), mark);
     let g = FILE.lock().unwrap();
-    add_locked(&g, forge, repo, &[full.to_string()], false, &p.actor(), on_behalf.as_deref(), true, Some(&marks), Some((full, sha)))
+    add_locked(&g, forge, repo, &[full.to_string()], false, &p.actor(), on_behalf.as_deref(), true, Some(&marks), Some((full, sha)), None)
+}
+
+/// The same approval queue path, with a durable attempt key recorded in the queue transaction.
+/// Replay cannot requeue something a person has since removed.
+#[allow(dead_code)] // The automatic-review runtime is not enabled yet.
+pub(crate) fn add_when_green_auto(forge: &Forge, p: &Principal, repo: &str, full: &str, sha: &str, mark: Option<ReviewMark>, attempt: i64) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+    let on_behalf = p.on_behalf_of();
+    let mut marks = std::collections::HashMap::new();
+    marks.insert(full.to_string(), mark);
+    let g = FILE.lock().unwrap();
+    let c = db(forge)?;
+    let refused: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM auto_review_queue_refusals WHERE attempt_id = ?1)", [attempt], |r| r.get(0))?;
+    if refused { return Err(QueueRefusal("automatic queue request was already refused".into()).into()); }
+    add_locked(&g, forge, repo, &[full.to_string()], false, &p.actor(), on_behalf.as_deref(), true, Some(&marks), Some((full, sha)), Some(attempt))
 }
 
 /// Drops a when-green request's unreadable-log rows with the request (mf-bi3l round 4).
@@ -580,13 +604,13 @@ fn prune_when_green_unreadable(c: &rusqlite::Connection, repo: &str, git_ref: &s
 
 fn add_inner(forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let g = FILE.lock().unwrap();
-    add_locked(&g, forge, repo, branches, force, by, on_behalf_of, when_green, None, None)
+    add_locked(&g, forge, repo, branches, force, by, on_behalf_of, when_green, None, None, None)
 }
 
 /// `add_inner` for a caller that already holds FILE (`_held`): the queue read's sweep, which only
 /// takes it when it is free (mf-6mp0).
 #[allow(clippy::too_many_arguments)]
-fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool, marks_override: Option<&std::collections::HashMap<String, Option<ReviewMark>>>, expected: Option<(&str, &str)>) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
+fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, branches: &[String], force: bool, by: &str, on_behalf_of: Option<&str>, when_green: bool, marks_override: Option<&std::collections::HashMap<String, Option<ReviewMark>>>, expected: Option<(&str, &str)>, auto_attempt: Option<i64>) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let r = forge.repo(repo).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let refs = crate::refs::BareRefs::new(&r);
     // A branch whose merge changes human-only paths enters the queue only with its passkey
@@ -646,10 +670,17 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         why.sort();
         // The page says what each of these waits for now: built again at once (mf-pg06.8).
         crate::base::mark_queue_dirty(&forge.root.dir, repo);
-        bail!("{}", why.join("; "));
+        return refuse_held_queue(forge, auto_attempt, expected, repo, why.join("; "));
     }
+    // Cleanup above must precede this guard: archive cleanup can itself take Forge.write.
+    let auto_guard = automatic_queue_guard(forge, auto_attempt, expected, repo)?;
     let c = db(forge)?;
-    let tx = c.unchecked_transaction()?;
+    let tx = queue_transaction(&c, auto_attempt)?;
+    if let Some(replay) = automatic_effect_replay(&tx, auto_attempt, expected, repo, by)? {
+        tx.commit()?;
+        drop(auto_guard);
+        return Ok(replay.answer(forge, &r, repo, by, &holds));
+    }
     let mut added = vec![];
     let mut pending = vec![];
     let mut renewed = false;
@@ -662,7 +693,10 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
             // left to drop at its turn while the command said it was queued.
             let renewal = match renew_head(forge, &r, &ci, e, &sha, on_behalf_of.unwrap_or(by))? {
                 Ok(r) => r,
-                Err(why) => bail!("{b} is queued on {}, not its head {}: {why}", e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref()).map(|s| &s[..12.min(s.len())]).unwrap_or("?"), &sha[..12.min(sha.len())]),
+                Err(refusal) => {
+                    let message = format!("{b} is queued on {}, not its head {}: {}", e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref()).map(|s| &s[..12.min(s.len())]).unwrap_or("?"), &sha[..12.min(sha.len())], refusal.why);
+                    return refuse_renewal(tx, auto_attempt, refusal.permanent, message);
+                }
             };
             if e.approved.as_deref() != Some(sha.as_str()) {
                 let old = e.approved.clone().or_else(|| e.head.clone()).or_else(|| e.sha.clone().filter(|_| e.state == "queued"));
@@ -762,7 +796,9 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
         clear_when_green_unreadable(&tx, repo, &full)?;
         added.push(e);
     }
+    record_automatic_effect(&tx, auto_attempt)?;
     tx.commit()?;
+    drop(auto_guard);
     // Asked only now that nothing can refuse the call: an ask whose request was rolled back
     // would wait for ever with nothing waiting for it (mf-elq1).
     for w in &pending {
@@ -776,6 +812,74 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
     Ok((added, pending))
 }
 
+/// Return a prior automatic effect's still-pending passkey request, if any. None means this is
+/// the first call. The publication check and marker lookup run in the queue's write transaction.
+fn automatic_queue_guard<'a>(forge: &'a Forge, attempt: Option<i64>, expected: Option<(&str, &str)>, repo: &str) -> Result<Option<std::sync::MutexGuard<'a, ()>>> {
+    let Some(attempt) = attempt else { return Ok(None) };
+    let Some((full, sha)) = expected else { bail!("automatic queue request has no pinned head") };
+    // FILE is held first, matching archive's lock order; keep Forge.write until queue commit.
+    let guard = forge.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::auto_review::reviewer_queue_ready(forge, attempt, repo, full, sha)?;
+    Ok(Some(guard))
+}
+
+fn queue_transaction(c: &rusqlite::Connection, attempt: Option<i64>) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    if attempt.is_some() { rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate) }
+    else { c.unchecked_transaction() }
+}
+
+struct AutoReplay<'a> { full: &'a str, sha: &'a str, pending: Option<WhenGreen> }
+
+impl AutoReplay<'_> {
+    fn answer(self, forge: &Forge, repo_dir: &Path, repo: &str, by: &str, holds: &std::collections::HashMap<String, PasskeyHold>) -> (Vec<Entry>, Vec<WhenGreen>) {
+        // A crash may follow commit but precede its ask. Only ask while its pending row remains.
+        if let (Some(w), Some(hold)) = (self.pending, holds.get(self.full)) {
+            ask_passkey(forge, repo_dir, repo, self.full, self.sha, &hold.paths, &hold.user, by);
+            return (vec![], vec![w]);
+        }
+        (vec![], vec![])
+    }
+}
+
+fn record_automatic_effect(c: &rusqlite::Connection, attempt: Option<i64>) -> Result<()> {
+    if let Some(attempt) = attempt { c.execute("INSERT INTO auto_review_queue_effects (attempt_id) VALUES (?1)", [attempt])?; }
+    Ok(())
+}
+
+fn automatic_effect_replay<'a>(c: &rusqlite::Connection, attempt: Option<i64>, expected: Option<(&'a str, &'a str)>, repo: &str, by: &str) -> Result<Option<AutoReplay<'a>>> {
+    let Some(attempt) = attempt else { return Ok(None) };
+    let Some((full, sha)) = expected else { bail!("automatic queue request has no pinned head") };
+    let current: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM auto_review_publications p
+        JOIN auto_review_heads h ON h.repo = p.repo AND h.git_ref = p.git_ref AND h.head = p.head
+        WHERE p.attempt_id = ?1 AND p.repo = ?2 AND p.git_ref = ?3 AND p.head = ?4
+          AND p.state = 'effects_pending' AND h.state = 'effects_pending')",
+        rusqlite::params![attempt, repo, full, sha], |r| r.get(0))?;
+    if !current { bail!("automatic review queue effect is no longer current"); }
+    let done: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM auto_review_queue_effects WHERE attempt_id = ?1)", [attempt], |r| r.get(0))?;
+    if !done { return Ok(None); }
+    let pending = c.query_row("SELECT repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha FROM when_green
+        WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3 AND by = ?4", rusqlite::params![repo, full, sha, by], when_green_row).optional()?;
+    Ok(Some(AutoReplay { full, sha, pending }))
+}
+
+/// Persist a policy refusal before returning it: after a crash replay must not queue later.
+fn refuse_held_queue<T>(forge: &Forge, attempt: Option<i64>, expected: Option<(&str, &str)>, repo: &str, why: String) -> Result<T> {
+    if let Some(id) = attempt {
+        let _guard = automatic_queue_guard(forge, attempt, expected, repo)?;
+        db(forge)?.execute("INSERT OR IGNORE INTO auto_review_queue_refusals (attempt_id) VALUES (?1)", [id])?;
+    }
+    Err(QueueRefusal(why).into())
+}
+
+fn refuse_renewal<T>(tx: rusqlite::Transaction<'_>, attempt: Option<i64>, permanent: bool, why: String) -> Result<T> {
+    if let Some(id) = attempt {
+        if !permanent { bail!("{why}"); }
+        tx.execute("INSERT OR IGNORE INTO auto_review_queue_refusals (attempt_id) VALUES (?1)", [id])?;
+        tx.commit()?;
+    }
+    Err(QueueRefusal(why).into())
+}
+
 /// Why a queued entry can't take `sha`, its branch's head, when it is queued again (mf-4ep3);
 /// None when it already holds it or may take it: approved by one of the repo's reviewers or an
 /// owner (in a repo with `reviewers`), its own CI green on it, and no human-only path waiting for
@@ -783,7 +887,7 @@ fn add_locked(_held: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, 
 /// fresh `mf merge --queue` there: the queue's add is refused to a developer's (--no-merge)
 /// token by the server, so only a token that may merge renews, and the head needs its own CI
 /// green and its passkey as a new entry does (stricter: --force doesn't skip CI here).
-fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha: &str, user: &str) -> Result<std::result::Result<Renewal, String>> {
+fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha: &str, user: &str) -> Result<std::result::Result<Renewal, RenewalRefusal>> {
     let held = e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref().filter(|_| e.state == "queued"));
     if held.is_none_or(|h| h == sha) {
         return Ok(Ok(Renewal::Accepted));
@@ -791,27 +895,27 @@ fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha
     // An unreadable config is not "no reviewers": the renewal is refused, saying why.
     let conf = match crate::repoconf::RepoConfig::load(repo_dir) {
         Ok(c) => c,
-        Err(x) => return Ok(Err(format!("main's {} can't be read ({x:#}), so who may approve it is unknown", crate::repoconf::PATH))),
+        Err(x) => return Ok(Err(RenewalRefusal { why: format!("main's {} can't be read ({x:#}), so who may approve it is unknown", crate::repoconf::PATH), permanent: false })),
     };
     let needs_review = !conf.reviewers.is_empty();
     let approval = if needs_review {
         match approval_of(forge, repo_dir, sha) {
             Some(a) => Some(a),
-            None => return Ok(Err("the new head has no approval from one of the repo's reviewers: ask for a review of it, then queue it again".into())),
+            None => return Ok(Err(RenewalRefusal { why: "the new head has no approval from one of the repo's reviewers: ask for a review of it, then queue it again".into(), permanent: true })),
         }
     } else {
         None
     };
     match own_ci(ci, e.git_ref.trim_start_matches("refs/heads/"), sha)? {
         OwnCi::Pass => {}
-        OwnCi::Pending(why) | OwnCi::Failed(why) => return Ok(Err(format!("{why}; queue it again once it passes"))),
+        OwnCi::Pending(why) | OwnCi::Failed(why) => return Ok(Err(RenewalRefusal { why: format!("{why}; queue it again once it passes"), permanent: false })),
     }
     if let Some(n) = passkey_needed(forge, repo_dir, &e.repo, &e.git_ref, sha, user)? {
         let paths = n.paths.join(", ");
-        return Ok(Err(match n.cant {
+        return Ok(Err(RenewalRefusal { why: match n.cant {
             Some(why) => format!("the new head changes human-only paths ({paths}) and can't be signed: {why}"),
             None => format!("the new head changes human-only paths ({paths}) and needs {user}'s passkey approval of it first"),
-        }));
+        }, permanent: true }));
     }
     Ok(Ok(match approval {
         Some(a) => Renewal::Approved(a),
@@ -819,8 +923,10 @@ fn renew_head(forge: &Forge, repo_dir: &Path, ci: &dyn CiResults, e: &Entry, sha
     }))
 }
 
-/// How a renewal of a queued entry's head passed: on its own CI alone (no reviewers), or through
-/// an approval read once (whose review count is the mark for the new state, mf-bi3l).
+/// Distinguish durable policy refusals from unreadable configuration or CI that can retry.
+struct RenewalRefusal { why: String, permanent: bool }
+
+/// How a renewal passed: on CI alone, or through an approval with its review count.
 enum Renewal {
     Accepted,
     Approved(Approval),
@@ -1247,7 +1353,7 @@ pub fn when_green_ci(forge: &Forge, repo: &str, git_ref: &str, sha: &str, status
 fn add_when_green_checked(g: &std::sync::MutexGuard<'_, ()>, forge: &Forge, repo: &str, git_ref: &str, w: &WhenGreen, mark: ReviewMark) -> Result<(Vec<Entry>, Vec<WhenGreen>)> {
     let mut marks = std::collections::HashMap::new();
     marks.insert(git_ref.to_string(), Some(mark));
-    add_locked(g, forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false, Some(&marks), Some((git_ref, &w.sha)))
+    add_locked(g, forge, repo, &[git_ref.to_string()], false, &w.by, w.on_behalf_of.as_deref(), false, Some(&marks), Some((git_ref, &w.sha)), None)
 }
 
 /// `when_green_ci`, queueing a passed head under `held` (FILE, already taken) when given.
@@ -3782,6 +3888,62 @@ pub fn approved_while_queued(forge: &Forge, repo_name: &str, full: &str, sha: &s
         reset_review_heads(forge, e.id, sha, app.mark.for_head(sha));
     }
     Ok(true)
+}
+
+/// The ordinary approval path also renews an existing queue entry when main names no reviewers.
+/// This variant records the renewal and automatic effect key together, without adding an entry
+/// that was absent or redoing a renewal after a later dequeue.
+#[allow(dead_code)] // Called only by the disabled automatic-review worker.
+pub(crate) fn approved_while_queued_auto(forge: &Forge, repo: &str, full: &str, sha: &str, by: &str, mark: &ReviewMark, attempt: i64) -> Result<bool> {
+    let _guard = FILE.lock().unwrap();
+    let _write = forge.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::auto_review::reviewer_queue_ready(forge, attempt, repo, full, sha)?;
+    let renewal = plan_auto_renewal(forge, repo, full, sha)?;
+    let c = db(forge)?;
+    let tx = rusqlite::Transaction::new_unchecked(&c, rusqlite::TransactionBehavior::Immediate)?;
+    if automatic_effect_replay(&tx, Some(attempt), Some((full, sha)), repo, by)?.is_some() {
+        tx.commit()?;
+        return Ok(false);
+    }
+    if let Some(ref renewal) = renewal {
+        let changed = tx.execute("UPDATE merge_queue SET approved = ?1 WHERE id = ?2 AND state IN ('queued', 'rebased')", rusqlite::params![sha, renewal.id])?;
+        if changed != 1 { bail!("queue entry changed during automatic renewal"); }
+        if renewal.same {
+            let had: i64 = tx.query_row("SELECT COUNT(*) FROM queue_review_seen WHERE entry = ?1", [renewal.id], |r| r.get(0))?;
+            if had == 0 && let Some(old) = renewal.old.as_deref() && old != sha {
+                tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, -1, 0)", rusqlite::params![renewal.id, old])?;
+            }
+            tx.execute("INSERT OR IGNORE INTO queue_review_seen (entry, head, seen, ord)
+                SELECT ?1, ?2, 0, COALESCE(MAX(ord) + 1, 0) FROM queue_review_seen WHERE entry = ?1", rusqlite::params![renewal.id, sha])?;
+        } else {
+            tx.execute("DELETE FROM queue_review_seen WHERE entry = ?1", [renewal.id])?;
+            if let Some(seen) = mark.for_head(sha) {
+                tx.execute("INSERT INTO queue_review_seen (entry, head, seen, ord) VALUES (?1, ?2, ?3, 0)", rusqlite::params![renewal.id, sha, seen])?;
+            }
+        }
+    }
+    record_automatic_effect(&tx, Some(attempt))?;
+    tx.commit()?;
+    if renewal.is_some() { crate::base::mark_queue_dirty(&forge.root.dir, repo); }
+    Ok(renewal.is_some())
+}
+
+struct AutoRenewal { id: i64, old: Option<String>, same: bool }
+
+fn plan_auto_renewal(forge: &Forge, repo: &str, full: &str, sha: &str) -> Result<Option<AutoRenewal>> {
+    let q = load(forge)?;
+    let Some(e) = q.iter().find(|e| e.open() && e.repo == repo && e.git_ref == full) else { return Ok(None) };
+    if e.approved.as_deref() == Some(sha) { return Ok(None); }
+    let r = forge.repo(repo).map_err(|_| anyhow::anyhow!("reviewer repo unavailable"))?;
+    let bare = crate::refs::BareRefs::new(&r);
+    if bare.resolve(full)?.as_deref() != Some(sha) || approval_of(forge, &r, sha).is_none() { return Ok(None); }
+    if !matches!(own_ci(&crate::ci_results::CiNotes::new(forge, &r), full.trim_start_matches("refs/heads/"), sha)?, OwnCi::Pass) { return Ok(None); }
+    let user = e.on_behalf_of.as_deref().unwrap_or(&e.by);
+    if passkey_needed(forge, &r, repo, full, sha, user)?.is_some() { return Ok(None); }
+    let old = e.approved.clone().or_else(|| e.head.clone()).or_else(|| e.sha.clone());
+    let main = bare.resolve(MAIN)?;
+    let same = old.as_deref().is_some_and(|o| o != sha && same_patch_heads(&r, main.as_deref(), o, sha));
+    Ok(Some(AutoRenewal { id: e.id, old, same }))
 }
 
 #[allow(clippy::too_many_arguments)]

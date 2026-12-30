@@ -588,6 +588,19 @@ pub fn record(repo: &Path, branch: &str, r: &Review) -> Result<()> {
     Ok(())
 }
 
+/// Repair one already-recorded automatic verdict on its original review ref. The caller checked
+/// this exact document and supplies branch/CI/note snapshots; a concurrent change makes the
+/// single-ref update fail rather than appending after a newer human verdict.
+#[allow(dead_code)] // Used by the disabled automatic-review publication path.
+pub(crate) fn record_guarded(repo: &Path, number: u64, previous: &str, doc: &Doc, r: &Review, guards: &[(&str, Option<&str>)]) -> Result<bool> {
+    if doc.closed.is_some() { return Ok(false); }
+    if doc.verdicts.contains(r) { return Ok(true); }
+    let mut next = doc.clone();
+    next.verdicts.push(r.clone());
+    let new = commit(repo, Some(previous), Some(&r.sha), &next, &message(r)?, &r.actor, &r.at)?;
+    crate::git::update_ref_guarded(repo, &format!("{REVIEWS}{number}"), previous, &new, guards)
+}
+
 /// Closes `branch`'s open review: it merged as `landed`. The branch's next review event opens a
 /// new review. A no-op with no open review, or before the migration.
 pub fn close(repo: &Path, branch: &str, landed: &str, actor: &str) -> Result<()> {

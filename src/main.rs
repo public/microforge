@@ -21,6 +21,8 @@ mod ci_evidence;
 mod ci_github;
 mod ci_results;
 mod ci_settings;
+#[allow(dead_code)] // mf-8v23: integrated after the durable attempt state is in place.
+mod auto_review;
 mod ci_spawn;
 mod ci_worker;
 mod client;
@@ -1046,6 +1048,9 @@ enum ReviewCmd {
         /// The branch this one continues: its last reviewed commit is where the reviewer starts.
         #[arg(long)]
         replaces: Option<String>,
+        /// I have my own reviewer; don't start mf's automatic reviewer for this head.
+        #[arg(long)]
+        own_reviewer: bool,
     },
     /// Open a review thread
     ///
@@ -2432,9 +2437,9 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
         Cmd::Review { cmd: ReviewCmd::Draft { branch, off } } => client()?.review_draft(&repo()?, branch, !off)?,
-        Cmd::Review { cmd: ReviewCmd::Request { branch, message, file, replaces } } => {
+        Cmd::Review { cmd: ReviewCmd::Request { branch, message, file, replaces, own_reviewer } } => {
             let note = if message.is_none() && file.is_none() { None } else { Some(text_of(message, file)?) };
-            client()?.request_review(&repo()?, branch, note, replaces.clone())?
+            client()?.request_review(&repo()?, branch, note, replaces.clone(), *own_reviewer)?
         }
         Cmd::Review { cmd: ReviewCmd::Comment { branch, at, message, file } } => {
             let body = text_of(message, file)?;

@@ -1158,6 +1158,8 @@ pub struct Feed {
     /// The store root for each recorded box secret, so a payload claim marks its row fetched under
     /// the same slot lock (mf-hg1.3 review).
     roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>>,
+    /// Root for the separately authenticated, read-only reviewer feed, when installed.
+    reviewer_root: Arc<Mutex<Option<crate::config::Root>>>,
     /// Whether wicket lets this box's children connect to the feed's port yet.
     offered: std::sync::atomic::AtomicBool,
 }
@@ -1177,13 +1179,14 @@ impl Feed {
     fn start_with_caps(port: u16, result_max: u64, out_max: u64) -> Result<Feed> {
         let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
         let roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
-        let (s, r) = (slots.clone(), roots.clone());
+        let reviewer_root = Arc::new(Mutex::new(None));
+        let (s, r, reviewer) = (slots.clone(), roots.clone(), reviewer_root.clone());
         // A job's log can go quiet for a long while (a long build): its stream may stall that
         // long, where mf's own API allows minutes.
         let t = crate::http::Timeouts { header: Duration::from_secs(30), io: Duration::from_secs(3600), max_conns: 256, anon_per_ip: crate::http::ANON_PER_IP };
-        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, &r, result_max, out_max, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
+        let server = crate::http::serve(&format!("0.0.0.0:{port}"), None, t, Arc::new(move |req| serve(&s, &r, &reviewer, result_max, out_max, req))).map_err(|e| anyhow::anyhow!("job feed on port {port}: {e:#}"))?;
         let port = server.addr.port();
-        Ok(Feed { port, slots, roots, offered: std::sync::atomic::AtomicBool::new(false) })
+        Ok(Feed { port, slots, roots, reviewer_root, offered: std::sync::atomic::AtomicBool::new(false) })
     }
 
     #[cfg(test)]
@@ -1205,6 +1208,12 @@ impl Feed {
             Ok(f) => bail!("the job feed is on port {}, not {port}: restart mf after changing feed_port", f.port),
             Err(e) => bail!("{e}"),
         }
+    }
+
+    /// Install the separate reviewer feed; secrets remain in request headers, never in URLs.
+    #[allow(dead_code)] // Installed by the reviewer runtime once enabled.
+    pub(crate) fn enable_reviewer(&self, root: &crate::config::Root) {
+        *self.reviewer_root.lock().unwrap() = Some(root.clone());
     }
 
     /// Offers the feed's port to this box's children (wicket's `expose` with
@@ -1475,6 +1484,29 @@ fn take_payload_claimed_hook(slots: &Mutex<HashMap<String, Slot>>) -> Option<Box
     Some(hooks.remove(i).1)
 }
 
+/// A reviewer's one repo, authenticated independently from CI and with no secret in its URL.
+fn serve_reviewer(root: &Mutex<Option<crate::config::Root>>, repo: &str, rest: &str, query: &str, req: crate::http::Request) {
+    let root = root.lock().unwrap().clone();
+    let secret = req.header("Authorization").and_then(|h| h.strip_prefix("Bearer "));
+    let name = repo.strip_suffix(".git");
+    let decision = match (root.as_ref(), secret, name) {
+        (Some(root), Some(secret), Some(name)) if root.repo_path(name).is_ok() => {
+            crate::auto_review::reviewer_feed_access(root, secret, name)
+        }
+        _ => Ok(crate::auto_review::FeedAccess::Denied),
+    };
+    match decision {
+        Ok(crate::auto_review::FeedAccess::Ready) => {
+            let root = root.unwrap();
+            let git = GitReads { repos_dir: root.repos_dir(), allowed: vec![name.unwrap().to_owned()], origin: None };
+            serve_git(Some(&git), repo, rest, query, req);
+        }
+        Ok(crate::auto_review::FeedAccess::Retry) => respond_best_effort(req, crate::http::Response::from_string("reviewer starting; retry\n").with_status_code(503)),
+        Ok(crate::auto_review::FeedAccess::Denied) => respond_best_effort(req, crate::http::Response::from_string("not found\n").with_status_code(404)),
+        Err(_) => respond_best_effort(req, crate::http::Response::from_string("reviewer feed unavailable\n").with_status_code(503)),
+    }
+}
+
 /// Git's fetch of one of this forge's repos for a box (mf-zpy): only the repos its job may read,
 /// and only a fetch (`info/refs` for git-upload-pack, and git-upload-pack), through `git
 /// http-backend` with receive-pack off. Anything else is refused.
@@ -1681,11 +1713,15 @@ fn http_backend(dir: &std::path::Path, repo: &str, rest: &str, query: &str, conf
     respond_best_effort(req, crate::http::Response::new(code, headers, Box::new(out), None));
 }
 
-fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std::path::PathBuf>>, result_max: u64, out_max: u64, mut req: crate::http::Request) {
+fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std::path::PathBuf>>, reviewer_root: &Mutex<Option<crate::config::Root>>, result_max: u64, out_max: u64, mut req: crate::http::Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let not_found = || crate::http::Response::from_string("not found\n").with_status_code(404);
+    // Reviewer credentials are independent of CI slots and never appear in the request path.
+    if let ["reviewer", "git", repo, rest @ ..] = parts.as_slice() {
+        return serve_reviewer(reviewer_root, repo, &rest.join("/"), query, req);
+    }
     // This forge's git, read-only (mf-zpy): /job/<secret>/git/<repo>.git/...
     if let ["job", secret, "git", repo, rest @ ..] = parts.as_slice() {
         let git = find(&slots.lock().unwrap(), secret).map(|s| s.git.clone());
@@ -4360,6 +4396,8 @@ struct Ticker {
     reader: ReaderGate,
     /// An optional second consumer; messages are offered whole, without trusting their contents.
     sink: Mutex<Option<MessageSink>>,
+    /// Optional durable boundary; accessed only while holding the shared reader turn.
+    durable: Mutex<DurableReader>,
     st: Mutex<Ticking>,
     cv: Condvar,
 }
@@ -4434,6 +4472,8 @@ struct Ticking {
     ticking: bool,
     /// Whether the reading thread runs.
     reading: bool,
+    /// Whether the optional automatic-review pump is running for this gateway.
+    pumping: bool,
     /// Bumped by each feed event and each end read, so the ticking thread looks again at once.
     events: u64,
     /// The reader's gateway failures in a row.
@@ -4455,6 +4495,16 @@ struct Ticking {
 }
 
 pub(crate) type MessageSink = Arc<dyn Fn(&str) + Send + Sync>;
+/// This synchronous sink must persist and return only sanitized content; details never escape.
+#[allow(dead_code)] // The automatic reviewer is not yet enabled.
+pub(crate) type DurableSink = Arc<dyn Fn(&str) -> std::result::Result<String, ()> + Send + Sync>;
+
+#[derive(Default)]
+struct DurableReader {
+    started: bool,
+    sink: Option<DurableSink>,
+    pending: crate::auto_review::pending::Pending,
+}
 
 static TICKERS: Mutex<Vec<Arc<Ticker>>> = Mutex::new(Vec::new());
 
@@ -4468,6 +4518,115 @@ pub(crate) fn install_gateway_sink(gateway: &str, sink: MessageSink) -> Result<(
     if slot.is_some() { bail!("gateway already has a message consumer"); }
     *slot = Some(sink);
     Ok(())
+}
+
+/// Install only before the first read, including restart drain. The feature remains disabled until
+/// the sink, error paths, hook ownership and crash reconciliation are all wired and reviewed.
+#[allow(dead_code)]
+pub(crate) fn install_durable_gateway_sink(gateway: &str, sink: DurableSink) -> Result<()> {
+    let ticker = ticker_for(gateway);
+    let _turn = ticker.reader.enter(None, false).expect("unbounded reader turn");
+    let mut state = ticker.durable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.started || state.sink.is_some() { bail!("gateway durable consumer must be installed before reads"); }
+    state.sink = Some(sink);
+    Ok(())
+}
+
+/// Retry the previous raw answer before dequeuing another. The reader permit is held by the caller.
+fn next_gateway_answer(reader: &Ticker, read: impl FnOnce() -> Result<String>) -> Result<String> {
+    use crate::auto_review::pending::Delivery;
+    let mut state = reader.durable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.started = true;
+    let Some(sink) = state.sink.clone() else { return read() };
+    match state.pending.deliver(|raw| sink(raw)) {
+        Delivery::Saved(safe) => return Ok(safe),
+        Delivery::Blocked => bail!("gateway message persistence failed"),
+        Delivery::Empty => {}
+    }
+    // RPC error text can itself carry secrets. Until every RPC is sanitized, fail generically.
+    let raw = read().map_err(|_| anyhow::anyhow!("gateway read failed"))?;
+    // Only these exact protocol literals are safe to skip. A prefix or arbitrary suffix can be
+    // an untrusted gateway answer and must pass through persistence and redaction first.
+    if matches!(raw.trim(), "no message" | "no message after 1s" | "no message after 2s" | "no message after 1 second" | "no message after 2 seconds") {
+        return Ok(raw);
+    }
+    if !state.pending.put(&raw) { bail!("gateway message persistence failed"); }
+    match state.pending.deliver(|raw| sink(raw)) {
+        Delivery::Saved(safe) => Ok(safe),
+        Delivery::Blocked | Delivery::Empty => bail!("gateway message persistence failed"),
+    }
+}
+
+/// An optional independent reader for reviewer reports when no CI box needs the ticker. The
+/// owner must retain it for the server lifetime and drop it during orderly shutdown.
+#[allow(dead_code)] // The automatic reviewer runtime is not enabled yet.
+pub(crate) struct GatewayPump {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for GatewayPump {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.stop;
+        *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        changed.notify_all();
+        if let Some(thread) = self.thread.take() && thread.join().is_err() {
+            eprintln!("mf reviewer: gateway reader stopped unexpectedly (details withheld)");
+        }
+    }
+}
+
+/// The sink must already be installed, so no pump can read before its durable boundary exists.
+#[allow(dead_code)]
+pub(crate) fn start_gateway_pump(gateway: &str) -> Result<GatewayPump> {
+    let ticker = ticker_for(gateway);
+    if ticker.durable.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sink.is_none() {
+        bail!("gateway durable consumer is not installed");
+    }
+    {
+        let mut st = ticker.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.pumping { bail!("gateway reviewer pump is already running"); }
+        st.pumping = true;
+    }
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let thread_stop = stop.clone();
+    let reader = ticker.clone();
+    let thread = std::thread::Builder::new().name("reviewer gateway reader".into()).spawn(move || {
+        struct Reset(Arc<Ticker>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pumping = false;
+            }
+        }
+        let _reset = Reset(reader.clone());
+        let (lock, changed) = &*thread_stop;
+        let mut failures = 0u32;
+        loop {
+            if *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) { break; }
+            // Bound waiting for the reader turn and the gateway call; a blocked sink can outlast both.
+            let delay = match read_ends(&reader.gateway, "reviewers", Some(Duration::from_secs(3))) {
+                Ok(outcome) => { failures = 0; reader.read_outcome(outcome); Duration::from_millis(50) },
+                Err(_) => {
+                    failures = failures.saturating_add(1);
+                    if failures == 1 || failures.is_multiple_of(30) {
+                        eprintln!("mf reviewer: gateway read or durable persistence failed; retrying");
+                    }
+                    Duration::from_secs(1u64 << failures.min(5)).min(READ_BACKOFF_MAX)
+                }
+            };
+            let stopped = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *stopped { break; }
+            drop(changed.wait_timeout_while(stopped, delay, |stopped| !*stopped)
+                .unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+    });
+    match thread {
+        Ok(thread) => Ok(GatewayPump { stop, thread: Some(thread) }),
+        Err(e) => {
+            ticker.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pumping = false;
+            Err(e.into())
+        }
+    }
 }
 
 fn deliver_gateway_message(gateway: &str, waiting_for: &str, message: &str) {
@@ -4496,7 +4655,7 @@ fn ticker_for(gateway: &str) -> Arc<Ticker> {
     if let Some(t) = g.iter().find(|t| t.gateway == gateway) {
         return Arc::clone(t);
     }
-    let t = Arc::new(Ticker { gateway: gateway.to_string(), reader: ReaderGate::default(), sink: Mutex::new(None), st: Mutex::new(Ticking::default()), cv: Condvar::new() });
+    let t = Arc::new(Ticker { gateway: gateway.to_string(), reader: ReaderGate::default(), sink: Mutex::new(None), durable: Mutex::new(DurableReader::default()), st: Mutex::new(Ticking::default()), cv: Condvar::new() });
     g.push(Arc::clone(&t));
     t
 }
@@ -5242,7 +5401,7 @@ fn read_gateway_message(gateway: &str, waiting_for: &str, budget: Option<Duratio
         Some(b) => (b.as_secs().clamp(1, 2), b.min(Duration::from_secs(15))),
         None => (2, Duration::from_secs(15)),
     };
-    let m = call(gateway, "await_message", json!({ "timeout_seconds": wait_s }), timeout)?;
+    let m = next_gateway_answer(&reader, || call(gateway, "await_message", json!({ "timeout_seconds": wait_s }), timeout))?;
     dispatch_wait_answer(&m, waiting_for, other);
     Ok(ReadOutcome::Read)
 }
@@ -5322,7 +5481,7 @@ pub(crate) fn drain_ended_messages(gateway: &str, waiting_for: &str) -> usize {
             break;
         }
         let timeout = left.min(Duration::from_secs(5));
-        let m = match call(gateway, "await_message", json!({ "timeout_seconds": 1 }), timeout) {
+        let m = match next_gateway_answer(&reader, || call(gateway, "await_message", json!({ "timeout_seconds": 1 }), timeout)) {
             Ok(m) => m,
             Err(e) => {
                 if start.elapsed() >= START_END_BOUND.saturating_sub(Duration::from_millis(1)) {

@@ -436,6 +436,24 @@ use super::*;
     }
 
     #[test]
+    fn an_explicit_request_is_distinct_from_mfs_automatic_request_and_can_use_own_reviewer() {
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"mf-reviewer\"]\n");
+        let sha = f.commit("agent/own", Some("main"), "own");
+        f.note_on(&sha, "refs/heads/agent/own", "pass", 1, "2026-12-09T20:00:00Z");
+        assert!(f.forge.auto_request_review("r", "refs/heads/agent/own", &sha).unwrap());
+        let ordinary = f.forge.request_review(&f.owner, "r", "agent/own", None, None).unwrap();
+        assert_eq!(ordinary["already"], true, "an ordinary request still reuses mf's request");
+        let response = f.forge.request_review_with_options(&f.owner, "r", "agent/own", Some("own reviewer".into()), None, true).unwrap();
+        assert_eq!(response["already"], false, "mf's own request is not the developer's request");
+        let reviews = f.forge.reviews(&f.bare, &sha).unwrap();
+        assert_eq!(reviews.last().unwrap().actor, f.owner.actor());
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let state: String = c.query_row("SELECT state FROM auto_review_heads WHERE repo = 'r' AND head = ?1", [&sha], |r| r.get(0)).unwrap();
+        assert_eq!(state, "own_reviewer");
+    }
+
+    #[test]
     fn a_review_can_be_asked_for_whatever_the_ci() {
         // mf-a2w: the request is recorded whatever the head's CI; the reviewer decides.
         let f = crate::testfx::fx();

@@ -413,11 +413,16 @@ pub fn kept_home(a: &Ask, s: &Allowed) -> Option<String> {
             }
         }
     }
-    let range = match a.main {
-        Some(m) => format!("{m}..{}", a.sha),
-        None => a.sha.to_string(),
+    commits_kept_home(a.repo, a.sha, a.main)
+}
+
+/// The same fail-closed commit marker check for every consumer that keeps security work home.
+pub(crate) fn commits_kept_home(repo: &Path, sha: &str, main: Option<&str>) -> Option<String> {
+    let range = match main {
+        Some(m) => format!("{m}..{sha}"),
+        None => sha.to_string(),
     };
-    match git_out(a.repo, &["log", "--format=%B%x00", &range]) {
+    match git_out(repo, &["log", "--format=%B%x00", &range]) {
         Ok(out) => {
             if String::from_utf8_lossy(&out).lines().any(|l| l.trim() == HOME_MARK) {
                 return Some(format!("a commit says {HOME_MARK:?}"));

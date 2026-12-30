@@ -520,6 +520,97 @@ pub fn note_update(repo: &Path, notes_ref: &str, sha: &str, mut f: impl FnMut(Op
     bail!("{notes_ref}: not written after {CAS_TRIES} tries; the last: {last}")
 }
 
+/// A guarded note update either writes the note, leaves it unchanged, or notices that one of the
+/// caller's snapshots changed. Only the notes ref is modified; the other refs are verified.
+#[allow(dead_code)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GuardedNote { Written, Unchanged, GuardChanged }
+
+/// Like `note_update`, but verify branch, CI and review snapshots in the same Git ref transaction
+/// as the single notes-ref update. `f` must be repeatable and recognize an already recorded event;
+/// persist the exact event before calling, so a crash before or after the update can be replayed.
+#[allow(dead_code)] // The automatic-review application path is not enabled yet.
+pub(crate) fn note_update_guarded(
+    repo: &Path, notes_ref: &str, sha: &str, guards: &[(&str, Option<&str>)],
+    mut f: impl FnMut(Option<String>) -> Option<String>,
+) -> Result<GuardedNote> {
+    note_guard_validate(notes_ref, sha, guards)?;
+    let zero = "0".repeat(sha.len());
+    let tmp = TempRef::new(repo, format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())));
+    for _ in 0..CAS_TRIES {
+        if !note_guards_match(repo, guards)? { return Ok(GuardedNote::GuardChanged); }
+        let old = resolve(repo, notes_ref)?;
+        if let Some(old) = &old {
+            run({ let mut c = git(repo); c.args(["update-ref", &tmp.name, old]); c })?;
+        } else {
+            run({ let mut c = git(repo); c.args(["update-ref", "-d", &tmp.name]); c })?;
+        }
+        let Some(body) = f(note_show(repo, &tmp.name, sha)?) else {
+            if !note_guards_match(repo, guards)? { return Ok(GuardedNote::GuardChanged); }
+            if resolve(repo, notes_ref)? != old { cas_backoff(); continue; }
+            return Ok(GuardedNote::Unchanged);
+        };
+        note_add_on(repo, &tmp.name, sha, &body)?;
+        let new = resolve(repo, &tmp.name)?.context("the notes commit just made")?;
+        let mut input = format!("start\nupdate {notes_ref} {new} {}\n", old.as_deref().unwrap_or(&zero));
+        for (name, expected) in guards { input.push_str(&format!("verify {name} {}\n", expected.unwrap_or(&zero))); }
+        input.push_str("prepare\ncommit\n");
+        let mut command = git(repo);
+        command.args(["update-ref", "--stdin"]);
+        let out = output_with_input(command, input.as_bytes())?;
+        if out.status.success() { return Ok(GuardedNote::Written); }
+        if !note_guards_match(repo, guards)? { return Ok(GuardedNote::GuardChanged); }
+        cas_backoff();
+    }
+    bail!("guarded note update did not commit after {CAS_TRIES} attempts")
+}
+
+/// Compare-and-swap one ref while verifying other snapshots in the same Git transaction. A
+/// competing ref move returns false; an unrelated Git error is returned to the caller.
+#[allow(dead_code)] // Used by the disabled automatic-review publication path.
+pub(crate) fn update_ref_guarded(repo: &Path, target: &str, old: &str, new: &str, guards: &[(&str, Option<&str>)]) -> Result<bool> {
+    let valid_oid = |oid: &str| oid.len() == old.len() && matches!(oid.len(), 40 | 64)
+        && oid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    if !target.starts_with("refs/") || !ref_format_ok(target) || !valid_oid(old) || !valid_oid(new) { bail!("invalid guarded ref update"); }
+    let mut unique = std::collections::HashSet::new();
+    for (name, expected) in guards {
+        if !name.starts_with("refs/") || !ref_format_ok(name) || *name == target
+            || !unique.insert(*name) || expected.is_some_and(|oid| !valid_oid(oid)) { bail!("invalid guarded ref snapshot"); }
+    }
+    if resolve(repo, target)?.as_deref() != Some(old) || !note_guards_match(repo, guards)? { return Ok(false); }
+    let zero = "0".repeat(old.len());
+    let mut input = format!("start\nupdate {target} {new} {old}\n");
+    for (name, expected) in guards { input.push_str(&format!("verify {name} {}\n", expected.unwrap_or(&zero))); }
+    input.push_str("prepare\ncommit\n");
+    let mut command = git(repo);
+    command.args(["update-ref", "--stdin"]);
+    let out = output_with_input(command, input.as_bytes())?;
+    if out.status.success() { return Ok(true); }
+    if resolve(repo, target)?.as_deref() != Some(old) || !note_guards_match(repo, guards)? { return Ok(false); }
+    bail!("guarded ref update failed")
+}
+
+fn note_guard_validate(notes_ref: &str, sha: &str, guards: &[(&str, Option<&str>)]) -> Result<()> {
+    let valid_oid = |oid: &str| oid.len() == sha.len() && matches!(oid.len(), 40 | 64)
+        && oid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    if !valid_oid(sha) || !notes_ref.starts_with("refs/notes/") || !ref_format_ok(notes_ref) { bail!("invalid note ref or object id"); }
+    let mut unique = std::collections::HashSet::new();
+    for (name, expected) in guards {
+        if !name.starts_with("refs/") || !ref_format_ok(name) || *name == notes_ref
+            || !unique.insert(*name) || expected.is_some_and(|oid| !valid_oid(oid)) {
+            bail!("invalid or duplicate note guard");
+        }
+    }
+    Ok(())
+}
+
+fn note_guards_match(repo: &Path, guards: &[(&str, Option<&str>)]) -> Result<bool> {
+    for (name, expected) in guards {
+        if resolve(repo, name)?.as_deref() != *expected { return Ok(false); }
+    }
+    Ok(true)
+}
+
 /// A notes writer's private ref, deleted however the write ends. A failed delete is retried:
 /// `update-ref -d` can lose a lock race with another git process, and ignoring that left a ref
 /// behind after a loaded test run (mf-5lm).
@@ -1045,6 +1136,43 @@ pub fn count_between(repo: &Path, base: &str, head: &str) -> Result<u64> {
     let mut c = git(repo);
     c.args(["rev-list", "--count", head, &format!("^{base}"), "--"]);
     run(c)?.parse().context("git rev-list --count")
+}
+
+#[cfg(test)]
+mod guarded_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_persisted_event_is_replayed_without_a_second_note_entry() {
+        for format in ["sha1", "sha256"] {
+            let f = crate::testfx::fx_of(format);
+            let head = f.commit("agent/x", Some("main"), "a.txt");
+            let guards = [("refs/heads/agent/x", Some(head.as_str())), ("refs/notes/ci", None)];
+            let append_once = |current: Option<String>| {
+                let current = current.unwrap_or_default();
+                (!current.lines().any(|line| line == "saved event")).then(|| format!("{current}\nsaved event"))
+            };
+            assert_eq!(note_update_guarded(&f.bare, "refs/notes/review", &head, &guards, append_once).unwrap(), GuardedNote::Written);
+            note_update(&f.bare, "refs/notes/review", &head, |v| Some(format!("{}\nlater event", v.unwrap()))).unwrap();
+            assert_eq!(note_update_guarded(&f.bare, "refs/notes/review", &head, &guards, append_once).unwrap(), GuardedNote::Unchanged);
+            let note = note_show(&f.bare, "refs/notes/review", &head).unwrap().unwrap();
+            assert_eq!(note.lines().filter(|line| *line == "saved event").count(), 1);
+            assert!(note.contains("later event"));
+        }
+    }
+
+    #[test]
+    fn a_head_move_during_note_construction_rejects_the_write() {
+        let f = crate::testfx::fx();
+        let head = f.commit("agent/x", Some("main"), "a.txt");
+        let guards = [("refs/heads/agent/x", Some(head.as_str()))];
+        let outcome = note_update_guarded(&f.bare, "refs/notes/review", &head, &guards, |_| {
+            f.commit("agent/x", Some("agent/x"), "next.txt");
+            Some("saved event".into())
+        }).unwrap();
+        assert_eq!(outcome, GuardedNote::GuardChanged);
+        assert!(note_show(&f.bare, "refs/notes/review", &head).unwrap().is_none());
+    }
 }
 
 #[cfg(test)]

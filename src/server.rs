@@ -928,6 +928,28 @@ fn drain_view(forge: &Forge, draining: bool, running: Vec<(String, String)>) -> 
     Ok(json!({ "draining": draining, "by": by, "until": until, "why": why, "running": as_json(running), "on_runners": as_json(on_runners), "turn": turn.map(|(t, _)| t), "before_turn": turn.map_or(0, |(_, n)| n), "nodes": nodes["nodes"], "nodes_text": nodes["text"], "warm_text": crate::ci_prune::warning(&forge.root.dir), "warm_sizes": crate::ci_prune::sizes_text(&forge.root.dir), "waiting": crate::ci_line::waiting(local_node(forge).as_deref()), "held": held_json(forge) }))
 }
 
+fn own_reviewer_flag(body: &Value) -> Result<bool, Error> {
+    match body.get("own_reviewer") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        Some(_) => Err(Error::BadRequest("own_reviewer must be true or false".into())),
+    }
+}
+
+fn request_review(forge: &Forge, p: &Principal, repo: &str, query: &str, body: &Value) -> Result<Resp, Error> {
+    let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
+    let branch = need(body, query, "ref")?;
+    let note = s("note");
+    let replaces = s("replaces").filter(|x| !x.trim().is_empty());
+    let own_reviewer = own_reviewer_flag(body)?;
+    let v = if own_reviewer {
+        forge.request_review_with_options(p, repo, &branch, note, replaces, true)?
+    } else {
+        forge.request_review(p, repo, &branch, note, replaces)?
+    };
+    Ok(json_resp(200, &v))
+}
+
 /// The longest a CI status request (`wait=`), or a wait for a repo's change (`changes`), waits.
 const CI_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -1285,10 +1307,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             }
             json_resp(200, &forge.review_thread(p, r, &need(body, query, "ref")?, act)?)
         }
-        (Route::ReviewRequest, [r]) => {
-            let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
-            json_resp(200, &forge.request_review(p, r, &need(body, query, "ref")?, s("note"), s("replaces").filter(|x| !x.trim().is_empty()))?)
-        }
+        (Route::ReviewRequest, [r]) => request_review(forge, p, r, query, body)?,
         (Route::Approve, [r]) => {
             let git_ref = need(body, query, "ref")?;
             let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
@@ -1553,6 +1572,17 @@ mod tests {
     use super::*;
     use crate::config::{NewToken, Role, Root};
     use std::time::Duration;
+
+    #[test]
+    fn own_reviewer_option_must_be_a_boolean() {
+        assert!(!own_reviewer_flag(&json!({})).unwrap());
+        assert!(!own_reviewer_flag(&json!({"own_reviewer": null})).unwrap());
+        assert!(!own_reviewer_flag(&json!({"own_reviewer": false})).unwrap());
+        assert!(own_reviewer_flag(&json!({"own_reviewer": true})).unwrap());
+        for bad in [json!("true"), json!(1), json!([]), json!({})] {
+            assert!(matches!(own_reviewer_flag(&json!({"own_reviewer": bad})), Err(Error::BadRequest(_))));
+        }
+    }
 
     #[test]
     fn an_lfs_503_says_when_to_try_again() {

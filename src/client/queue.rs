@@ -664,13 +664,14 @@ impl Client {
         Ok(())
     }
 
-    pub fn request_review(&self, repo: &str, branch: &str, note: Option<String>, replaces: Option<String>) -> Result<()> {
+    pub fn request_review(&self, repo: &str, branch: &str, note: Option<String>, replaces: Option<String>, own_reviewer: bool) -> Result<()> {
         heartbeat_branch(branch);
-        let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch, "note": note, "replaces": replaces }))?;
+        let v = self.post(&format!("/api/repos/{}/request", enc(repo)), json!({ "ref": branch, "note": note, "replaces": replaces, "own_reviewer": own_reviewer }))?;
         self.print(&v, |v| {
             let sha = v["sha"].as_str().unwrap_or("");
             let again = if v["already"] == true { " (already requested)" } else { "" };
-            format!("review requested for {} at {}{again}", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
+            let who = if own_reviewer { "; using your own reviewer" } else { "" };
+            format!("review requested for {} at {}{again}{who}", v["ref"].as_str().unwrap_or(""), &sha[..12.min(sha.len())])
         });
         Ok(())
     }

@@ -4072,6 +4072,269 @@ fn one_gateway_reader_dispatches_interleaved_ends_and_untrusted_reports() {
 }
 
 #[test]
+fn durable_gateway_retries_before_restart_drain_or_next_read() {
+    for panics in [false, true] {
+        let run = test_run_id();
+        let report = json!({"kind":"report", "message_id":"first", "body":{"report":"untrusted-canary"}}).to_string();
+        let end = json!({"kind":"run_finished", "message_id":"second", "from":{"run":run}, "body":{"status":"failed (exit status: 7)"}}).to_string();
+        let gateway = replies_gateway(vec![report, end]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                if panics { panic!("untrusted-canary"); }
+                return Err(());
+            }
+            Ok(raw.replace("untrusted-canary", "withheld"))
+        })).unwrap();
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let copy = delivered.clone();
+        super::install_gateway_sink(&gateway, Arc::new(move |m| copy.lock().unwrap().push(m.to_owned()))).unwrap();
+        assert!(super::read_ends(&gateway, "test", None).is_err());
+        assert!(delivered.lock().unwrap().is_empty());
+        assert!(take_ended_message(&run).is_none());
+        assert_eq!(super::drain_ended_messages(&gateway, "restart"), 2);
+        let messages = delivered.lock().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("withheld") && !messages[0].contains("untrusted-canary"));
+        assert!(messages[1].contains("second"));
+        assert_eq!(super::message_verdict(&take_ended_message(&run).unwrap()), Some(7));
+        assert!(take_ended_message(&run).is_none());
+        assert!(super::install_durable_gateway_sink(&gateway, Arc::new(|raw| Ok(raw.to_owned()))).is_err());
+        assert!(calls.load(Ordering::SeqCst) >= 3);
+    }
+}
+
+#[test]
+fn reviewer_gateway_pump_reads_without_any_ci_boxes_and_stops() {
+    let report = json!({"kind":"report", "message_id":"pump-event"}).to_string();
+    let gateway = replies_gateway(vec![report.clone()]);
+    assert!(super::start_gateway_pump(&gateway).is_err(), "a durable sink is required before reading");
+    super::install_durable_gateway_sink(&gateway, Arc::new(|raw| Ok(raw.to_owned()))).unwrap();
+    let (send, received) = std::sync::mpsc::channel();
+    super::install_gateway_sink(&gateway, Arc::new(move |m| { let _ = send.send(m.to_owned()); })).unwrap();
+    let pump = super::start_gateway_pump(&gateway).unwrap();
+    assert!(super::start_gateway_pump(&gateway).is_err(), "one pump per gateway");
+    assert_eq!(received.recv_timeout(Duration::from_secs(2)).unwrap(), report);
+    drop(pump);
+    let reader = super::ticker_for(&gateway);
+    assert!(!reader.st.lock().unwrap().pumping, "drop joins and releases the reader");
+    let pump = super::start_gateway_pump(&gateway).unwrap();
+    drop(pump);
+}
+
+#[test]
+fn reviewer_gateway_pump_stops_after_an_inflight_gateway_answer() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let gateway = format!("http://127.0.0.1:{}/mcp", server.server_addr().to_ip().unwrap().port());
+    let (started, incoming) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let server_thread = std::thread::spawn(move || {
+        let req = server.recv().unwrap();
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let response = json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text", "text":"no message"}]}});
+        let _ = req.respond(tiny_http::Response::from_string(response.to_string()));
+    });
+    super::install_durable_gateway_sink(&gateway, Arc::new(|raw| Ok(raw.to_owned()))).unwrap();
+    let pump = super::start_gateway_pump(&gateway).unwrap();
+    incoming.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (joined, done) = std::sync::mpsc::channel();
+    let stopper = std::thread::spawn(move || { drop(pump); joined.send(()).unwrap(); });
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    stopper.join().unwrap();
+    server_thread.join().unwrap();
+    assert!(!super::ticker_for(&gateway).st.lock().unwrap().pumping);
+}
+
+#[test]
+fn reviewer_gateway_pump_and_restart_drain_keep_one_dispatch_order() {
+    let first = json!({"kind":"report", "message_id":"pump-first"}).to_string();
+    let second = json!({"kind":"report", "message_id":"drain-second"}).to_string();
+    let gateway = replies_gateway(vec![first.clone(), second.clone()]);
+    let (started, in_sink) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+        if raw.contains("pump-first") {
+            started.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        Ok(raw.to_owned())
+    })).unwrap();
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let copy = delivered.clone();
+    super::install_gateway_sink(&gateway, Arc::new(move |m| copy.lock().unwrap().push(m.to_owned()))).unwrap();
+    let pump = super::start_gateway_pump(&gateway).unwrap();
+    in_sink.recv_timeout(Duration::from_secs(2)).unwrap();
+    let gateway_b = gateway.clone();
+    let drain = std::thread::spawn(move || super::drain_ended_messages(&gateway_b, "restart"));
+    let reader = super::ticker_for(&gateway);
+    {
+        let state = reader.reader.state.lock().unwrap();
+        let (state, result) = reader.reader.changed.wait_timeout_while(state, Duration::from_secs(1), |s| s.drains_waiting == 0).unwrap();
+        assert!(!result.timed_out() && state.drains_waiting > 0);
+    }
+    release.send(()).unwrap();
+    assert_eq!(drain.join().unwrap(), 1);
+    drop(pump);
+    assert_eq!(*delivered.lock().unwrap(), vec![first, second]);
+}
+
+#[test]
+fn reviewer_gateway_pump_retries_persistence_before_reading_again() {
+    let first = json!({"kind":"report", "message_id":"pump-first"}).to_string();
+    let second = json!({"kind":"report", "message_id":"pump-second"}).to_string();
+    let gateway = replies_gateway(vec![first.clone(), second.clone()]);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let seen = attempts.clone();
+    super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(raw.to_owned());
+        if seen.len() == 1 { return Err(()); }
+        Ok(raw.to_owned())
+    })).unwrap();
+    let (send, received) = std::sync::mpsc::channel();
+    super::install_gateway_sink(&gateway, Arc::new(move |m| { let _ = send.send(m.to_owned()); })).unwrap();
+    let pump = super::start_gateway_pump(&gateway).unwrap();
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), first);
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), second);
+    drop(pump);
+    let attempts = attempts.lock().unwrap();
+    assert_eq!(&attempts[..3], &[first.clone(), first, second]);
+}
+
+#[test]
+fn durable_gateway_skips_only_exact_empty_answers() {
+    let gateway = replies_gateway(vec!["no message after 2s".into(), "no message after 2s untrusted-canary".into()]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let copy = calls.clone();
+    super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+        copy.lock().unwrap().push(raw.to_owned());
+        Ok(raw.replace("untrusted-canary", "withheld"))
+    })).unwrap();
+    super::read_ends(&gateway, "test", None).unwrap();
+    assert!(calls.lock().unwrap().is_empty(), "an exact empty protocol answer is not persisted");
+    super::read_ends(&gateway, "test", None).unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "a prefix with a suffix is not trusted as an empty answer");
+    assert!(calls[0].contains("untrusted-canary"));
+}
+
+#[test]
+fn durable_gateway_sqlite_retry_redacts_before_ci_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let durable = crate::auto_review::gateway_sink(root.path()).unwrap();
+    let c = crate::store::open(root.path()).unwrap();
+    let secret = hex::encode(rand::random::<[u8; 32]>());
+    c.execute("INSERT INTO auto_review_feed_hashes (feed_hash) VALUES (?1)", [crate::config::hash_token(&secret)]).unwrap();
+    c.execute_batch("CREATE TRIGGER stop_gateway_inbox BEFORE INSERT ON auto_review_inbox BEGIN SELECT RAISE(FAIL, 'simulated'); END;").unwrap();
+    let run = test_run_id();
+    let end = json!({"kind":"run_finished", "message_id":"event", "from":{"run":run}, "body":{"status":"failed (exit status: 7)", "untrusted":secret}}).to_string();
+    let gateway = replies_gateway(vec![end]);
+    super::install_durable_gateway_sink(&gateway, durable).unwrap();
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let copy = delivered.clone();
+    super::install_gateway_sink(&gateway, Arc::new(move |m| copy.lock().unwrap().push(m.to_owned()))).unwrap();
+    assert!(super::read_ends(&gateway, "test", None).is_err());
+    assert!(take_ended_message(&run).is_none());
+    assert!(delivered.lock().unwrap().is_empty());
+    assert_eq!(c.query_row("SELECT count(*) FROM auto_review_inbox", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    c.execute_batch("DROP TRIGGER stop_gateway_inbox;").unwrap();
+    super::read_ends(&gateway, "test", None).unwrap();
+    let saved: String = c.query_row("SELECT raw FROM auto_review_inbox WHERE message_id = 'event'", [], |r| r.get(0)).unwrap();
+    assert!(!saved.contains(&secret) && saved.contains("[feed secret removed]"));
+    let messages = delivered.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0] == saved);
+    let ended = take_ended_message(&run).unwrap();
+    assert!(!ended.contains(&secret) && ended.contains("[feed secret removed]"));
+    assert_eq!(super::message_verdict(&ended), Some(7));
+    assert!(take_ended_message(&run).is_none());
+}
+
+#[test]
+fn durable_gateway_recovers_a_panic_after_sqlite_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let durable = crate::auto_review::gateway_sink(root.path()).unwrap();
+    let c = crate::store::open(root.path()).unwrap();
+    let run = test_run_id();
+    let end = json!({"kind":"run_finished", "message_id":"commit-then-panic", "from":{"run":run}, "body":{"status":"failed (exit status: 7)"}}).to_string();
+    let gateway = replies_gateway(vec![end]);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+        let safe = durable(raw)?;
+        if count.fetch_add(1, Ordering::SeqCst) == 0 { panic!("simulated after durable save"); }
+        Ok(safe)
+    })).unwrap();
+    assert!(super::read_ends(&gateway, "test", None).is_err());
+    assert_eq!(c.query_row("SELECT count(*) FROM auto_review_inbox WHERE message_id = 'commit-then-panic'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert!(take_ended_message(&run).is_none());
+    super::read_ends(&gateway, "test", None).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(c.query_row("SELECT count(*) FROM auto_review_inbox WHERE message_id = 'commit-then-panic'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(super::message_verdict(&take_ended_message(&run).unwrap()), Some(7));
+    assert!(take_ended_message(&run).is_none());
+}
+
+#[test]
+fn durable_gateway_serializes_a_blocked_reader_with_restart_drain() {
+    let run = test_run_id();
+    let first = json!({"kind":"report", "message_id":"first"}).to_string();
+    let second = json!({"kind":"run_finished", "message_id":"second", "from":{"run":run}, "body":{"status":"failed (exit status: 7)"}}).to_string();
+    let gateway = replies_gateway(vec![first.clone(), second.clone()]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let (started, in_sink) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    super::install_durable_gateway_sink(&gateway, Arc::new(move |raw| {
+        let count = { let mut values = seen.lock().unwrap(); values.push(raw.to_owned()); values.len() };
+        if count == 1 {
+            started.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+            return Err(());
+        }
+        Ok(raw.to_owned())
+    })).unwrap();
+    let gateway_a = gateway.clone();
+    let ordinary = std::thread::spawn(move || super::read_ends(&gateway_a, "ordinary", None));
+    in_sink.recv_timeout(Duration::from_secs(2)).unwrap();
+    let gateway_b = gateway.clone();
+    let drain = std::thread::spawn(move || super::drain_ended_messages(&gateway_b, "restart"));
+    let reader = super::ticker_for(&gateway);
+    {
+        let state = reader.reader.state.lock().unwrap();
+        let (state, result) = reader.reader.changed.wait_timeout_while(state, Duration::from_secs(1), |s| s.drains_waiting == 0).unwrap();
+        assert!(!result.timed_out() && state.drains_waiting > 0);
+    }
+    assert_eq!(calls.lock().unwrap().len(), 1, "the drain cannot dequeue while persistence is blocked");
+    release.send(()).unwrap();
+    assert!(ordinary.join().unwrap().is_err());
+    assert_eq!(drain.join().unwrap(), 2);
+    let values = calls.lock().unwrap();
+    assert_eq!(&values[..3], &[first.clone(), first, second], "the same answer is retried before another dequeue");
+    assert_eq!(super::message_verdict(&take_ended_message(&run).unwrap()), Some(7));
+    assert!(take_ended_message(&run).is_none());
+}
+
+#[test]
+fn durable_gateway_hides_read_errors_and_cannot_install_after_reading() {
+    let gateway = replies_gateway(vec!["no message".into()]);
+    let reader = super::ticker_for(&gateway);
+    super::install_durable_gateway_sink(&gateway, Arc::new(|raw| Ok(raw.to_owned()))).unwrap();
+    let _turn = reader.reader.enter(None, false).unwrap();
+    let error = super::next_gateway_answer(&reader, || anyhow::bail!("untrusted-canary")).unwrap_err().to_string();
+    assert_eq!(error, "gateway read failed");
+    drop(_turn);
+    let other = replies_gateway(vec!["no message".into()]);
+    super::read_ends(&other, "test", None).unwrap();
+    assert!(super::install_durable_gateway_sink(&other, Arc::new(|raw| Ok(raw.to_owned()))).is_err());
+}
+
+#[test]
 fn a_busy_gateway_reader_does_not_block_a_watch_past_its_budget() {
     let gateway = replies_gateway(vec![json!({ "kind": "report", "message_id": "must-not-be-consumed" }).to_string()]);
     let reader = super::ticker_for(&gateway);

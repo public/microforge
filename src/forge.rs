@@ -2840,6 +2840,10 @@ impl Forge {
     /// what not, the evidence it fails without the fix) and the branch this one replaces
     /// (`--replaces`), whose last reviewed commit the reviewer diffs from (mf-nqs).
     pub fn request_review(&self, p: &Principal, repo_name: &str, branch: &str, note: Option<String>, replaces: Option<String>) -> Result<Value> {
+        self.request_review_with_options(p, repo_name, branch, note, replaces, false)
+    }
+
+    pub(crate) fn request_review_with_options(&self, p: &Principal, repo_name: &str, branch: &str, note: Option<String>, replaces: Option<String>, own_reviewer: bool) -> Result<Value> {
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
         let note = note.filter(|n| !n.trim().is_empty());
@@ -2856,13 +2860,19 @@ impl Forge {
         };
         self.finish_archive_cleanup(repo_name, &full)?;
         let _g = self.write.lock().unwrap();
+        if git::resolve(&repo, &full)? != Some(sha.clone()) {
+            return Err(Error::BadRequest("branch moved while requesting review; try again".into()));
+        }
+        if own_reviewer {
+            crate::auto_review::use_own_reviewer(&self.root.dir, repo_name, &full, &sha)?;
+        }
         // Whatever the head's CI (mf-a2w): the reviewer decides whether it is worth a look, and
         // the request stands for the branch until a verdict answers it.
         let ci = self.ci_note(&repo, &sha)?;
         let reviews = self.reviews(&repo, &sha)?;
         // Already requested only if no verdict came in since the last request:
         // asking again after "changes" on the same commit is a new request.
-        let already = reviews.iter().rev().find(|r| r.sha == sha).is_some_and(|r| r.verdict == "request");
+        let already = reviews.iter().rev().find(|r| r.sha == sha).is_some_and(|r| r.verdict == "request" && (!own_reviewer || r.actor != "microforge"));
         if already {
             // On a head already requested, -m only adds the notes: no second request or notice.
             if (note.is_some() || replaces.is_some())
