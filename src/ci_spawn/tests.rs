@@ -3958,6 +3958,168 @@ fn only_a_top_level_run_finished_kind_is_filed_with_wickets_run_id_and_sender_na
 }
 
 #[test]
+fn one_gateway_reader_dispatches_interleaved_ends_and_untrusted_reports() {
+    for end_between_reports in [true, false] {
+        let run = test_run_id();
+        let report = |id: &str, relation: &str| json!({
+            "message_id": id, "kind": "report",
+            "from": { "id": "untrusted", "run": "run_agent", "relation": relation, "kind": "agent" },
+            "body": { "report": "not a CI end", "run": run }
+        }).to_string();
+        let first = report("m-first", "your child");
+        let second = report("m-second", "a peer agent");
+        let end = json!({ "message_id": "m-end", "kind": "run_finished", "from": { "run": run }, "body": { "status": "failed (exit status: 7)" } }).to_string();
+        let other_run = test_run_id();
+        let other_end = json!({ "message_id": "m-end-2", "kind": "run_finished", "from": { "run": other_run }, "body": { "status": "failed (exit status: 8)" } }).to_string();
+        let messages = if end_between_reports { vec![first.clone(), end.clone(), second.clone(), other_end] } else { vec![end.clone(), first.clone(), other_end, second.clone()] };
+        let gateway = replies_gateway(messages.clone());
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let copy = others.clone();
+        super::install_gateway_sink(&gateway, Arc::new(move |m| copy.lock().unwrap().push(m.to_owned()))).unwrap();
+        assert!(super::install_gateway_sink(&gateway, Arc::new(|_| {})).is_err(), "a live consumer cannot be replaced");
+        for _ in 0..4 {
+            super::read_ends(&gateway, "test", None).unwrap();
+        }
+        assert_eq!(*others.lock().unwrap(), messages, "every whole message reaches the other consumer in order, without treating sender text as authority");
+        assert_eq!(super::message_verdict(&take_ended_message(&run).expect("first CI end filed")), Some(7));
+        assert_eq!(super::message_verdict(&take_ended_message(&other_run).expect("second CI end filed")), Some(8));
+        assert!(take_ended_message("run_agent").is_none(), "an unknown sender's report cannot end a CI box");
+    }
+    let run = test_run_id();
+    let report = json!({"message_id":"m-held-report","kind":"report","body":{"run":run}}).to_string();
+    let end = json!({"kind":"run_finished","from":{"run":run},"body":{"status":"failed (exit status: 7)"}}).to_string();
+    let gateway = replies_gateway(vec![report.clone(), end.clone()]);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let copy = held.clone();
+    super::install_gateway_sink(&gateway, Arc::new(move |m| copy.lock().unwrap().push(m.to_owned()))).unwrap();
+    assert_eq!(super::drain_ended_messages(&gateway, "restart"), 2);
+    assert_eq!(*held.lock().unwrap(), vec![report, end], "restart draining uses the same consumer");
+    assert_eq!(super::message_verdict(&take_ended_message(&run).unwrap()), Some(7));
+}
+
+#[test]
+fn a_busy_gateway_reader_does_not_block_a_watch_past_its_budget() {
+    let gateway = replies_gateway(vec![json!({ "kind": "report", "message_id": "must-not-be-consumed" }).to_string()]);
+    let reader = super::ticker_for(&gateway);
+    let _held = reader.reader.enter(None, false).unwrap();
+    let start = Instant::now();
+    let outcome = super::read_gateway_message(&gateway, "test", Some(Duration::from_millis(20)), |_| panic!("another reader owns the gateway")).unwrap();
+    assert_eq!(outcome, super::ReadOutcome::NotRead);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    {
+        let mut st = reader.st.lock().unwrap();
+        st.failures = 3;
+        st.events = 9;
+    }
+    reader.read_outcome(outcome);
+    let st = reader.st.lock().unwrap();
+    assert_eq!((st.failures, st.events), (3, 9), "a skipped read is not a successful gateway answer");
+}
+
+#[test]
+fn a_long_deadline_does_not_stop_a_watch_checking_its_box() {
+    let gateway = replies_gateway(vec![json!({ "kind": "report", "message_id": "must-not-be-consumed" }).to_string()]);
+    let reader = super::ticker_for(&gateway);
+    let _held = reader.reader.enter(None, false).unwrap();
+    let start = Instant::now();
+    let outcome = super::read_gateway_message(&gateway, "test", Some(Duration::from_secs(5)), |_| panic!("another reader owns the gateway")).unwrap();
+    assert_eq!(outcome, super::ReadOutcome::NotRead);
+    assert!(start.elapsed() < Duration::from_secs(4), "a long no-run deadline must not hide feed and name checks");
+}
+
+#[test]
+fn a_waiting_drain_has_priority_even_when_the_reader_is_free() {
+    let state = super::ReaderState { busy: false, waiting: 1, drains_waiting: 1 };
+    assert!(!state.allows(false), "ordinary reads must yield to the waiting drain");
+    assert!(state.allows(true));
+    assert!(!super::ReaderState { busy: true, waiting: 1, drains_waiting: 1 }.allows(true));
+}
+
+#[test]
+fn restart_drain_gets_the_next_turn_before_waiting_readers() {
+    let run = test_run_id();
+    let end = json!({"kind":"run_finished", "from":{"run":run}, "body":{"status":"failed (exit status: 7)"}}).to_string();
+    let gateway = replies_gateway(vec![end]);
+    let reader = super::ticker_for(&gateway);
+    let held = reader.reader.enter(None, false).unwrap();
+    let g = gateway.clone();
+    let drain = std::thread::spawn(move || super::drain_ended_messages(&g, "restart"));
+    {
+        let st = reader.reader.state.lock().unwrap();
+        let (st, result) = reader.reader.changed.wait_timeout_while(st, Duration::from_secs(1), |s| s.drains_waiting == 0).unwrap();
+        assert!(!result.timed_out() && st.drains_waiting > 0, "drain registered its priority");
+    }
+    let g = gateway.clone();
+    let ordinary = std::thread::spawn(move || super::read_ends(&g, "ordinary", None).unwrap());
+    {
+        let st = reader.reader.state.lock().unwrap();
+        let (st, result) = reader.reader.changed.wait_timeout_while(st, Duration::from_secs(1), |s| s.waiting < 2).unwrap();
+        assert!(!result.timed_out() && st.waiting >= 2, "both readers are waiting");
+    }
+    drop(held);
+    assert_eq!(drain.join().unwrap(), 1, "the drain, not the ordinary reader, gets the held end");
+    assert_eq!(ordinary.join().unwrap(), super::ReadOutcome::Read);
+    assert_eq!(super::message_verdict(&take_ended_message(&run).unwrap()), Some(7));
+}
+
+#[test]
+fn a_panicking_sink_does_not_strand_the_reader_or_its_turn() {
+    let first = json!({"kind":"report", "message_id":"first"}).to_string();
+    let second = json!({"kind":"report", "message_id":"second"}).to_string();
+    let gateway = replies_gateway(vec![first, second]);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let copy = calls.clone();
+    super::install_gateway_sink(&gateway, Arc::new(move |_| {
+        assert_ne!(copy.fetch_add(1, Ordering::SeqCst), 0, "simulated consumer panic");
+    })).unwrap();
+    let reader = super::ticker_for(&gateway);
+    {
+        let mut st = reader.st.lock().unwrap();
+        st.reading = true;
+        st.stepping = true;
+    }
+    let copy = reader.clone();
+    assert!(std::thread::spawn(move || copy.read()).join().is_err());
+    assert!(!reader.st.lock().unwrap().reading, "a later kick can start another reader");
+    assert_eq!(super::read_ends(&gateway, "after panic", Some(Duration::from_secs(1))).unwrap(), super::ReadOutcome::Read);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn concurrent_readers_dispatch_before_the_next_gateway_read() {
+    let first = json!({"kind":"report", "message_id":"first"}).to_string();
+    let second = json!({"kind":"report", "message_id":"second"}).to_string();
+    let gateway = replies_gateway(vec![first.clone(), second.clone()]);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let output = order.clone();
+    let (started, in_callback) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    super::install_gateway_sink(&gateway, Arc::new(move |m| {
+        if m.contains("first") {
+            started.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        output.lock().unwrap().push(m.to_string());
+    })).unwrap();
+    let g = gateway.clone();
+    let a = std::thread::spawn(move || super::read_ends(&g, "first", None).unwrap());
+    in_callback.recv_timeout(Duration::from_secs(2)).unwrap();
+    let g = gateway.clone();
+    let b = std::thread::spawn(move || super::read_ends(&g, "second", None).unwrap());
+    let reader = super::ticker_for(&gateway);
+    {
+        let st = reader.reader.state.lock().unwrap();
+        let (st, result) = reader.reader.changed.wait_timeout_while(st, Duration::from_secs(1), |s| s.waiting == 0).unwrap();
+        assert!(!result.timed_out() && st.waiting > 0, "the second caller waits for dispatch");
+    }
+    release.send(()).unwrap();
+    assert_eq!(a.join().unwrap(), super::ReadOutcome::Read);
+    assert_eq!(b.join().unwrap(), super::ReadOutcome::Read);
+    assert_eq!(*order.lock().unwrap(), vec![first, second]);
+}
+
+#[test]
 fn a_peer_message_about_a_boxes_end_is_ignored_before_its_real_exit_7() {
     let own = test_run_id();
     let other = test_run_id();

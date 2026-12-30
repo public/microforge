@@ -4176,8 +4176,73 @@ const READ_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// own, which reads its results and ends its job.
 struct Ticker {
     gateway: String,
+    /// Serializes await and dispatch; a restart drain has priority over the next ordinary read.
+    reader: ReaderGate,
+    /// An optional second consumer; messages are offered whole, without trusting their contents.
+    sink: Mutex<Option<MessageSink>>,
     st: Mutex<Ticking>,
     cv: Condvar,
+}
+
+#[derive(Default)]
+struct ReaderGate {
+    state: Mutex<ReaderState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ReaderState {
+    busy: bool,
+    waiting: usize,
+    drains_waiting: usize,
+}
+
+impl ReaderState {
+    fn allows(&self, drain: bool) -> bool {
+        !self.busy && (drain || self.drains_waiting == 0)
+    }
+}
+
+struct ReaderPermit<'a>(&'a ReaderGate);
+
+impl Drop for ReaderPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.busy = false;
+        self.0.changed.notify_all();
+    }
+}
+
+impl ReaderGate {
+    /// Wait for a turn, at most `budget`; a pending restart drain goes before an ordinary reader.
+    fn enter(&self, budget: Option<Duration>, drain: bool) -> Option<ReaderPermit<'_>> {
+        let start = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.waiting += 1;
+        if drain { state.drains_waiting += 1; }
+        self.changed.notify_all();
+        while !state.allows(drain) {
+            if let Some(budget) = budget {
+                let left = budget.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    state.waiting -= 1;
+                    if drain { state.drains_waiting -= 1; self.changed.notify_all(); }
+                    return None;
+                }
+                state = self.changed.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            } else {
+                state = self.changed.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        state.waiting -= 1;
+        if budget.is_some_and(|b| start.elapsed() >= b) {
+            if drain { state.drains_waiting -= 1; self.changed.notify_all(); }
+            return None;
+        }
+        if drain { state.drains_waiting -= 1; }
+        state.busy = true;
+        Some(ReaderPermit(self))
+    }
 }
 
 #[derive(Default)]
@@ -4209,7 +4274,31 @@ struct Ticking {
     pending_probe: Option<Result<(usize, HashMap<String, NamedBox>)>>,
 }
 
+pub(crate) type MessageSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 static TICKERS: Mutex<Vec<Arc<Ticker>>> = Mutex::new(Vec::new());
+
+/// Install the gateway's other consumer before it can start children. All readers, including the
+/// restart drain, dispatch to the same consumer under the reader lock. A second installation is
+/// refused: replacing one while messages arrive would silently send them to the wrong consumer.
+#[allow(dead_code)] // The next part of mf-8v23 installs the consumer.
+pub(crate) fn install_gateway_sink(gateway: &str, sink: MessageSink) -> Result<()> {
+    let ticker = ticker_for(gateway);
+    let mut slot = ticker.sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() { bail!("gateway already has a message consumer"); }
+    *slot = Some(sink);
+    Ok(())
+}
+
+fn deliver_gateway_message(gateway: &str, waiting_for: &str, message: &str) {
+    let ticker = ticker_for(gateway);
+    let sink = ticker.sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(sink) = sink {
+        sink(message);
+    } else if run_finished(message).is_none() {
+        eprintln!("mf ci: a message while waiting for {waiting_for}, not its end: {}", message.chars().take(300).collect::<String>());
+    }
+}
 
 /// Starts any ticker whose thread the OS refused while it has boxes (mf-w82b): the dispatcher
 /// calls it on each pass, since a box whose last event came meanwhile brings no other.
@@ -4227,7 +4316,7 @@ fn ticker_for(gateway: &str) -> Arc<Ticker> {
     if let Some(t) = g.iter().find(|t| t.gateway == gateway) {
         return Arc::clone(t);
     }
-    let t = Arc::new(Ticker { gateway: gateway.to_string(), st: Mutex::new(Ticking::default()), cv: Condvar::new() });
+    let t = Arc::new(Ticker { gateway: gateway.to_string(), reader: ReaderGate::default(), sink: Mutex::new(None), st: Mutex::new(Ticking::default()), cv: Condvar::new() });
     g.push(Arc::clone(&t));
     t
 }
@@ -4615,6 +4704,17 @@ impl Ticker {
     /// backoff, said in the log the first time and every 30th; meanwhile each box still ends by
     /// its status, its deadline or its start timeout.
     fn read(self: Arc<Self>) {
+        struct Unwind<'a>(&'a Ticker);
+        impl Drop for Unwind<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut st = self.0.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.reading = false;
+                    self.0.cv.notify_all();
+                }
+            }
+        }
+        let _unwind = Unwind(&self);
         loop {
             {
                 let mut st = self.st.lock().unwrap();
@@ -4625,15 +4725,7 @@ impl Ticker {
             }
             self.probe_unfetched();
             match read_ends(&self.gateway, "its running job boxes", None) {
-                Ok(()) => {
-                    let mut st = self.st.lock().unwrap();
-                    if st.failures > 0 {
-                        eprintln!("mf ci: the gateway answers again after {} failures to read the running job boxes' ends", st.failures);
-                        st.failures = 0;
-                    }
-                    st.events = st.events.wrapping_add(1);
-                    self.cv.notify_all();
-                }
+                Ok(outcome) => self.read_outcome(outcome),
                 Err(e) => {
                     let n = {
                         let mut st = self.st.lock().unwrap();
@@ -4647,6 +4739,18 @@ impl Ticker {
                 }
             }
         }
+    }
+
+    /// A spent budget is neither a gateway answer nor an event, and does not reset backoff.
+    fn read_outcome(&self, outcome: ReadOutcome) {
+        if outcome == ReadOutcome::NotRead { return; }
+        let mut st = self.st.lock().unwrap();
+        if st.failures > 0 {
+            eprintln!("mf ci: the gateway answers again after {} failures to read the running job boxes' ends", st.failures);
+            st.failures = 0;
+        }
+        st.events = st.events.wrapping_add(1);
+        self.cv.notify_all();
     }
 }
 
@@ -4936,25 +5040,50 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
 /// Reads wicket's next message for this box's children for up to two seconds, filing a
 /// run_finished under the runs it names. With `budget`, no call outlasts it (a box's no-run
 /// deadline, mf-hg1.3 review). Err: the gateway didn't answer.
-fn read_ends(gateway: &str, waiting_for: &str, budget: Option<Duration>) -> Result<()> {
-    let (wait_s, timeout) = match budget {
-        Some(b) => {
-            if b <= Duration::from_millis(1) {
-                return Ok(());
-            }
-            (b.as_secs().clamp(1, 2), b.min(Duration::from_secs(15)))
-        }
+#[derive(Debug, PartialEq, Eq)]
+enum ReadOutcome { Read, NotRead }
+
+fn read_ends(gateway: &str, waiting_for: &str, budget: Option<Duration>) -> Result<ReadOutcome> {
+    read_gateway_message(gateway, waiting_for, budget, |m| deliver_gateway_message(gateway, waiting_for, m))
+}
+
+/// Read and dispatch under the same per-gateway turn, so consumers cannot overtake each other.
+fn read_gateway_message(gateway: &str, waiting_for: &str, budget: Option<Duration>, other: impl FnOnce(&str)) -> Result<ReadOutcome> {
+    let start = Instant::now();
+    let reader = ticker_for(gateway);
+    // The no-run budget includes time waiting for another reader, not just the gateway call.
+    // Without one, look at the box again at least every two seconds while another reader holds
+    // the turn; this is not a gateway failure or a newly read event.
+    let turn_budget = Some(budget.map_or(Duration::from_secs(2), |b| b.min(Duration::from_secs(2))));
+    let Some(_guard) = reader.reader.enter(turn_budget, false) else { return Ok(ReadOutcome::NotRead) };
+    let remaining = budget.map(|b| b.saturating_sub(start.elapsed()));
+    let (wait_s, timeout) = match remaining {
+        Some(b) if b <= Duration::from_millis(1) => return Ok(ReadOutcome::NotRead),
+        Some(b) => (b.as_secs().clamp(1, 2), b.min(Duration::from_secs(15))),
         None => (2, Duration::from_secs(15)),
     };
     let m = call(gateway, "await_message", json!({ "timeout_seconds": wait_s }), timeout)?;
-    if run_finished(&m).is_some() {
-        file_ended(&m);
-    } else if is_message(&m) {
-        eprintln!("mf ci: a message while waiting for {waiting_for}, not its end: {}", m.chars().take(300).collect::<String>());
-    } else if let Some(odd) = odd_wait_answer(&m) {
-        log_odd_wait_answer(waiting_for, &odd);
+    dispatch_wait_answer(&m, waiting_for, other);
+    Ok(ReadOutcome::Read)
+}
+
+/// Dispatch one answer before reading another. Every message is passed whole to the other
+/// consumer too: an agent's run_finished is not necessarily a CI box's. The callback is not a
+/// verdict or a claim about sender identity.
+fn dispatch_wait_answer(m: &str, waiting_for: &str, other: impl FnOnce(&str)) -> bool {
+    if run_finished(m).is_some() {
+        file_ended(m);
+        other(m);
+        true
+    } else if is_message(m) {
+        other(m);
+        true
+    } else {
+        if let Some(odd) = odd_wait_answer(m) {
+            log_odd_wait_answer(waiting_for, &odd);
+        }
+        false
     }
-    Ok(())
 }
 
 /// `await_message`'s ordinary empty answer (wicket's `no message after ...`, and the tests' `no
@@ -4988,7 +5117,7 @@ fn log_odd_wait_answer(waiting_for: &str, odd: &str) {
 
 /// How long a restart reads waiting run_finished messages before adopting boxes (all of it, and a
 /// cap on how many messages read; each await is short).
-const START_END_BOUND: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(20) };
+const START_END_BOUND: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(20) };
 const START_END_MAX: usize = 64;
 
 /// Reads the run_finished messages wicket holds, until it says there is none, filing each as
@@ -4999,6 +5128,13 @@ pub(crate) fn drain_ended_messages(gateway: &str, waiting_for: &str) -> usize {
     let mut read = 0;
     let mut timed_out = false;
     let mut failed = None;
+    let reader = ticker_for(gateway);
+    // Once a drain is waiting, later ordinary reads yield; the in-flight await still dispatches
+    // first. Its wait counts against the same restart bound as the drain itself.
+    let Some(_guard) = reader.reader.enter(Some(START_END_BOUND), true) else {
+        eprintln!("mf ci: stopped reading waiting messages for {waiting_for}: the {:?} limit was used up waiting for the shared reader; going on with what is known", START_END_BOUND);
+        return 0;
+    };
     while read < START_END_MAX {
         let left = START_END_BOUND.saturating_sub(start.elapsed());
         if left <= Duration::from_millis(1) {
@@ -5017,15 +5153,8 @@ pub(crate) fn drain_ended_messages(gateway: &str, waiting_for: &str) -> usize {
                 break;
             }
         };
-        if run_finished(&m).is_some() {
-            file_ended(&m);
+        if dispatch_wait_answer(&m, waiting_for, |m| deliver_gateway_message(gateway, waiting_for, m)) {
             read += 1;
-        } else if is_message(&m) {
-            eprintln!("mf ci: a message while waiting for {waiting_for}, not a run_finished: {}", m.chars().take(300).collect::<String>());
-            read += 1;
-        } else if let Some(odd) = odd_wait_answer(&m) {
-            log_odd_wait_answer(waiting_for, &odd);
-            break;
         } else {
             break;
         }
