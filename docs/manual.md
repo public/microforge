@@ -6,6 +6,8 @@ HTTP, gates `main`, and runs CI. What it is and a first try are in the
 agents, a reviewer and the merge queue is in the [tutorial](tutorial.md); turning on web pages,
 passkeys and protecting a path is in [Web pages and passkeys](how-to/web-pages.md).
 
+More reference pages: [Issues (Beads)](reference/issues.md), [Branch notices, events and notifications](reference/notices-and-events.md), [Credentials](reference/credentials.md), and [Push checks and external mirrors](reference/pushes-and-mirrors.md).
+
 ## Run it
 
 ```sh
@@ -133,110 +135,6 @@ so an object store or a replica can serve the same files later. With `[retention
 package but the newest `versions` and the pinned ones, auditing each (`package_expire`); the
 next backup removes their package files' copies from the store; the copies of CI logs stay there
 (see Backup). Without it nothing is removed.
-
-## Issues (Beads)
-
-Each repo's issues are a Beads (`bd`) database kept in the repo itself, under `refs/dolt/data`:
-any token may push that ref, it never passes through the merge gate, and backups
-and mirror clones carry it. Every clone has its own embedded copy (`.beads/`), loaded once with
-`bd bootstrap --yes` and kept in step with `bd sync` (pull, conflict check, push, with retries
-when another clone pushed first). That is the model Beads documents for several machines and a
-few agents.
-
-microforge's own issues are on a shared Beads server instead (mf-7b2.6): a wicket box
-(deploy/wicket/beads/), so a claim is one transaction and two agents can't both take an issue. It
-no longer pulls from or pushes to `refs/dolt/data` (mf-8i1.2): its databases live on its kept
-volume, and nightly logical dumps go into mf's signed backups (mf-8i1.1). Clients reach it over
-HTTP through `bd serve` (mf-z75): `.beads/metadata.json` says `"backend": "http"`,
-and each clone names its server once with `bd connect` (it writes `.beads/http_target.json`, which
-git ignores; bd in a worktree uses its main checkout's). On home1, through the HTTPS front, with a
-token as `password` under `[home1.local:20003]` in bd's credentials file (0600):
-
-```
-bd connect https://home1.local:20003/microforge --ca-file ~/.config/beads/tls/ca.pem
-```
-
-An agent in a wicket box holds no token: it connects through its zone's link to
-`bd-microforge.beads` (deploy/wicket/agent/AGENTS.md). `mf setup --check` says whether a clone is
-connected.
-
-## Telling a branch's owner (identities)
-
-mf tells whoever pushed a branch (an `agent/<issue>-…` one) of its CI results, review verdicts
-and merge, instead of their polling `mf wait` (mf-7b2.4). A principal, an actor as mf's records
-name it (an agent's name or a person), can be linked to its identity at another provider; an
-owner links it:
-
-```
-mf identity add dev1 wicket spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev1
-mf identity list
-mf identity remove dev1 wicket
-```
-
-One provider delivers today: `wicket`. When mf runs in a wicket box it sends that principal a
-wicket message through its gateway, which wakes a sleeping agent. The message's body is JSON:
-`kind` (`ci`, `ci_finished`, `review`, `merged`, `review_requested` or `behind_main`), `repo`,
-`branch`, `issue`, `sha`, and the result. A branch head's CI result goes to its owner once per
-current head: kind `ci_finished` with `status`, `run`, the failing `jobs`, the first lines of
-failure and `mf ci log <run>` (mf-wbi.3); a green result does not wake a hibernated agent when
-that head already has its review requested, is set to queue when green, or is already queued or
-merged (the skipped notice is logged, and the result stays in `mf status`). An approval that queues
-the branch, or queues it when green, likewise skips a hibernated owner; an approval that does not
-queue (changes requested, or `--no-queue`) still tells them. A changes-requested verdict goes to the branch's owner
-(the agent in its latest review request, else the bead's assignee, else its last pusher) with the
-verdict's first lines and `mf review show <branch>` (mf-wbi.2). When main moves past an approved
-branch and it now conflicts with main, its owner hears kind `behind_main`, naming the conflicting
-files, once per main move (mf-wbi.2). A branch only behind main is rebased by the merge queue, so
-it is not messaged. A queued branch, or one waiting for review, hears the same kind at once when a
-merge makes it conflict, with `queued` and `caused_by` (the merged branch and main's new commit), so
-it can rebase before the queue reaches it: only for a new conflict, never again while it conflicts
-on the same files (mf-agda).
-
-Some notices nobody has to act on while asleep skip a hibernated agent (`wicket`'s `principals`
-says it is `hibernated`): the approval notice when it queued the branch or queued it when green,
-`merged` when the repo's `.mf/notices.toml` on main sets `quiet_merged_hibernated = true`,
-`queue_failed_nearby`, and `batch_failed`. The skip is logged; an awake, not-listed or failed
-lookup sends as before, with one log line per receiver saying why (agent state, not listed, or the
-failed lookup's cause; a failed lookup is tried once more first). `behind_main` conflicts, `queue_dropped` and
-changes-requested verdicts always wake a hibernated owner. A missing, unreadable or invalid
-`.mf/notices.toml` means off, logged once; it is a separate file so an older mf on rollback still
-reads `.mf/config.toml`.
-
-A repo's `.mf/config.toml` may name `reviewers` (actors with a linked wicket identity): each is
-told of every review request, as `main_watchers` are told of a red main. Its message is kind
-`review_requested`, with `repo`, `branch`, `issue`, `sha`, the head's `ci` state and
-`requested_at`, the request's time. In such a repo a head whose CI passes and that has no verdict
-is requested by itself, once per head, with the head commit's message as the request's notes; a
-draft branch (`mf review draft <branch>`) opts out until `mf review request` or a new head.
-`mf review request -m` on a head already requested only updates its notes, with no second notice
-(mf-wbi.3).
-
-## Watching branch events
-
-`mf watch` tails one Server-Sent Events connection for a repo: `GET /api/watch?repo=<repo>`
-without flags watches the branches the asker owns (last pushed), `?branch=<branch>` watches one
-branch, and `?all=1` watches every branch in the repo. Each event carries an id, an event name
-and a JSON body (`event`, `repo`, `branch`, `ref`, `issue`, `sha`, `at` plus its fields):
-
-- `ci` — the head's CI ended (`status`);
-- `review` — requested, a verdict, or the open-thread count (`what`, `note`, `verdict`, `open`);
-- `queued` and `queue_place` — entered the merge queue or its place moved (`place`, `state`, `why`);
-- `dropped` — dropped from the queue (`why`);
-- `merged` — it left the queue and its head is on main;
-- `needs_rebase` — it now conflicts with main (`conflicts`).
-
-A dropped connection reconnects with `Last-Event-ID` (or `?from=<id>`) and gets every matching
-event after it, so nothing is lost; without one it starts at the newest event and only hears what
-happens next. A keep-alive comment goes out every 15 s, streams close after 6 h, and at most 64
-are open at once. `mf watch` prints one line per event, reconnects from the last id it printed,
-and `--json` prints each event as JSON; `--branch` and `--all` choose the scope and are
-exclusive.
-
-`mf watch` is a low-latency addition while an agent is awake (for example waiting on its own
-branch in a long session) and for scripts; it does not replace the cached per-wake sweep. A
-hibernated box has no running watcher and a fresh `mf watch` starts at the newest event, so a
-reviewer's `mf queue --needs-review` on every wake (and a developer's `mf queue`) remains the
-rule so nothing missed while asleep is stranded.
 
 ## Archived branches
 
@@ -526,128 +424,6 @@ name no other repository, though its boxes and the drain are shared. **What an o
 repository**: put nothing there that they may not see. mf can't say why a machine is
 slow, when a person will act or when room frees; a job can say what it waits for itself with the
 `waiting` mark (Marked lines, below).
-
-## Credentials
-
-Tokens live in the server's SQLite database, `MF_ROOT/mf.db` (mf-chb.1; an older `users.toml`
-is imported once on first start and then ignored). Every token may do everything but move main
-(mf-8n4), unless it is read-only: `mf token add
---agent wicket-follow --repos wicket --expires 90d --read-only` mints one that may GET, HEAD and
-git fetch, and nothing that writes (push, merge, CI runs, reviews, publishing, minting). It is
-for a credential held outside the forge's own user, such as an installation pulling builds. A
-read-only token mints only read-only tokens, so none ever widens.
-
-Two more scopes (mf-ufy.3), for agents that submit work to a reviewer agent who decides if it
-merges: `--push 'agent/*'` lets a token push only branches matching its patterns (a trailing `*`
-for the rest of the name; comma-separate several; the update hook refuses any other ref, Beads'
-refs/dolt included), and `--no-merge` makes it a developer's token, which reads, pushes, runs CI
-(`mf ci run`), asks for review (`mf review request`), answers review threads — opens, replies to
-and marks addressed (`mf review comment`, `mf review reply`, `mf review addressed`), never resolves,
-dismisses or reopens — and owns its own branch's queue failure (`mf own`). Nothing else: no merge,
-merge queue, approval, review verdict, tag, publish, token or administration. A developer is `--agent dev1
---repos wicket --push 'agent/*' --no-merge`; its reviewer the same without `--no-merge`. A
-scoped token mints only tokens as narrow (patterns within its own; `--no-merge` kept), and every
-push and merge is recorded as `<agent> for <person>`.
-
-### Grants (mf-hz1.2)
-
-mf manages no accounts, only grants: "this principal has this role on this repo" (`*` for all).
-Roles, each including the one before: `read` (fetch and read), `write` (push `agent/*` or its own
-patterns, run CI, request review, answer review threads, own a branch's queue failure), `maintain` (approve, review verdicts, merge and queue merges)
-and `admin` (the repo's grants, settings, tags; an owner's powers on that repo).
-
-```
-mf -R sc grant add fpdev1 maintain          # --push 'agent/*' --expires 30d
-mf -R sc grant list
-mf -R sc grant rm fpdev1
-```
-
-Only an owner or the repo's admin changes grants; each change is audited. A principal is the
-actor records name (a token's agent, else its person). Tokens made before grants migrated once to
-the equivalent grant (owner: admin, agent: maintain, `--no-merge`: write, `--read-only`: read, `--repos`
-and `--read-repos` per repo), and a new token writes its own. A request's rights are its principal's
-grant on the repo (the repo's own grant beats `*`); the token's flags only narrow them, so a second
-token of the same principal never widens. A principal with tokens and no grant on a repo reaches
-nothing there; one mf holds no token for (an ID token's) keeps its rule's flags until given grants (an ID token's person is on its own flags everywhere:
-mf records nothing to cap them by).
-
-- `admin` lifts only an owner-role token: an agent's token with an `admin` grant is capped at
-  `maintain`, as a token's own flags always cap its grant. Give an owner's token admin.
-- A repo's own grant that expired is no access, not a fall back to `*`.
-- Requests about no one repo read the grants too: tokens, identities and repo creation take the
-  token's flags capped by the principal's best grant; an owner's powers there (identities,
-  `mf repo import` needs admin, `mf repo create` maintain) need the role on `*`; a principal with
-  tokens and no live grant gets nothing but `whoami`. Repo lists show the repos it may read.
-- Minting a token over the API is capped by the minter's grant on every repo the new token covers
-  (read mints nothing, write mints only no-merge tokens within its push patterns) and never
-  raises a grant: only a principal mf has no grant or token for gets grants, equal to the new
-  token, so naming an existing or removed principal revives and widens nothing.
-- `mf hook` tag checks read the role the server set from the resolved grant (`MF_ROLE`, `MF_NO_MERGE`).
-
-### OIDC ID tokens (mf-9o4)
-
-mf also takes a JWT ID token from a trusted issuer, as `Authorization: Bearer` or as git's Basic
-password, beside mf tokens. The issuer and its JWKS are fetched over https (http only from localhost), and `mf config check` and `mf serve` refuse a broken `[[auth.oidc]]` (the JWT itself, not an RFC 8693 exchange: the caller can only attach the
-token it holds, and the token is already short-lived and per run). In mf.toml (read per request):
-
-```toml
-[[auth.oidc]]
-issuer = "https://wicket.example"   # = the token's iss and the discovery document's issuer
-audience = "mf"
-# jwks_url = "..."  ca_file = "/path/ca.pem"  max_lifetime_s = 3600  skew_s = 60
-# jwks_ttl_s = 3600  jwks_min_refresh_s = 30   # keys are cached, refreshed on an unknown kid
-[[auth.oidc.rules]]                 # in order; first match wins; none matching: 403
-match = { zone = "wicket-dev" }     # claim == value, or one of a list; an array claim contains it
-user = "alex"                       # the person it acts for
-repos = ["wicket"]                 # required: ["*"] for every repo
-push = ["agent/*"]
-read_repos = ["*"]                   # optional: repos it may only read (mf-hz1.1)
-no_merge = true                     # also read_only = true, or role = "reader"; never owner
-```
-
-ES256, EdDSA and RS256 verify against the issuer's JWKS; `alg: none` and the rest are refused, as
-are a wrong issuer, audience, signature, an expired or not-yet-valid token, or one living longer
-than `max_lifetime_s`. The actor is the `agent` claim (a plain name, never `runner.*`), else the
-`sub`; it is audited as that, and the sub is recorded as its wicket identity on first use (never
-replacing a link already there, and only when the sub's last path segment is that name: the `agent` claim is the issuer's word, so a JWT can't claim another actor's name for its sub), so CI and review notices reach it with no `mf identity add`.
-
-### Who is calling: wicket's `Wicket-Caller` (mf-dlf.7)
-
-Wicket's egress can add `Wicket-Caller` to a request to mf (its zone's inject rule `caller: true`, protocol 51): a signed
-envelope naming the calling agent (its spiffe id) and, when it has one, its session. mf verifies it and records the
-caller per branch: the last push's, the last review request's, and the first verdict's (the reviewer). It is attribution,
-never authorization: the mf token still decides what a request may do, and a missing, forged, expired or misdirected
-header is logged and ignored. In mf.toml (read per request):
-
-```toml
-[auth.caller]
-aud = ["home1.local:20000"]      # the host:port names mf is served under; the envelope's aud must be one
-skew_s = 60
-[[auth.caller.jwks]]             # wicket's issuer key, pasted from its /.well-known/jwks.json
-kty = "OKP"
-crv = "Ed25519"
-kid = "..."
-x = "..."
-```
-
-The identity JWS in the envelope must verify against a pasted key (EdDSA, `wicket-identity`, unexpired), the envelope
-against the identity's `cnf` key, and its `method` and `path` (no query) must be the request's, within `skew_s` of its
-`iat`. There is no `jti` dedupe: the `jti` is logged with the caller. A branch's notices (CI finished, review changes,
-behind main, merged) go to the requester's caller, else the pusher's, else the old rules (requester, assignee, pusher via
-`mf identity`); a re-request after a verdict goes to the reviewer's. They carry the session too (`send_message`'s `session`,
-with `if_gone: agent`) only with `[wake] sessions = true`, to be set once every wicket node speaks protocol 51.
-
-Never put a token in a remote URL: `bd` copies the URL into
-`.beads/config.yaml`, which is tracked. Use `mf` as git's credential helper
-instead. Configure it globally, since `bd sync` (and `bd dolt push`) runs git
-outside the checkout:
-
-```sh
-git config --global credential.https://home1.local:20000.helper \
-  "$HOME/.local/bin/mf git-credential --token-file $HOME/.config/microforge/token"
-```
-
-`MF_TOKEN`, when set, wins over the file.
 
 ## The rules
 
@@ -1456,48 +1232,6 @@ streak tells them it works again. The owner is mf.toml's `[wake] owners`, each a
 linked wicket identity (`mf identity add alex wicket spiffe://…/a/alex`), as a branch's owner is
 reached. With no `[wake] owners` (or no gateway) nobody is told and mf only logs.
 
-## Mirroring to external git remotes
-
-mf can push a repo's selected refs to an external git remote (for example a private backup
-mirror) on a schedule (`mf-msg`). Add a `[[mirror]]` entry to mf.toml (or a `[mirror.<repo>]`
-table):
-
-```toml
-[[mirror]]
-repo = "microforge"
-url = "https://example.com/owner/mirror.git"
-refs = ["main", "tags"]          # aliases: main, branches, tags, notes, audit, dolt, ci, reviews;
-                                 # or ref names / globs like "refs/heads/main" or "refs/mf/*"
-every_minutes = 15
-timeout_seconds = 300            # optional: a push's process group is killed after this
-credential_file = "/run/secrets/mirror-token"  # optional, https:// URLs only; token read by a git credential helper
-on_merge = true                  # optional: also push right after a merge (try-lock; skipped if a push is running)
-```
-
-`refs = ["notes"]` includes `refs/notes/*` (CI annotations and old review notes) and
-`refs/mf/reviews/*`; `audit` is `refs/mf/audit`; `dolt` is Beads' `refs/dolt/*`. Archived
-branches under `refs/mf/archived/` are never selected, even by `refs/mf/*` or an explicit
-archived ref pattern; `refs/mf/merged/` is selected as before. The default
-`refs = ["main", "tags"]` is the safe public mirror; selected refs leave this host, so
-`notes`/`reviews`/`audit` send review text, CI notes and the audit log to the external remote,
-and `branches` sends every branch including `agent/*` work branches. No `[mirror]` entry is
-shipped in `deploy/wicket/program/mf.toml`, so enabling one on home1 later is Alex's config
-change (with a passkey where the deploy policy requires it).
-
-A URL containing credentials (`https://user:token@host/...`) is refused, and `credential_file`
-is accepted only with an `https://` URL (never `http://`, ssh, git or a local path: a token must
-not travel in the clear). git receives the token through a short-lived credential helper (never
-in the URL, config or a log; error output is redacted). Branches, tags and Beads refs are pushed
-without force; server-written refs (`refs/mf/*`, `refs/notes/*`) may be forced, and forced
-updates (`+`) count in `last_pushed`. mf serve retries on the interval; every push is bounded by
-`timeout_seconds` (default 300): git runs in its own process group and is killed at the limit,
-with HTTP low-speed and SSH `ConnectTimeout` limits set too. Each result is logged and recorded
-in mf.db, `mf mirror status [--json]` shows the last attempt/error, and a failure alerts the owner
-through `notify.toml` and `[wake] owners`. `mf mirror push` pushes now (taking the mirror lock, or
-saying "a mirror push is already running"); a merge-time push skips while another push holds the
-lock and the schedule retries. The remote host must be reachable from mf's zone (in wicket,
-spliced at egress for its credential).
-
 ## Repo upkeep
 
 `[maintenance]` in mf.toml has mf serve gc every repo (ten minutes after it starts, then every
@@ -1516,45 +1250,6 @@ itself, and git keeps unreachable objects two weeks: mf serve started without it
 every_hours = 3
 prune_hours = 2
 ```
-
-## What a push may carry (mf-eh3u.2)
-
-A `pre-receive` hook checks each push as a whole, before any ref moves. Its objects are still in
-git's quarantine then, so a refused push leaves nothing behind. mf serve installs the hook into
-every repo when it starts. A repo whose hooks folder it can't write is named in a WARNING, and the
-start goes on without it.
-
-- **Big files.** A push may not add a blob over `[push] max_blob_mb` (in MB; the default is 50, and
-  0 turns the check off). GitHub refuses files over 100 MB, and once such a file is in history only
-  a rewrite removes it. Only blobs the push adds count. A branch that carries a file some ref here
-  already holds passes, and so do the repos on a forge that already hold such files. A repo that
-  needs a bigger file keeps it in Git LFS (below; the pointer is small) or publishes it as an mf
-  package, as the Beads deploy does with dolt. Beads' `refs/dolt/*` are exempt: they hold dolt's
-  database. `mf repo import` fetches on the server and runs no hooks, so it imports a history with
-  big files as it is; the limit applies to pushes after that.
-- **History from before a rewrite.** `[history.<repo>] frontier_file` names a file written by the
-  rewrite script (`deploy/history/`). It holds one full commit id per line, and `#` comments are
-  allowed. Each id is an old commit whose id the rewrite changed while all its parents kept theirs.
-  A push is refused whole if any ref it updates (a branch, a tag, `refs/dolt/*`, anything) lands on
-  a commit that descends from one of them. The refusal says what to do: make a fresh clone, or
-  `git rebase --onto <new> <old>` with the commit map: `map` is text saying where it is (microforge: `deploy/history/commit-map.txt` on main), and the refusal repeats it. `mf merge` makes the same
-  check before main moves, so a branch pushed before the guard never lands either. An empty file
-  is no check. A table or file that doesn't read refuses every push and merge of that repo, and
-  of no other repo. Deletions always pass.
-
-```toml
-[push]
-max_blob_mb = 50
-
-[history.microforge]
-frontier_file = "history/microforge.frontier"   # relative to mf.toml's directory
-map = "deploy/history/commit-map.txt on main"  # where the old -> new list is; named in the refusal (optional)
-```
-
-An mf build from before this check refuses a config with `[push]` or `[history]` (unknown table).
-Add them only once this build runs. The hook itself works with an older build, as after a deploy
-that was rolled back: that build has no `mf hook pre-receive`, so the stub lets the push on to its
-update hook, which checks each ref as before. The check costs about 0.1 s per push on microforge.
 
 ## Git LFS
 
@@ -1741,15 +1436,3 @@ The bubblewrap CI sandbox runs as your own user and still sees `/etc`, so it isn
 strong isolation (`sandbox = "wicket"` is). With `sandbox = "none"` in `[ci]`, mf runs each job as
 your own user with nothing in between (no bubblewrap, no network or home isolation). Use it only
 for trying mf out with code you trust.
-
-## Notifications
-
-When an agent requests review, CI fails on a branch that is up for review, or a repo's merge
-queue keeps dropping candidates on the same failure line (`queue_stuck`) or holds while main
-fails as its batch did (`queue_held`), `mf` runs the command
-in `MF_ROOT/notify.toml` with the message on stdin (and `MF_EVENT`, `MF_REPO`, `MF_REF`,
-`MF_ISSUE` in its environment):
-
-```toml
-command = ["curl", "-fsS", "-H", "Title: microforge", "-d", "@-", "https://ntfy.sh/<your-topic>"]
-```
