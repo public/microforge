@@ -1343,18 +1343,68 @@ pub fn job_summary(log_path: &Path) -> Option<String> {
     one_line(&text)
 }
 
+/// Whether a run of `n` underscores in `rest` can end emphasis opened before it: the first one that
+/// can, unless another that only opens comes first and takes it.
+fn underscores_close(rest: impl Iterator<Item = char>, n: usize) -> bool {
+    let rest: Vec<char> = rest.collect();
+    let mut at = 0;
+    for part in rest.chunk_by(|a, b| (*a == '_') == (*b == '_')) {
+        let start = at;
+        at += part.len();
+        if part[0] != '_' || part.len() != n || start == 0 {
+            continue;
+        }
+        let (prev, next) = (rest[start - 1], rest.get(at).copied().unwrap_or(' '));
+        if !prev.is_whitespace() && !next.is_alphanumeric() {
+            return true;
+        }
+        if !prev.is_alphanumeric() && !next.is_whitespace() {
+            return false;
+        }
+    }
+    false
+}
+
 /// A summary's first heading, or else its first line with text, as plain text of at most 200
 /// characters: Markdown's marks dropped, so `## **3** tests failed` reads `3 tests failed`.
 pub fn one_line(md: &str) -> Option<String> {
     let lines: Vec<&str> = md.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with("<!--")).collect();
     let pick = lines.iter().find(|l| l.starts_with('#')).or(lines.first())?;
-    let mut s = pick.trim_start_matches('#').trim().to_string();
-    // Links keep their text; images, emphasis, code marks and HTML-ish brackets go.
+    let s = pick.trim_start_matches('#').trim();
+    // Links keep their text; images, emphasis, code marks and HTML-ish brackets go. An underscore
+    // goes only as emphasis, as Markdown reads it: inside a word, inside a code span or with no
+    // partner it is part of a name (mf-4rbn).
     let mut out = String::new();
-    let mut chars = s.drain(..).peekable();
+    let mut code = false;
+    let mut emphasis = Vec::new(); // the lengths of the underscore runs still open
+    let mut before = ' ';
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
+        let prev = std::mem::replace(&mut before, c);
         match c {
-            '*' | '_' | '`' | '>' | '\\' => {}
+            '_' => {
+                let mut run = 1;
+                while chars.next_if_eq(&'_').is_some() {
+                    run += 1;
+                }
+                let next = chars.peek().copied().unwrap_or(' ');
+                let intraword = prev.is_alphanumeric() && next.is_alphanumeric();
+                if !code && !intraword {
+                    if !prev.is_whitespace() && !next.is_alphanumeric() && emphasis.last() == Some(&run) {
+                        emphasis.pop();
+                        continue;
+                    }
+                    if !prev.is_alphanumeric() && !next.is_whitespace() && underscores_close(chars.clone(), run) {
+                        emphasis.push(run);
+                        continue;
+                    }
+                }
+                out.extend(std::iter::repeat_n('_', run));
+            }
+            // A backtick opens a code span only hard against what it quotes and with another to
+            // close it; a lone one is just dropped.
+            '`' => code = !code && chars.peek().is_some_and(|c| !c.is_whitespace()) && chars.clone().any(|c| c == '`'),
+            '*' | '>' | '\\' => {}
             // An HTML tag goes whole.
             '<' => {
                 for c in chars.by_ref() {
@@ -6206,6 +6256,14 @@ right: 2</failure></testcase>
         assert_eq!(one_line("intro\n\n## **3** tests `failed`\nmore").as_deref(), Some("3 tests failed"));
         assert_eq!(one_line("```\ncode\n```\nplain [link](https://x.example) and ![img](y.png)").as_deref(), Some("code"));
         assert_eq!(one_line("plain [link](https://x.example) <b>bold</b>").as_deref(), Some("plain link bold"));
+        // mf-4rbn: a test's name keeps its underscores; emphasis by underscore still goes.
+        assert_eq!(one_line("test_total_includes_tax failed").as_deref(), Some("test_total_includes_tax failed"));
+        assert_eq!(one_line("_two_ __bold__ a__b `_private_`").as_deref(), Some("two bold a__b _private_"));
+        // A name's own leading underscore stays, and so does a code span's after a lone backtick.
+        assert_eq!(one_line("_run_tests failed").as_deref(), Some("_run_tests failed"));
+        assert_eq!(one_line("__init__.py and _private: **_really_** _so_.").as_deref(), Some("init.py and _private: really so."));
+        assert_eq!(one_line("the ` key: `__init__` failed").as_deref(), Some("the key: __init__ failed"));
+        assert_eq!(one_line("`__init__` and a last `").as_deref(), Some("__init__ and a last"));
         assert_eq!(one_line("\n\n"), None);
         let long = format!("# {}", "x".repeat(300));
         assert_eq!(one_line(&long).unwrap().chars().count(), 201);

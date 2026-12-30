@@ -960,7 +960,8 @@ function mfList(rows) {
     li.append(mfSpan('ma-list-name', [r.name == null ? '' : r.name]));
     if (r.end != null && r.end !== '') li.append(mfSpan('ma-list-end', Array.isArray(r.end) ? r.end : [r.end]));
     const sub = (r.sub || []).filter(x => x != null && x !== '');
-    if (sub.length) li.append(mfSpan('ma-list-sub', sub));
+    // Each fact its own element: bare strings side by side make one flex item and run together.
+    if (sub.length) li.append(mfSpan('ma-list-sub', sub.map(x => x instanceof Node ? x : mfSpan('', [x]))));
     if (r.actions && r.actions.length) li.append(mfSpan('ma-row-actions', r.actions));
     ul.append(li);
   }

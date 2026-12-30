@@ -281,13 +281,14 @@ async function run() {{
     const left = leftOf(ci.started, st.typical);
     parts.push(' · ', el('span', 'running ' + took(secsSince(ci.started)) + (left ? ' · ' + left : ''), 'when'));
   }}
-  parts.push(' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'), ' · ', link('/ui/packages/' + encodeURIComponent(repo), 'Packages'));
+  // On their own line: a dot before them would be left at a wrapped line's end (mf-4rbn).
+  parts.push(mfSpan('mf-jumps', [link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'), ' · ', link('/ui/packages/' + encodeURIComponent(repo), 'Packages')]));
   sub.replaceChildren(...parts);
   const jobs = ((ci && ci.jobs) || []).map(j => ({{
     cls: 'mf-job', on: job === j.job, click: () => choose(j.job),
     key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
-    id: j.job, name: j.summary || j.job, end: status(j.status, (j.warnings || []).length),
-    sub: [el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
+    name: j.job, end: status(j.status, (j.warnings || []).length),
+    sub: [j.summary || '', el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
   }}));
   const t = mfSection('Jobs', jobs, {{ count: jobs.length, empty: 'No jobs.' }});
   // The whole log is a link by the log, not a list row pretending to be a job (mf-lhk).
@@ -1023,6 +1024,25 @@ mod tests {
     }
 
     #[test]
+    fn the_run_page_draws_a_jobs_name_whole_its_facts_apart_and_its_links_on_their_own_line() {
+        // mf-4rbn: the drawn DOM, since the page's script names these.
+        let st = serde_json::json!({ "sha": "0123456789abcdef", "ci": { "status": "fail", "jobs": [
+            { "job": "ci/test_and_integration_checks", "status": "fail", "summary": "test_total failed", "duration_s": 5 },
+        ] } });
+        let got = run_page(&super::ci_page(), "/ui/ci/demo/agent/x", serde_json::json!({ "/api/repos/demo/ci": st, "/api/repos/demo/ci/annotations": {} }));
+        assert_eq!(got["out"], "", "no error: {got}");
+        let body = got["html"]["body"]["inner"].as_str().unwrap();
+        assert!(body.contains("<span class=\"ma-list-name\">ci/test_and_integration_checks</span>") && !body.contains("ma-list-id"), "the name is the row's name, not its id: {body}");
+        assert!(body.contains("<span class=\"ma-list-sub\"><span>test_total failed</span><span class=\"when\">"), "each fact is its own element: {body}");
+        let sub = got["html"]["sub"]["inner"].as_str().unwrap();
+        assert!(sub.contains("<span class=\"mf-jumps\"><a href=\"/ui/review/demo/agent/x\">Review</a> · <a href=\"/ui/packages/demo\">Packages</a></span>"), "{sub}");
+        let css = include_str!("../assets/mf.css");
+        assert!(css.contains(".mf-jumps { display: block; }"), "the links are on their own line");
+        assert!(css.contains("#logbar { overflow-wrap: anywhere; }"), "the line naming the job whose log shows wraps a long name");
+        assert!(css.contains(".mf-job { --ma-list-name: 2 / 9; --ma-list-end: 9 / 13; }"), "the state is beside the name on a phone");
+    }
+
+    #[test]
     fn the_packages_pages_list_versions_files_and_their_downloads() {
         // mf-2wg: a repo's packages with newest and pins, a package's versions newest first with
         // when/by/run/commit/pin/signature, and a version's files with size, sha256 and download.
@@ -1160,6 +1180,10 @@ mod tests {
         assert!(page.contains("mfHead('Annotations', rows.length)") && page.contains("if (a.file)"), "each annotation says its test and place");
         assert!(page.contains("'#' + encodeURIComponent(a.file) + (a.line ? ':L' + a.line : '')"), "its place deep-links to the review");
         assert!(page.contains("[notes, t]") && page.contains(".filter(x => x)"), "the annotations lead the body, before the jobs");
+        // mf-4rbn: a long test name, job name or file path wraps, never scrolls the page sideways.
+        let css = include_str!("../assets/mf.css");
+        assert!(css.contains("box-shadow: inset 0 -1px var(--ma-rule); overflow-wrap: anywhere; }"), "an annotation's words wrap anywhere");
+        assert!(css.contains(".annotations .th-head > * { min-width: 0; }"), "its job and place may shrink below their longest word");
     }
 
     #[test]
@@ -1218,6 +1242,9 @@ El.prototype.html = function () {
 const byId = new Map();
 globalThis.Node = Node;
 globalThis.window = globalThis;
+// The run page's log viewer is a script of its own, run in a real browser (log_viewer_probe.js).
+// Here it is only made: a test of a run with a log would need more of it, and fails saying what.
+globalThis.MfLogView = class {};
 globalThis.addEventListener = () => {};
 globalThis.sessionStorage = { getItem: () => null, setItem: () => {} };
 globalThis.navigator = {};

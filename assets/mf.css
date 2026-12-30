@@ -37,6 +37,13 @@ a { color: var(--ma-fg); text-underline-offset: .2em; }
 #body > *, .mf-section > *, .file > *, .mf-more > * { grid-column: 1 / -1; }
 .mf-job { cursor: pointer; }
 .mf-job:hover, .mf-job.on { background: var(--ma-raised); }
+/* A run's links to elsewhere, under what it says of itself. */
+.mf-jumps { display: block; }
+#logbar { overflow-wrap: anywhere; }
+/* A job's name is read whole, so it isn't the row's one-column id (mf-4rbn); its state stays
+   beside it on a phone too. */
+.mf-job { --ma-list-name: 2 / 9; --ma-list-end: 9 / 13; }
+@media (min-width: 56rem) { .mf-job { --ma-list-name: 2 / 10; --ma-list-end: 10 / -1; --ma-list-sub: 2 / 10; } }
 
 /* A state: its word after its shape, in its role's colour. A circle passed, a triangle failed, an
    arc running, a ring waiting. */
@@ -124,7 +131,8 @@ body.review code:not(.ma-id), body.review #sub code:not(.ma-id) { font-size: 1em
 
 /* A failed run's annotations, before its jobs (mf-i1t): failed test, where, why. */
 .annotations { list-style: none; padding: 0; margin: var(--ma-h) 0 0; }
-.annotations li { padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); }
+.annotations li { padding: var(--ma-h) 0; box-shadow: inset 0 -1px var(--ma-rule); overflow-wrap: anywhere; }
+.annotations .th-head > * { min-width: 0; }
 .annotations .said { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--ma-h) 0 0; }
 #out { margin-top: var(--ma-lh); color: var(--ma-fg-2); }
 #out:empty { display: none; }
