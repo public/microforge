@@ -749,9 +749,13 @@ git config --global credential.https://home1.local:20000.helper \
   their tokens ends their sessions. Changes still take a passkey approval each time.
 - **The CI page (mf-ys9.4).** `<origin>/ui/ci` lists the repos; `/ui/ci/<repo>` its branches with
   their CI (main first, then the latest), refreshed while any runs; `/ui/ci/<repo>/<branch>` the
-  head's run, its jobs, and a log that follows a running job, with "Run CI again". A browser that
-  isn't signed in is sent to `/ui/signin` and back. `GET /api/repos/<repo>/ci/branches` is the
-  same list for a token.
+  head's run, its jobs, and a log that follows a running job, with "Run CI again". Log lines have
+  links to that run, job and line; use search to find text in the whole log, including folded steps.
+  "First failure" opens the first failed step; "Latest" returns to new output after scrolling up.
+  Lines scroll sideways by default; "Wrap lines" fits them to the log. To keep a hostile log
+  responsive, the browser drops excess styling after 16 styled runs on a line or 8,000 styled spans
+  across the view; the text is not cut. A browser that isn't signed in is sent to `/ui/signin` and
+  back. `GET /api/repos/<repo>/ci/branches` is the same list for a token.
 - **A job's or run's time is waiting and running, apart (mf-og6).** `mf ci status`, `mf status`,
   `mf queue`, `mf outcome`, the CI page and `--json` say e.g. `ran 1m11s after waiting 9m34s`,
   never one total. Waiting is the queue, room for the fetch box, the fetch box itself and room for

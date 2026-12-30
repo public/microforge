@@ -126,6 +126,11 @@ impl LogTail {
                 }
                 crate::marks::redact(&self.path, self.offset, &mut chunk, m);
             }
+            // A character split at the end waits for the rest of it, unless nothing more comes.
+            let cut = cut_character(&chunk);
+            if cut > 0 && !(cut == chunk.len() && self.ended_as().is_some()) {
+                chunk.truncate(chunk.len() - cut);
+            }
             if !chunk.is_empty() {
                 self.offset += chunk.len() as u64;
                 let text = String::from_utf8_lossy(&chunk);
@@ -151,6 +156,15 @@ impl LogTail {
     }
 }
 
+/// How many bytes at the end of `chunk` start a UTF-8 character that isn't all there yet.
+fn cut_character(chunk: &[u8]) -> usize {
+    let Some(start) = chunk.iter().rposition(|b| b & 0xC0 != 0x80) else { return 0 };
+    match std::str::from_utf8(&chunk[start..]) {
+        Err(e) if e.error_len().is_none() => chunk.len() - start,
+        _ => 0,
+    }
+}
+
 impl Read for LogTail {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.sent == self.out.len() {
@@ -167,5 +181,17 @@ impl Read for LogTail {
         buf[..n].copy_from_slice(&self.out[self.sent..self.sent + n]);
         self.sent += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_character_split_at_a_chunks_end_waits() {
+        let crab = "a🦀".as_bytes();
+        assert_eq!((2..=4).map(|n| super::cut_character(&crab[..n])).collect::<Vec<_>>(), [1, 2, 3]);
+        for whole in [&b""[..], b"a", crab, "é".as_bytes(), b"a\xff", b"\x80\x80"] {
+            assert_eq!(super::cut_character(whole), 0, "{whole:?}");
+        }
     }
 }

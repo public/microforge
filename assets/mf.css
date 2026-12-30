@@ -156,11 +156,4 @@ body.mf-approve #out, body.mf-approve #go { scroll-margin-block: var(--ma-h); }
 /* What the machine says, in its voice: a command to approve, and a run's log, which is its own dark
    place (the log element carries ma-dark). */
 pre { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); white-space: pre-wrap; overflow-wrap: anywhere; margin-top: var(--ma-lh); padding: var(--ma-lh) var(--ma-r3); background: var(--ma-raised); }
-#log { font: var(--ma-weight) var(--ma-size-small) / var(--ma-lh) var(--ma-mono); background: var(--ma-bg); color: var(--ma-fg); max-height: 70vh; overflow: auto; padding: var(--ma-lh) var(--ma-r3); }
-#log .log-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
-#log .step { margin: 0 0 var(--ma-h); }
-#log .step summary { cursor: pointer; color: var(--ma-fg-2); font-weight: var(--ma-weight-strong); }
-#log .step.pass summary { color: var(--ma-b-text); }
-#log .step.fail summary { color: var(--ma-a-text); }
-#log .step pre { margin: var(--ma-h) 0 0; padding: var(--ma-h) var(--ma-r3); background: var(--ma-raised); white-space: pre-wrap; overflow-wrap: anywhere; }
 body > button, body > p > button, #body > button { margin-top: var(--ma-lh); }

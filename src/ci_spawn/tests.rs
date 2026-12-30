@@ -1,6 +1,17 @@
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn retry_notice_starts_its_own_line_even_after_partial_or_carriage_return() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("job.log");
+        for (before, expected) in [("", ""), ("output\n", "output\n"), ("output", "output\n"), ("progress\r", "progress\r\n")] {
+            std::fs::write(&log, before).unwrap();
+            append_retry_notice(&log, "microforge: retried: box lost\n");
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("{expected}microforge: retried: box lost\n"));
+        }
+    }
+
     /// A run id no other test's box answers to. mf files a box's end under the run ids its message
     /// names, in one map for the whole test process, and each job looks for its own: two mocks
     /// naming their boxes alike let one test's box end reach another test's job (mf-j9m, run 2662).

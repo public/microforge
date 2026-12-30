@@ -1406,6 +1406,23 @@ fn append_log_best_effort(f: &mut File, text: &str) {
     }
 }
 
+/// A retry notice is a record of its own even if the interrupted box left a partial line.
+fn append_retry_notice(log: &Path, line: &str) {
+    use std::io::{Read, Seek, SeekFrom};
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(log)?;
+        if f.metadata()?.len() != 0 {
+            f.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            f.read_exact(&mut last)?;
+            if last[0] != b'\n' { f.write_all(b"\n")?; }
+        }
+        f.write_all(line.as_bytes())
+    })();
+    // Best effort: a missing retry notice must not stop the job.
+    if let Err(e) = result { eprintln!("mf ci: writing a retry notice to {}: {e}", log.display()); }
+}
+
 /// (tests only) Runs once after a payload request claimed its slot, before it is served: a test
 /// holds it to revoke the slot in the gap the claim closes.
 #[cfg(test)]
@@ -2839,10 +2856,7 @@ where
             Err(e) if is_setup_failure(&e) && !retried_setup => {
                 retried_setup = true;
                 let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
-                match std::fs::OpenOptions::new().create(true).append(true).open(log) {
-                    Ok(mut f) => append_log_best_effort(&mut f, &line),
-                    Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", log.display()),
-                }
+                append_retry_notice(log, &line);
             }
             Err(e) => return Err(e),
         }
@@ -2859,10 +2873,7 @@ where
         Some(n) => format!("microforge: retried on {n}: {why}\n"),
         None => format!("microforge: retried: {why}\n"),
     };
-    match std::fs::OpenOptions::new().append(true).open(log) {
-        Ok(mut f) => append_log_best_effort(&mut f, &line),
-        Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", log.display()),
-    }
+    append_retry_notice(log, &line);
     // The failed node too, and any node that became suspect since the first spawn.
     if let Some(n) = &node
         && !avoid.contains(n) {
@@ -3825,10 +3836,7 @@ impl Parked {
                 Err(e) if is_setup_failure(&e) && !self.retried_setup && self.second.is_none() => {
                     self.retried_setup = true;
                     let line = format!("microforge: retried: mf's own setup failed: {e:#}\n");
-                    match std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path) {
-                        Ok(mut f) => append_log_best_effort(&mut f, &line),
-                        Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", self.log_path.display()),
-                    }
+                    append_retry_notice(&self.log_path, &line);
                 }
                 Err(e) => break Err(e),
             }
@@ -3870,10 +3878,7 @@ impl Parked {
             Some(n) => format!("microforge: retried on {n}: {why}\n"),
             None => format!("microforge: retried: {why}\n"),
         };
-        match std::fs::OpenOptions::new().append(true).open(&self.log_path) {
-            Ok(mut f) => append_log_best_effort(&mut f, &line),
-            Err(e) => eprintln!("mf ci: opening {} to log a retry: {e}", self.log_path.display()),
-        }
+        append_retry_notice(&self.log_path, &line);
         // The failed node too, and any node that became suspect since the first spawn.
         for n in end.node.into_iter().chain(avoid_or_empty(&self.root, None)) {
             if !self.spec.avoid.contains(&n) {

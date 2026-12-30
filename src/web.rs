@@ -40,7 +40,10 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     }
     Some(match path {
         "mf.css" => (include_bytes!("../assets/mf.css"), CSS),
+        "log-view.css" => (include_bytes!("../assets/log-view.css"), CSS),
         "highlight.js" => (include_bytes!("../assets/highlight.js"), JS),
+        "log-parser.js" => (include_bytes!("../assets/log-parser.js"), JS),
+        "log-view.js" => (include_bytes!("../assets/log-view.js"), JS),
         "ma/ma.css" => (include_bytes!("../assets/ma/ma.css"), CSS),
         "ma/styles/fonts.css" => (include_bytes!("../assets/ma/styles/fonts.css"), CSS),
         "ma/styles/tokens.css" => (include_bytes!("../assets/ma/styles/tokens.css"), CSS),
@@ -58,7 +61,9 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 pub fn ci_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><p id="logbar" hidden></p><div id="log" class="ma-dark log" hidden></div><div id="out"></div>
+<link rel="stylesheet" href="/ui/static/log-view.css">
+<nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><p id="logbar" hidden></p><div id="logtools" hidden></div><div id="log" class="ma-dark log" hidden></div><div id="out"></div>
+<script src="/ui/static/log-parser.js"></script><script src="/ui/static/log-view.js"></script>
 <script>
 const parts = location.pathname.replace(/^\/ui\/ci\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0], branch = parts.slice(1).join('/');
@@ -140,67 +145,128 @@ async function branches() {{
   settle(body);
   if (bs.some(b => live(b.status))) setTimeout(() => branches().catch(e => say(e.message)), 5000);
 }}
-let job = null, logTimer = null, runTimer = null, ci = null, sha = '', es = null;
-const stopStream = () => {{ if (es) {{ es.close(); es = null; }} }};
-// A step folds into its summary line (mf-7n5): a passed step one line with its time, opened on
-// click; a failed one open, so its failure is on the first screen. The markers are the job's own.
-function renderLog(text) {{
-  const frag = document.createDocumentFragment(), lines = text.split('\n');
-  let plain = [];
-  const flush = () => {{ if (plain.length) {{ frag.append(el('div', plain.join('\n') + '\n', 'log-plain')); plain = []; }} }};
-  for (let i = 0; i < lines.length; i++) {{
-    const m = /^::: step (\d+): (.*)$/.exec(lines[i]);
-    if (!m) {{ plain.push(lines[i]); continue; }}
-    let end = -1, code = '', took = '';
-    for (let j = i + 1; j < lines.length; j++) {{
-      const e = /^::: step (\d+): exit (\d+) after (\d+)s$/.exec(lines[j]);
-      if (e && e[1] === m[1]) {{ end = j; code = e[2]; took = e[3]; break; }}
-    }}
-    if (end < 0) {{ plain.push(lines[i]); continue; }}
-    flush();
-    const passed = code === '0', d = el('details', null, 'step ' + (passed ? 'pass' : 'fail'));
-    if (!passed) d.open = true;
-    d.append(el('summary', 'step ' + m[1] + ': ' + m[2] + ' · ' + (passed ? 'passed' : 'failed') + ' in ' + took + 's'));
-    const body = lines.slice(i + 1, end).join('\n');
-    if (body) d.append(el('pre', body, 'step-log'));
-    frag.append(d); i = end;
+let job = null, logTimer = null, runTimer = null, ci = null, sha = '', es = null, esErrorTimer = null, logPollError = false;
+const stopStream = () => {{ clearTimeout(esErrorTimer); esErrorTimer = null; if (es) {{ es.close(); es = null; }} }};
+// The log (mf-ypd7) is log-view.js over log-parser.js: it appends what is new and leaves the rest.
+// A line's link names its run and job, so it says the same line after a newer run.
+const query = new URLSearchParams(location.search);
+let pinned = Number(query.get('run')) || null;
+if (query.get('job')) job = query.get('job');
+let linked = /^#L(\d+)$/.exec(location.hash), shown = '', first = true;
+const toolsEl = document.getElementById('logtools');
+const view = new MfLogView(logEl, toolsEl, (j, n) => {{
+  const q = new URLSearchParams({{ run: shownRun(), job: j }});
+  if (only) q.set('sha', only);
+  return location.pathname + '?' + q + '#L' + n;
+}});
+const shownRun = () => pinned || ci.run;
+view.onPin = () => {{ pinned = shownRun(); }};
+const logPath = () => '/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + shownRun();
+const jobOf = name => ((ci && ci.jobs) || []).find(x => x.job === name);
+// Whether what is shown can still grow.
+const growing = () => {{
+  if (shownRun() !== ci.run) return false;
+  const j = job && jobOf(job);
+  return live(j ? j.status : ci.status);
+}};
+// The whole log is every job's under a `===== <job>` header: each is a part of its own, so an
+// earlier job's new output moves nothing below it.
+function partsOf(text) {{
+  if (job) return [[job, text]];
+  const names = ((ci && ci.jobs) || []).map(j => j.job).sort(), found = [];
+  let from = 0;
+  for (const name of names) {{
+    const head = '===== ' + name + '\n', at = text.indexOf(head, from);
+    if (at >= 0) {{ found.push([name, at, at + head.length]); from = at + head.length; }}
   }}
-  flush();
-  logEl.replaceChildren(frag); logEl.hidden = false;
+  const parts = [['', text.slice(0, found.length ? found[0][1] : text.length)]];
+  found.forEach(([name, , start], i) => parts.push([name, text.slice(start, i + 1 < found.length ? found[i + 1][1] : text.length)]));
+  return parts.filter(([name, t]) => name || t);
+}}
+// After new lines: the end followed, and once, the linked line or the failure brought into view.
+function settleLog() {{
+  view.changed();
+  view.note(view.sections.some(s => s.raw) ? '' : growing() ? 'No output yet.' : 'No output.');
+  if (linked) {{
+    if (view.mark({{ job: job || '', n: Number(linked[1]) }})) linked = null;
+    else if (!growing()) {{ say('The log has no line ' + linked[1] + '.'); linked = null; }}
+    first = false;
+  }} else if (first && view.sections.some(s => s.raw)) {{
+    first = false;
+    if (!growing()) view.jumpToFailure();
+  }}
+}}
+function showText(text) {{
+  const going = growing();
+  for (const [name, part] of partsOf(text)) {{
+    const s = view.section(name, job ? '' : name);
+    // A character cut in two at the end waits for its other half.
+    s.set(going ? part.replace(/\ufffd+$/, '') : part);
+    const j = name && jobOf(name);
+    if (!going || (j && !live(j.status))) s.finish();
+  }}
+  settleLog();
 }}
 // A running job's log streams in (mf-huo): one EventSource while it runs, each chunk appended;
-// the whole log by polling otherwise (every job at once, a finished job, or no stream to be had).
+// by polling otherwise (the whole log, a finished job, or no stream to be had).
 async function showLog() {{
-  clearTimeout(logTimer); stopStream(); if (!ci || ci.run == null) return;
-  const sj = job ? (ci.jobs || []).find(x => x.job === job) : null;
-  if (sj && live(sj.status) && window.EventSource) {{
-    let text = '';
-    renderLog('');
-    es = new EventSource('/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + ci.run + '/stream?job=' + encodeURIComponent(job) + '&sha=' + encodeURIComponent(sha));
+  clearTimeout(logTimer);
+  if (!ci || ci.run == null) return;
+  const key = shownRun() + ' ' + (job || '');
+  if (key !== shown) {{
+    if (logPollError) {{ say(''); logPollError = false; }}
+    stopStream(); view.clear(); shown = key; first = true;
+    view.live = view.following = growing();
+    if (linked) view.following = false;
+    view.note('Loading the log…');
+  }}
+  view.live = growing();
+  logEl.hidden = toolsEl.hidden = false;
+  const sj = job && shownRun() === ci.run ? jobOf(job) : null;
+  if (es) return;
+  if (sj && live(sj.status) && window.EventSource && !view.section(job).raw) {{
+    const s = view.section(job);
+    let frame = 0;
+    es = new EventSource(logPath() + '/stream?job=' + encodeURIComponent(job) + '&sha=' + encodeURIComponent(sha));
     es.onmessage = ev => {{
-      const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
-      text += JSON.parse(ev.data);
-      if (text.length > 400000) text = '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000);
-      renderLog(text);
-      if (atEnd) logEl.scrollTop = logEl.scrollHeight;
+      clearTimeout(esErrorTimer); esErrorTimer = null;
+      s.feed(JSON.parse(ev.data), true);
+      if (!frame) frame = requestAnimationFrame(() => {{ frame = 0; settleLog(); }});
     }};
     es.addEventListener('end', () => {{ stopStream(); run().catch(e => say(e.message)); }});
     es.addEventListener('timeout', () => {{ stopStream(); pollLog(); }});
-    // EventSource reconnects by itself, resuming from the last chunk; one that never got going polls.
-    es.onerror = () => {{ if (!text) {{ stopStream(); pollLog(); }} }};
+    // Give EventSource time to resume from its last id, then fall back to snapshots if it stays
+    // disconnected. A dead connection must not silently freeze a log that already had output.
+    es.onerror = () => {{
+      if (!s.raw) {{ stopStream(); pollLog(); }}
+      else if (!esErrorTimer) esErrorTimer = setTimeout(() => {{ stopStream(); pollLog(); }}, 5000);
+    }};
     return;
   }}
   await pollLog();
 }}
 async function pollLog() {{
   clearTimeout(logTimer); if (!ci || ci.run == null) return;
-  const q = job ? '?job=' + encodeURIComponent(job) : '';
-  let text; try {{ text = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + ci.run + q, true); }} catch (e) {{ text = e.message; }}
-  const atEnd = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 20;
-  renderLog(text.length > 400000 ? '… (the start is cut: mf ci log has it all)\n' + text.slice(-400000) : text);
-  if (atEnd) logEl.scrollTop = logEl.scrollHeight;
-  const j = job ? (ci.jobs || []).find(x => x.job === job) : null;
-  if (live(j ? j.status : ci.status)) logTimer = setTimeout(pollLog, 2000);
+  const key = shown;
+  let text = null, failed = '';
+  try {{ text = await get(logPath() + (job ? '?job=' + encodeURIComponent(job) : ''), true); }} catch (e) {{ failed = e.message; }}
+  if (key !== shown) return;
+  if (text !== null) {{
+    if (logPollError) {{ say(''); logPollError = false; }}
+    showText(text);
+  }} else if (/^no log for /.test(failed) && !growing()) {{
+    say(pinned ? 'Run ' + pinned + '\'s log is no longer kept.' : failed); logPollError = true;
+  }} else if (!/^no log for /.test(failed)) {{
+    say('The log could not be read: ' + failed); logPollError = true;
+  }}
+  if (text === null && !view.sections.some(s => s.raw)) view.note(growing() ? 'No output yet.' : '');
+  if (growing()) logTimer = setTimeout(pollLog, 2000);
+}}
+// Another job, or the whole log: the newest run's again.
+function choose(name) {{
+  job = name; pinned = null; linked = null; stopStream(); say('');
+  history.replaceState(history.state, '', location.pathname + (only ? '?sha=' + encodeURIComponent(only) : ''));
+  run().catch(e => say(e.message));
 }}
 async function run() {{
   clearTimeout(runTimer);
@@ -218,7 +284,7 @@ async function run() {{
   parts.push(' · ', link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'), ' · ', link('/ui/packages/' + encodeURIComponent(repo), 'Packages'));
   sub.replaceChildren(...parts);
   const jobs = ((ci && ci.jobs) || []).map(j => ({{
-    cls: 'mf-job', on: job === j.job, click: () => {{ job = j.job; stopStream(); run(); }},
+    cls: 'mf-job', on: job === j.job, click: () => choose(j.job),
     key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
     id: j.job, name: j.summary || j.job, end: status(j.status, (j.warnings || []).length),
     sub: [el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
@@ -226,17 +292,18 @@ async function run() {{
   const t = mfSection('Jobs', jobs, {{ count: jobs.length, empty: 'No jobs.' }});
   // The whole log is a link by the log, not a list row pretending to be a job (mf-lhk).
   if (ci && ci.run != null) {{
-    const whole = link('#', 'whole log'); whole.onclick = e => {{ e.preventDefault(); job = null; stopStream(); run(); }};
+    const whole = link('#', 'whole log'); whole.onclick = e => {{ e.preventDefault(); choose(null); }};
     if (!job) whole.setAttribute('aria-current', 'page');
     logBar.hidden = false; logBar.replaceChildren(whole, el('span', job ? ' · showing ' + job : ' · every job\'s log', 'dim'));
+    if (pinned && pinned !== ci.run) logBar.append(el('span', ' of run ' + pinned + ', not the newest (' + ci.run + ')', 'dim'));
   }} else {{ logBar.hidden = true; logBar.replaceChildren(); }}
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
   // The queue starts its candidate's runs itself.
   const notes = annotationBox(ann);
   body.replaceChildren(...(only ? [notes, t] : [notes, t, el('p'), again]).filter(x => x));
-  // An open stream carries on across the run's refreshes; anything else draws the log again.
-  if (!es) await showLog();
+  // An open stream carries on across the run's refreshes; anything else adds what is new.
+  await showLog();
   if (ci && live(ci.status)) runTimer = setTimeout(() => run().catch(e => say(e.message)), 5000);
 }}
 (branch ? run() : repo ? branches() : repos()).catch(e => say(e.message));
@@ -1034,16 +1101,54 @@ mod tests {
         assert!(!page.contains("'every job', '', ''") && !page.contains("all.className = 'job'"), "no row pretending to be a job");
     }
 
+    /// mf-ypd7: a running job's log in Chromium (tests/log_viewer_probe.js): opened steps,
+    /// selection and scroll stay through new output and a dropped stream; search, line links, a
+    /// 50,000-line log and a phone's width. Runs where Chromium and Node are.
     #[test]
-    fn the_ci_log_folds_a_passed_step_and_opens_a_failed_one() {
-        // mf-7n5: a passed step is one summary line with its time, expanded on click; a failed
-        // step is open, so its failure is on the first screen.
+    fn the_ci_log_in_a_browser_keeps_what_the_reader_did() {
+        use std::process::Command;
+        let chrome = std::env::var("CHROME_PATH")
+            .ok()
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| ["chromium", "chromium-browser", "google-chrome"].iter().find(|b| Command::new(b).arg("--version").output().is_ok_and(|o| o.status.success())).map(|b| b.to_string()));
+        let Some(chrome) = chrome else {
+            eprintln!("SKIP: no Chromium here (CHROME_PATH): the CI log browser test is skipped");
+            return;
+        };
+        if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            eprintln!("SKIP: no node here: the CI log browser test is skipped");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let page = tmp.path().join("ci.html");
+        std::fs::write(&page, super::ci_page()).unwrap();
+        // Real workflow::script output, including a missing newline and a long CR progress
+        // line, exercises the exact runner-marker format the browser must recognize.
+        let workflow = "jobs:\n  test:\n    steps:\n      - run: \"printf 'downloaded 100%%'\"\n      - run: \"printf 'a-very-long-progress-message-that-remains-after-carriage-return\\\\r'\"\n      - run: \"echo done\"\n";
+        let jobs = crate::workflow::plan(&[("ci".into(), workflow.into())], "agent/x").unwrap();
+        let script = crate::workflow::script(&jobs[0]);
+        let log = Command::new("bash").args(["-c", &script]).env("MF_WORK", tmp.path()).output().unwrap();
+        assert!(log.status.success(), "workflow fixture failed");
+        let workflow_log = tmp.path().join("workflow.log");
+        std::fs::write(&workflow_log, &log.stdout).unwrap();
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = Command::new("node").arg(repo.join("tests/log_viewer_probe.js")).arg(&page).arg(repo.join("assets")).arg(chrome).arg(tmp.path().join("profile")).arg(&workflow_log).output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[test]
+    fn the_ci_page_shows_the_log_with_its_parser_and_viewer() {
+        // mf-ypd7: the two scripts are served and loaded, parser first; the log folds a passed
+        // step and opens a failed one (mf-7n5), which the browser test above tries.
         let page = super::ci_page();
-        assert!(page.contains("function renderLog(text)"), "the log is drawn from the step markers");
-        assert!(page.contains("const passed = code === '0'") && page.contains("if (!passed) d.open = true"), "passed folds, failed opens");
-        assert!(page.contains("' · ' + (passed ? 'passed' : 'failed') + ' in ' + took + 's'"), "the step line says pass or fail and its time");
-        assert!(page.contains("d.append(el('pre', body, 'step-log'))"), "the step's own lines are under it");
-        assert!(!page.contains("logEl.textContent = text"), "the log is no longer one undifferentiated block");
+        let at = |s: &str| page.find(s).unwrap_or_else(|| panic!("the page has no {s}"));
+        assert!(at("<script src=\"/ui/static/log-parser.js\">") < at("<script src=\"/ui/static/log-view.js\">"));
+        assert!(at("<script src=\"/ui/static/log-view.js\">") < at("new MfLogView("));
+        for name in ["log-parser.js", "log-view.js"] {
+            assert!(super::asset(name).is_some(), "{name} is served");
+        }
+        assert!(!page.contains("400000"), "nothing of a log is cut");
     }
 
     #[test]
