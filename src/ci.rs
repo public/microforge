@@ -2558,6 +2558,40 @@ fn payload_blob(work: &Path, rel: &str, mode: &str, oid: &str) -> Result<Vec<u8>
     git(&["cat-file", "blob", oid])
 }
 
+/// `f` as `job`'s fetch box gets it (mf-di0v): a package.json that lists the jobs installing from
+/// its lockfile (`"microforge": {"fetchJobs": ["ci/test"]}`) has that lockfile skipped for every
+/// other job, so a registry that fails can't stop a job that needs nothing from it.
+fn fetch_for_job(work: &Path, f: &ci_spawn::Fetch, job: &str) -> Result<ci_spawn::Fetch> {
+    let out = Command::new("git").arg("-C").arg(work).args(["ls-files", "-s", "-z"]).output().context("listing the checkout")?;
+    if !out.status.success() {
+        bail!("git ls-files: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let mut f = f.clone();
+    for entry in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((meta, rel)) = entry.split_once('\t') else { bail!("git ls-files -s: an entry without a path: {entry}") };
+        if rel.rsplit('/').next() != Some("package.json") || rel.split('/').any(|p| matches!(p, "target" | "node_modules")) {
+            continue;
+        }
+        let mut meta = meta.split(' ');
+        let (mode, oid) = (meta.next().unwrap_or_default(), meta.next().unwrap_or_default());
+        // One that isn't JSON declares nothing: its lockfile is fetched, and npm says what's wrong.
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload_blob(work, rel, mode, oid)?) else { continue };
+        let Some(jobs) = v.get("microforge").and_then(|m| m.get("fetchJobs")) else { continue };
+        let jobs: Vec<String> = serde_json::from_value(jobs.clone()).with_context(|| format!("{rel}: microforge.fetchJobs isn't a list of job names"))?;
+        if jobs.iter().any(|j| j == job) {
+            continue;
+        }
+        let lock = format!("{}package-lock.json", &rel[..rel.len() - "package.json".len()]);
+        // The fetch box's find reads a skip as a pattern.
+        if lock.contains(['*', '?', '[', '\\']) {
+            bail!("{rel}: microforge.fetchJobs can't be applied to a path with *, ?, [ or \\ in it");
+        }
+        f.skip.push(lock);
+    }
+    Ok(f)
+}
+
 /// The fetch box's own payload: every lockfile (but those under `skip`), every Cargo.toml, the
 /// toolchain and cargo config files beside them as `fetch_settings` writes them, and an empty stand-in for every .rs file (cargo
 /// reads a package's targets by their paths, never their contents, to fetch); and for npm
@@ -4081,7 +4115,7 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         feed.offer_to_children(&r.gateway)?;
         let name = box_name(job);
         if let (true, Some(f)) = (profile.fetch, &r.fetch)
-            && let Some(failed) = fetch_crates(r, f, feed, &work, &boxdir, profile, &name, ctx.run, log_path, &ctx.forge.root.dir)?
+            && let Some(failed) = fetch_crates(r, &fetch_for_job(&work, f, &job.id)?, feed, &work, &boxdir, profile, &name, ctx.run, log_path, &ctx.forge.root.dir)?
         {
             return Ok((failed, None));
         }
@@ -7723,6 +7757,43 @@ exit 55
         let out = tempfile::tempdir().unwrap();
         fetch_payload(w.path(), out.path(), &fetch_cfg(Path::new("/nonexistent"))).unwrap();
         assert_eq!(std::fs::read_to_string(out.path().join("src/Cargo.toml")).unwrap(), "[workspace]\n", "git's copy, not the worktree's");
+    }
+
+    #[test]
+    fn a_failing_npm_fetch_stops_only_the_jobs_the_package_names() {
+        // This repo's own package: the jobs that run the suite, and no other, fetch for it.
+        let package = include_str!("../packages/term-log/package.json");
+        let v: serde_json::Value = serde_json::from_str(package).unwrap();
+        assert_eq!(v["microforge"]["fetchJobs"], serde_json::json!(["ci/test", "ci/test2"]));
+        let ci: serde_yaml::Value = serde_yaml::from_str(include_str!("../.mf/workflows/ci.yml")).unwrap();
+        let jobs: Vec<_> = ci["jobs"].as_mapping().unwrap().keys().filter_map(|k| k.as_str()).collect();
+        assert_eq!(jobs, ["test", "test2"]);
+
+        let t = tempfile::tempdir().unwrap();
+        let w = repo_with(&[
+            ("Cargo.toml", "[package]\n"),
+            ("Cargo.lock", "# lock\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("packages/term-log/package.json", package),
+            ("packages/term-log/package-lock.json", include_str!("../packages/term-log/package-lock.json")),
+        ]);
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A registry that is down: npm gives its version, and no package.
+        for (name, body) in [("cargo", "exit 0"), ("curl", "exit 0"), ("npm", "[ \"$1\" = --version ] && { echo 11.0.0; exit 0; }\necho 'npm error registry down' >&2; exit 1")] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            Command::new("chmod").arg("+x").arg(bin.join(name)).status().unwrap();
+        }
+        for (job, passes) in [("build/build", true), ("ci/test", false), ("ci/test2", false)] {
+            let boxdir = t.path().join(job.replace('/', "-"));
+            let f = fetch_for_job(w.path(), &fetch_cfg(&t.path().join("seed")), job).unwrap();
+            fetch_payload(w.path(), &boxdir, &f).unwrap();
+            let o = Command::new("bash").arg(boxdir.join("run.sh")).env("MF_BOX", &boxdir).env("MF_FEED", "http://feed")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display())).output().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert_eq!(o.status.success(), passes, "{job}: {said}");
+            assert_eq!(said.contains("registry down"), !passes, "{job}: {said}");
+        }
     }
 
     #[test]

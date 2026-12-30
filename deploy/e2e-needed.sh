@@ -15,15 +15,15 @@ if [ -z "${MF_BASE:-}" ] || [ -z "${MF_SHA:-}" ] || ! git cat-file -e "$MF_BASE^
   exit 0
 fi
 changed=$(git diff --name-only "$MF_BASE...$MF_SHA") || { echo "end-to-end tests run: could not diff against main"; exit 0; }
-# What they exercise: the code, what is compiled into it or run by the tests (skills/, assets/,
+# What they exercise: the code, what is compiled into it or run by the tests (skills/, assets/, packages/,
 # deploy/, the backup scripts), the crate's manifests, and CI's own files. deploy/wicket/beads/ is
 # another box's files, which no test reads.
-hit=$(printf '%s\n' "$changed" | grep -v '^deploy/wicket/beads/' | grep -E '^(src/|tests/|Cargo\.(toml|lock)$|build\.rs$|skills/|assets/|deploy/|\.mf/|\.config/)' | head -5)
+hit=$(printf '%s\n' "$changed" | grep -v '^deploy/wicket/beads/' | grep -E '^(src/|tests/|Cargo\.(toml|lock)$|build\.rs$|skills/|assets/|packages/|deploy/|\.mf/|\.config/)' | head -5)
 if [ -n "$hit" ]; then
   echo "end-to-end tests run: this branch changes what they exercise:"
   printf '  %s\n' $hit
   exit 0
 fi
-echo "end-to-end tests skipped: this branch changes none of what they exercise (src/, tests/, Cargo.*, build.rs, skills/, assets/, deploy/, .mf/); changed:"
+echo "end-to-end tests skipped: this branch changes none of what they exercise (src/, tests/, Cargo.*, build.rs, skills/, assets/, packages/, deploy/, .mf/); changed:"
 printf '  %s\n' $changed
 exit 1

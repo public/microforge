@@ -1,7 +1,7 @@
-// A CI log as a terminal would leave it (mf-ypd7): lines of text with style runs, fed a chunk at
-// a time. A chunk may end anywhere, inside a line or a control sequence. The log is written by
-// whatever a branch runs, so this only ever produces strings and plain style objects: no markup,
-// no links, and no sequence can hide a line (a newline ends any sequence).
+// Terminal output as a terminal would leave it: lines of text with style runs, fed a chunk at a
+// time. A chunk may end anywhere, inside a line or a control sequence. The output may be hostile,
+// so this only ever produces strings and plain style objects: no markup, no links, and no
+// sequence can hide a line (a newline ends any sequence).
 (function (root) {
   'use strict';
   const MAX_COL = 4096; // the furthest a cursor move reaches
@@ -303,5 +303,5 @@
 
   const api = { Parser, PLAIN, rgb, css, readable, contrast };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  else root.MfLog = api;
+  else root.TermLog = api;
 })(typeof self !== 'undefined' ? self : this);

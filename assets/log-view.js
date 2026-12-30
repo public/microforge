@@ -48,7 +48,7 @@
       if (this.frame) cancelAnimationFrame(this.frame);
       this.frame = 0;
       this.raw = '';
-      this.parser = new MfLog.Parser();
+      this.parser = new TermLog.Parser();
       this.chunks = []; // {el, first, rows: [line index], drawn}
       this.steps = []; // {n, open line, exit line, code, el, body, status, touched}
       this.stepAt = new Map(); // line index of a marker -> step
@@ -640,12 +640,12 @@
     ground() {
       // Both ordinary and highlighted rows share these foreground spans. Target the lighter of
       // the two dark surfaces so text remains readable if the row becomes a search hit or link.
-      if (!this.rgb) this.rgb = MfLog.rgb(getComputedStyle(this.box).getPropertyValue('--ma-raised').trim() || '#1b1b22');
+      if (!this.rgb) this.rgb = TermLog.rgb(getComputedStyle(this.box).getPropertyValue('--ma-raised').trim() || '#1b1b22');
       return this.rgb;
     }
 
     colour(value, on) {
-      return MfLog.readable(value, on === undefined ? this.ground() : on);
+      return TermLog.readable(value, on === undefined ? this.ground() : on);
     }
 
     span(text, style) {
@@ -665,18 +665,18 @@
       }
       if (fg !== null && named(fg)) classes.push('fg-' + fg);
       const span = el('span', classes.join(' '), text);
-      if (bg !== null && !named(bg)) span.style.backgroundColor = MfLog.css(bg);
+      if (bg !== null && !named(bg)) span.style.backgroundColor = TermLog.css(bg);
       // Every foreground/background combination must remain legible, including inverse and
       // truecolour on one of the sixteen. The log's ground is always ma-dark.
       const actual = value => value === 'bg' ? '#121217' : value === 'fg' ? '#e9e6dd' : value;
-      const ground = bg === null ? this.ground() : MfLog.rgb(actual(bg));
+      const ground = bg === null ? this.ground() : TermLog.rgb(actual(bg));
       if (style.dim) {
         // Dim towards the ground, but not past the contrast floor. The two greys on dark have
         // lighter foreground than background palette entries.
         const colour = fg === 0 ? '#8b8994' : fg === 8 ? '#a5a3b0' : actual(fg === null ? 'fg' : fg);
-        const rgb = MfLog.rgb(colour).map((v, i) => Math.round(v * .75 + ground[i] * .25));
+        const rgb = TermLog.rgb(colour).map((v, i) => Math.round(v * .75 + ground[i] * .25));
         const hex = '#' + rgb.map(v => v.toString(16).padStart(2, '0')).join('');
-        span.style.color = MfLog.readable(hex, ground);
+        span.style.color = TermLog.readable(hex, ground);
       } else if (bg !== null) span.style.color = this.colour(actual(fg), ground);
       else if (fg !== null && !named(fg)) span.style.color = this.colour(fg);
       return span;
@@ -691,7 +691,7 @@
       into.replaceChildren();
       if (!line) return;
       const t = line.t, r = line.r, end = Math.min(t.length, shown);
-      let at = 0, style = MfLog.PLAIN, run = 0, spans = 0;
+      let at = 0, style = TermLog.PLAIN, run = 0, spans = 0;
       while (at < end) {
         if (this.styledSpans >= STYLE_BUDGET) { into.append(t.slice(at, end)); break; }
         let to = end;
@@ -699,9 +699,9 @@
           if (r[run] <= at) { style = r[run + 1]; run += 2; continue; }
           to = Math.min(end, r[run]);
         }
-        if (spans >= SPANS) style = MfLog.PLAIN;
+        if (spans >= SPANS) style = TermLog.PLAIN;
         const piece = t.slice(at, to);
-        if (style === MfLog.PLAIN) into.append(piece);
+        if (style === TermLog.PLAIN) into.append(piece);
         else { into.append(this.span(piece, style)); this.styledSpans++; }
         spans++;
         at = to;

@@ -42,7 +42,7 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "mf.css" => (include_bytes!("../assets/mf.css"), CSS),
         "log-view.css" => (include_bytes!("../assets/log-view.css"), CSS),
         "highlight.js" => (include_bytes!("../assets/highlight.js"), JS),
-        "log-parser.js" => (include_bytes!("../assets/log-parser.js"), JS),
+        "log-parser.js" => (include_bytes!("../packages/term-log/log-parser.js"), JS),
         "log-view.js" => (include_bytes!("../assets/log-view.js"), JS),
         "ma/ma.css" => (include_bytes!("../assets/ma/ma.css"), CSS),
         "ma/styles/fonts.css" => (include_bytes!("../assets/ma/styles/fonts.css"), CSS),

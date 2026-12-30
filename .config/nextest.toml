@@ -22,3 +22,10 @@ store-failure-output = true
 filter = "binary(deploy_scripts) & test(=the_beads_dump_and_restore_round_trip_works)"
 success-output = "immediate"
 junit.store-success-output = true
+
+# The log reader's two node tests (mf-di0v) are shown, and kept in the report, when they pass too:
+# the log says they ran, and would show a SKIP.
+[[profile.ci.overrides]]
+filter = "binary(log_viewer)"
+success-output = "immediate"
+junit.store-success-output = true

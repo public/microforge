@@ -8,3 +8,6 @@
 .beads/proxieddb/
 *.gate.lock*
 /deploy/wicket/cutover.env
+
+# A package's test dependencies
+/packages/*/node_modules/

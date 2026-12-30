@@ -28,7 +28,9 @@ function json(res, body) {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname.startsWith('/ui/static/')) {
-    const file = path.join(assets, path.normalize(url.pathname.slice('/ui/static/'.length)));
+    const name = url.pathname.slice('/ui/static/'.length);
+    // mf serves the parser from its package.
+    const file = name === 'log-parser.js' ? path.join(assets, '../packages/term-log/log-parser.js') : path.join(assets, path.normalize(name));
     const type = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'font/woff2';
     if (!fs.existsSync(file)) { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'content-type': type });

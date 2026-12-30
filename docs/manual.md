@@ -790,6 +790,11 @@ git config --global credential.https://home1.local:20000.helper \
   check. The approval page also shows the commit author, who
   pushed the branch and its co-authors. The queue also leaves out a branch whose
   every change is already on `main`, such as one whose squashed copy was merged.
+- **A lockfile only some jobs need:** a `package.json` with
+  `"microforge": {"fetchJobs": ["ci/test"]}` (`<workflow stem>/<job id>`) has its
+  `package-lock.json` fetched only for those jobs, so the others don't fail when the npm registry
+  does. Without the key, every job of a profile that fetches gets it. A job left off the list
+  has no packages from that lockfile.
 - **A git dependency of a web project (mf-zumk):** one of a public GitHub repository under
   `public/`, pinned to a commit, is fetched by the fetch box from codeload.github.com as an archive.
   Nothing of it runs there: npm's scripts are off, and each npm the fetch box starts, the one npm

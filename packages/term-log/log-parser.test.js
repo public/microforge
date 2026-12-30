@@ -1,7 +1,7 @@
-// The CI page's log parser (assets/log-parser.js, mf-ypd7). Run by tests/log_viewer.rs.
+// The parser's own cases.
 'use strict';
 const assert = require('node:assert/strict');
-const { Parser, PLAIN, rgb, readable, contrast } = require('../assets/log-parser.js');
+const { Parser, PLAIN, rgb, readable, contrast } = require('./log-parser.js');
 
 const E = '\x1b[';
 const parse = (...chunks) => {
