@@ -1911,7 +1911,10 @@ mod tests {
         // 5. Reverted: patch-id matched a main commit reverted after the branch's last push.
         let rev_base = git::resolve(&f.bare, "refs/heads/main").unwrap().unwrap();
         let reverted_branch = commit_at(&f, "agent/reverted", &rev_base, "rv.txt", "yes\n", now - 5 * 86400);
-        let main_rv = f.commit_file("main", Some("main"), "rv.txt", "yes\n");
+        // Pin the main commit before the revert. At the revived branch's timestamp the
+        // same parent, tree, message and identity would make it the very same commit.
+        main_at(&f, "rv.txt", "yes\n", "rv.txt", now - 100);
+        let main_rv = git::resolve(&f.bare, "refs/heads/main").unwrap().unwrap();
         // Revert on main by removing rv.txt, with a message naming main_rv.
         f.git(&["checkout", "-q", "main"]);
         std::fs::remove_file(f.d.path().join("w/rv.txt")).unwrap();
@@ -1920,7 +1923,7 @@ mod tests {
         let o = std::process::Command::new("git").arg("-C").arg(f.d.path().join("w")).args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", &msg]).env("GIT_AUTHOR_DATE", format!("{now} +0000")).env("GIT_COMMITTER_DATE", format!("{now} +0000")).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         f.publish("main");
-        // A branch pushed after the revert with the same content is brought again: included.
+        // A distinct branch repeating the undone change after the revert is still unchecked.
         let revived = commit_at(&f, "agent/revived", &rev_base, "rv.txt", "yes\n", now + 5);
         let _ = (base, pid_branch, reverted_branch, revived);
 
