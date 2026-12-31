@@ -1,6 +1,7 @@
 mod adapters;
 mod approvals;
 mod archive;
+mod archived_repo;
 mod audit;
 mod audit_map;
 mod backup;
@@ -990,6 +991,31 @@ enum RepoCmd {
         /// Also import this branch (repeatable).
         #[arg(long = "branch")]
         branches: Vec<String>,
+    },
+    /// Register an offline snapshot as an archived repository
+    ///
+    /// Copies every ref of a bare repository on this machine, with the objects they reach, into a
+    /// new repository that nothing may change again and only the people and agents named here may
+    /// read. Runs on the server's machine. There is no command that undoes it.
+    ///
+    /// Example: mf repo register-archive demo-2024 --root /srv/mf --from demo.git --refs demo.refs --owner person:sam --reader agent:demo-reader
+    RegisterArchive {
+        name: String,
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        /// The snapshot: a bare repository.
+        #[arg(long)]
+        from: PathBuf,
+        /// The refs it must have, all of them and no others, as `git for-each-ref
+        /// --format='%(objectname) %(refname)'` prints them.
+        #[arg(long)]
+        refs: PathBuf,
+        /// Whose it is: person:<handle>. Reads it too.
+        #[arg(long)]
+        owner: String,
+        /// Who else may read it: person:<handle> or agent:<name> (repeatable).
+        #[arg(long = "reader")]
+        readers: Vec<String>,
     },
 }
 
@@ -2273,6 +2299,11 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
         Cmd::Repo { cmd: RepoCmd::List } => client()?.repo_list()?,
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
+        Cmd::Repo { cmd: RepoCmd::RegisterArchive { name, root, from, refs, owner, readers } } => {
+            let root = default_root(root.clone())?;
+            let m = archived_repo::register(&root, &archived_repo::Register { name, from, refs, owner, readers })?;
+            println!("{name} is an archived repository: read only, for {}{}\nits refs' sha256: {}", m.owner, m.readers.iter().map(|r| format!(", {r}")).collect::<String>(), m.refs_sha256);
+        }
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
         Cmd::Outcome { target, since } => client()?.outcome(&repo()?, target.as_deref(), since.as_deref())?,
         Cmd::Audit { cmd: AuditCmd::Show { tail } } => client()?.audit_show(&repo()?, *tail)?,

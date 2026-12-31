@@ -650,7 +650,7 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
 /// Each commit on a thread of its own: a slow or failing publish holds nothing else up. A run
 /// still queued, running or pending releases its own.
 pub(crate) fn publish_held_by_ended_runs(forge: &Arc<Forge>) {
-    for name in forge.repo_list().unwrap_or_default() {
+    for name in forge.live_repos().unwrap_or_default() {
         let Ok(entries) = std::fs::read_dir(forge.root.dir.join("publish-held").join(&name)) else { continue };
         let Ok(repo) = forge.repo(&name) else { continue };
         for e in entries.flatten() {
@@ -698,7 +698,7 @@ pub(crate) fn sweep_tmp(forge: &Forge, since: chrono::DateTime<chrono::Utc>) {
 pub(crate) fn spool_lost_main_runs(forge: &Forge) -> Result<Vec<(String, String)>> {
     let c = crate::store::open(&forge.root.dir)?;
     let mut spooled = vec![];
-    for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+    for name in forge.live_repos().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let Ok(repo) = forge.repo(&name) else { continue };
         let _g = forge.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(main) = crate::git::resolve(&repo, MAIN)? else { continue };
@@ -949,7 +949,7 @@ pub(crate) fn restarts_before_a_box() -> String {
 pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<(usize, Vec<(String, String)>)> {
     let mut n = 0;
     let mut adopted = vec![];
-    for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+    for name in forge.live_repos().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         // One repo, or one run, that can't be recovered doesn't stop the others' (mf-kf7v).
         let repo = match forge.repo(&name) {
             Ok(r) => r,

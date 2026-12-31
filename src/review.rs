@@ -721,6 +721,7 @@ pub fn migrate(repo: &Path) -> Result<usize> {
     let empty = with_stdin(c, b"")?;
     let mark = raw_commit(repo, &empty, &[], &format!("review notes copied into {n} review ref(s)"), "microforge", &crate::base::now())?;
     tx.push_str(&format!("create {MIGRATED} {mark}\n"));
+    crate::archived_repo::refuse_write_at(repo)?;
     let mut c = git(repo);
     c.args(["update-ref", "--stdin"]);
     with_stdin(c, tx.as_bytes())?;

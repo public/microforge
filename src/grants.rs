@@ -294,10 +294,20 @@ fn on_repo(all: &[Grant], repo: &str, now: chrono::DateTime<chrono::Utc>) -> Opt
 /// Sets `p`'s per-request rights for a request on `repo` from its grants, or says why it may not
 /// use the repo. Without any grant or token, the principal's own flags decide as they did.
 pub fn resolve(root: &Root, p: &mut Principal, repo: &str) -> Result<(), String> {
+    // An archived repository's own marker says who reads it, not grants (mf-lmtk).
+    let archived = crate::archived_repo::resolve(root, p, repo)?;
     let who = key_of(p);
     let found = crate::store::open(&root.dir).and_then(|c| held(&c, &who));
     match found {
         Err(e) => Err(format!("reading grants: {e:#}")),
+        // Its access to mf was removed: from archives too.
+        Ok(Held::Revoked) => Err(format!("{who} has no grant on the repo {repo:?}")),
+        Ok(_) if archived => {
+            p.repos = None;
+            p.read_repos = None;
+            set_role(p, GrantRole::Read, None);
+            Ok(())
+        }
         Ok(Held::Legacy) => {
             if !p.may_use(repo) {
                 if !p.may_read(repo) {
@@ -307,7 +317,6 @@ pub fn resolve(root: &Root, p: &mut Principal, repo: &str) -> Result<(), String>
             }
             Ok(())
         }
-        Ok(Held::Revoked) => Err(format!("{who} has no grant on the repo {repo:?}")),
         Ok(Held::Grants(all)) => {
             let Some((granted, gpush)) = on_repo(&all, repo, chrono::Utc::now()) else { return Err(format!("{who} has no grant on the repo {repo:?}")) };
             // A token only narrows its principal's grants: its own flags cap the role, so a repo

@@ -203,6 +203,7 @@ fn queue(forge: &Forge, db: &rusqlite::Connection, repo: &Path, p: &Pending) -> 
         return Ok(());
     }
     let job = crate::hooks::Job { repo: p.repo.clone(), git_ref: p.git_ref.clone(), sha: p.sha.clone(), pushed_by: p.pushed_by.clone(), on_behalf_of: p.on_behalf_of.clone(), scheduled: vec![], candidate: None };
+    crate::archived_repo::refuse_write(&forge.root.dir, &p.repo).map_err(|e| anyhow::anyhow!("{e}"))?;
     if crate::store::spool_add_missing(db, &job)? {
         crate::base::mark_queue_dirty(&forge.root.dir, &p.repo);
         eprintln!("mf: {}: queued CI for {} at {short}, which its push could not", p.repo, p.git_ref);

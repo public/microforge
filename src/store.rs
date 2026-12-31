@@ -385,6 +385,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     import_users_toml(&c, root)?;
     // Grants (mf-hz1.2): tokens' flags become grants, once.
     retry_busy(|| crate::grants::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
+    // The repositories kept for reading only (mf-lmtk).
+    retry_busy(|| crate::archived_repo::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     crate::grants::migrate(&c).with_context(|| format!("migrating tokens to grants in {}", path.display()))?;
     // People (mf-spl.7.3): each token's person a people row, and the records' other names reserved.
     retry_busy(|| crate::people::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;

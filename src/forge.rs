@@ -453,7 +453,7 @@ fn fill_against(repo: &std::path::Path, main: &str, shas: &[String], threads: us
 
 /// One pass of the merge-queue view warmer over every repo.
 fn warm_merge_views(forge: &Forge) {
-    let names = match forge.repo_list() {
+    let names = match forge.live_repos() {
         Ok(names) => names,
         Err(e) => {
             eprintln!("mf queue: listing repos to warm: {e:#}");
@@ -469,7 +469,7 @@ fn warm_merge_views(forge: &Forge) {
 
 /// One pass of the whole-board warmer over every repo.
 fn warm_boards(forge: &Forge) {
-    let names = match forge.repo_list() {
+    let names = match forge.live_repos() {
         Ok(names) => names,
         Err(e) => {
             eprintln!("mf queue: listing repos to warm: {e:#}");
@@ -602,6 +602,18 @@ impl Forge {
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {
         crate::base::repo(&self.root, name)
+    }
+
+    /// A repo to write to, or act on: `repo`, unless it is archived (mf-lmtk).
+    pub(crate) fn repo_to_write(&self, name: &str) -> Result<PathBuf> {
+        crate::archived_repo::refuse_write(&self.root.dir, name)?;
+        self.repo(name)
+    }
+
+    /// `repo_list` without the archived repositories (mf-lmtk): what background work and the queue
+    /// go through.
+    pub fn live_repos(&self) -> Result<Vec<String>> {
+        Ok(crate::archived_repo::leave_out(&self.root.dir, self.repo_list()?))
     }
 
     pub fn repo_list(&self) -> Result<Vec<String>> {
@@ -1532,7 +1544,7 @@ impl Forge {
         .filter(|a| merge_ask_repo(a["action"].as_str().unwrap_or("")).is_none_or(|r| crate::grants::may_read(&self.root, p, r)))
         .collect();
         let mut mains = vec![];
-        for name in self.repo_list()?.into_iter().filter(|r| crate::grants::may_read(&self.root, p, r)) {
+        for name in self.live_repos()?.into_iter().filter(|r| crate::grants::may_read(&self.root, p, r)) {
             let repo = self.repo(&name)?;
             let Some(sha) = git::resolve(&repo, MAIN)? else { continue };
             let ci = self.ci_note(&repo, &sha)?.filter(|n| n.sha == sha);
@@ -1620,7 +1632,7 @@ impl Forge {
                 self.repo(r)?;
                 vec![r.to_string()]
             }
-            None => self.repo_list()?,
+            None => self.live_repos()?,
         };
         let mut items = vec![];
         for name in repos {
@@ -1762,7 +1774,7 @@ impl Forge {
                 self.repo(r)?;
                 vec![r.to_string()]
             }
-            None => self.repo_list()?,
+            None => self.live_repos()?,
         };
         let mut items = vec![];
         for name in repos {
@@ -1940,7 +1952,7 @@ impl Forge {
                 vec![r.to_string()]
             }
             // A directory listing, not git or the database: just enough to find a repo not built yet.
-            None => self.repo_list()?,
+            None => self.live_repos()?,
         };
         let mut out = vec![];
         for name in repos {
@@ -1983,7 +1995,7 @@ impl Forge {
                 self.repo(r)?;
                 vec![r.to_string()]
             }
-            None => self.repo_list()?,
+            None => self.live_repos()?,
         };
         let mut items = vec![];
         let spooled = self.spooled()?;
@@ -3362,7 +3374,7 @@ fn import_transports(root: &crate::config::Root) -> anyhow::Result<Vec<String>> 
 /// the notes and creating the refs). Logged; a repo that fails is tried again on the next start.
 pub fn migrate_all(forge: &Forge) {
     let _g = forge.write.lock().unwrap();
-    for name in forge.repo_list().unwrap_or_default() {
+    for name in forge.live_repos().unwrap_or_default() {
         let Ok(repo) = forge.repo(&name) else { continue };
         match crate::review::migrate(&repo) {
             Ok(0) => {}
@@ -3520,6 +3532,7 @@ impl Forge {
         if file == "version.json" {
             return Err(Error::BadRequest("version.json is microforge's own".into()));
         }
+        self.repo_to_write(repo)?;
         self.check_package(repo, Some(package), Some(version))?;
         let mut tmp = self.packages.stage(repo)?;
         let mut hash = Sha256::new();
@@ -3664,6 +3677,7 @@ impl Forge {
     /// Delete a whole version (an upload cut short, a wrong build). A pinned one stays until
     /// it's unpinned.
     pub fn package_delete(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.repo_to_write(repo)?;
         self.check_package(repo, Some(package), Some(version))?;
         if let Some(pin) = self.pin_of(repo, package, version)? {
             return Err(Error::Refused(serde_json::json!({
@@ -3709,6 +3723,7 @@ impl Forge {
 
     /// Keep a version from retention, e.g. the build an installation runs (mf-gah.7).
     pub fn package_pin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.repo_to_write(repo)?;
         self.package_version(repo, package, version)?;
         let pin = crate::store::Pin { repo: repo.into(), package: package.into(), version: version.into(), by: p.actor(), at: now() };
         let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
@@ -3718,6 +3733,7 @@ impl Forge {
     }
 
     pub fn package_unpin(&self, p: &Principal, repo: &str, package: &str, version: &str) -> Result<serde_json::Value> {
+        self.repo_to_write(repo)?;
         self.check_package(repo, Some(package), Some(version))?;
         let c = crate::store::open(&self.root.dir).map_err(Error::Internal)?;
         if !crate::store::unpin(&c, repo, package, version).map_err(Error::Internal)? {

@@ -1929,7 +1929,7 @@ pub fn fire_schedules(forge: &Forge, t: chrono::DateTime<chrono::Utc>) -> Result
     let minute = t.format("%Y-%m-%dT%H:%MZ").to_string();
     let c = crate::store::open(&forge.root.dir)?;
     let mut queued = 0;
-    for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
+    for name in forge.live_repos().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         let Ok(repo) = forge.repo(&name) else { continue };
         let Some(main) = git::resolve(&repo, MAIN)? else { continue };
         let Ok(files) = workflow_files(&repo, &main) else { continue };

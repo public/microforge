@@ -104,6 +104,7 @@ pub fn tag_ref(name: &str) -> Result<String> {
 /// Make an annotated tag `name` on `sha`, its tagger microforge. Fails if
 /// the tag exists: tags never move.
 pub fn tag_create(repo: &Path, name: &str, sha: &str, message: &str) -> Result<()> {
+    crate::archived_repo::refuse_write_at(repo)?;
     let mut child = git(repo)
         .args(["tag", "-a", "-F", "-", "--", name, sha])
         .stdin(Stdio::piped())
@@ -228,6 +229,7 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool
 /// goes to git as the empty string, which means "must not exist" in a SHA-1 and a SHA-256 repo
 /// alike (a SHA-256 repo refuses 40 zeros as an id).
 pub fn update_ref(repo: &Path, full_ref: &str, new: &str, old: &str, msg: &str) -> Result<()> {
+    crate::archived_repo::refuse_write_at(repo)?;
     let old = if is_null(old) { "" } else { old };
     let attempt = || {
         let mut c = git(repo);
@@ -366,6 +368,7 @@ pub fn refs(repo: &Path) -> Result<Vec<(String, String)>> {
 
 /// Set a ref without checking its old value (the merge queue's private candidate refs).
 pub fn set_ref(repo: &Path, full_ref: &str, new: &str, msg: &str) -> Result<()> {
+    crate::archived_repo::refuse_write_at(repo)?;
     let mut c = git(repo);
     c.args(["update-ref", "-m", msg, full_ref, new]);
     run(c).map(|_| ())
@@ -373,6 +376,7 @@ pub fn set_ref(repo: &Path, full_ref: &str, new: &str, msg: &str) -> Result<()> 
 
 /// Delete a ref without checking its old value.
 pub fn delete_ref(repo: &Path, full_ref: &str, msg: &str) -> Result<()> {
+    crate::archived_repo::refuse_write_at(repo)?;
     let mut c = git(repo);
     c.args(["update-ref", "-m", msg, "-d", full_ref]);
     run(c).map(|_| ())
@@ -380,6 +384,7 @@ pub fn delete_ref(repo: &Path, full_ref: &str, msg: &str) -> Result<()> {
 
 /// Delete a ref only if it still has `old`.
 pub fn delete_ref_if(repo: &Path, full_ref: &str, old: &str, msg: &str) -> Result<()> {
+    crate::archived_repo::refuse_write_at(repo)?;
     let mut c = git(repo);
     c.args(["update-ref", "-m", msg, "-d", full_ref, old]);
     run(c).map(|_| ())
@@ -483,6 +488,7 @@ pub const PRIVATE_NOTES_GLOB: &str = "refs/notes/mf-tmp/*";
 /// only if it is still at that tip; otherwise `f` runs again on the newer note. Returns the
 /// body written, or None if `f` left it.
 pub fn note_update(repo: &Path, notes_ref: &str, sha: &str, mut f: impl FnMut(Option<String>) -> Option<String>) -> Result<Option<String>> {
+    crate::archived_repo::refuse_write_at(repo)?;
     // A private ref for this write, removed on every way out, including a panic in `f` (a
     // ref must never outlive its write: 2026-12-11, a stray refs/notes/mf-tmp ref under load).
     let tmp = TempRef::new(repo, format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())));
@@ -534,6 +540,7 @@ pub(crate) fn note_update_guarded(
     repo: &Path, notes_ref: &str, sha: &str, guards: &[(&str, Option<&str>)],
     mut f: impl FnMut(Option<String>) -> Option<String>,
 ) -> Result<GuardedNote> {
+    crate::archived_repo::refuse_write_at(repo)?;
     note_guard_validate(notes_ref, sha, guards)?;
     let zero = "0".repeat(sha.len());
     let tmp = TempRef::new(repo, format!("refs/notes/mf-tmp/{}-{}", std::process::id(), hex::encode(rand::random::<[u8; 6]>())));
@@ -569,6 +576,7 @@ pub(crate) fn note_update_guarded(
 /// competing ref move returns false; an unrelated Git error is returned to the caller.
 #[allow(dead_code)] // Used by the disabled automatic-review publication path.
 pub(crate) fn update_ref_guarded(repo: &Path, target: &str, old: &str, new: &str, guards: &[(&str, Option<&str>)]) -> Result<bool> {
+    crate::archived_repo::refuse_write_at(repo)?;
     let valid_oid = |oid: &str| oid.len() == old.len() && matches!(oid.len(), 40 | 64)
         && oid.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
     if !target.starts_with("refs/") || !ref_format_ok(target) || !valid_oid(old) || !valid_oid(new) { bail!("invalid guarded ref update"); }
@@ -747,6 +755,7 @@ pub fn transport_of(from: &str) -> Option<&'static str> {
 /// Fetch refspecs from `from` into `repo` over one of `allowed` transports only (never ext::,
 /// which runs commands). Runs no hooks.
 pub fn fetch_refs(repo: &Path, from: &str, refspecs: &[String], allowed: &[String]) -> Result<()> {
+    crate::archived_repo::refuse_write_at(repo)?;
     if from.starts_with('-') {
         bail!("invalid source {from:?}");
     }

@@ -195,7 +195,7 @@ pub fn spawn(forge: Arc<Forge>) {
 /// keep them available here.
 fn poll_all(forge: &Forge, state: &mut HashMap<String, HashMap<String, Seen>>, baselined: &mut HashSet<String>) -> anyhow::Result<usize> {
     let db = crate::store::open(&forge.root.dir)?;
-    let repos = forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let repos = forge.live_repos().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let mut written = 0;
     for name in repos {
         let rows = match forge.queue_known(Some(&name)) {

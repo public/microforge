@@ -82,9 +82,7 @@ pub fn run_once(root: &Root, c: &MaintenanceConfig) -> Result<String> {
     let mf = crate::config::Principal { user: "mf".into(), role: crate::config::Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     let mut done = vec![];
     let mut failed = vec![];
-    let rd = std::fs::read_dir(root.repos_dir()).with_context(|| format!("reading {}", root.repos_dir().display()))?;
-    let mut repos: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "git") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
-    repos.sort();
+    let repos = crate::archived_repo::live_paths(root)?;
     for r in repos {
         let name = r.file_stem().unwrap().to_string_lossy().to_string();
         // gc.log makes every later auto gc stop and repeat its warning until it's gone: cleared

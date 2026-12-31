@@ -1649,7 +1649,7 @@ impl Lfs {
 /// minus mf's private temporary notes refs), one rev-list of their objects, one batch-check for
 /// sizes, then only the tiny blobs are read and parsed as pointers. A failed walk is an error,
 /// never "nothing in use": the caller must not delete anything.
-fn pointers(repo: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
+pub(crate) fn pointers(repo: &Path) -> anyhow::Result<BTreeMap<String, u64>> {
     let exclude = format!("--exclude={}", crate::git::PRIVATE_NOTES_GLOB);
     let out = std::process::Command::new("git").arg("--git-dir").arg(repo).args(["rev-list", "--objects", &exclude, "--all"]).output().with_context(|| format!("listing the refs of {}", repo.display()))?;
     if !out.status.success() {

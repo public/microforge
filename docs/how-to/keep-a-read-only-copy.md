@@ -1,0 +1,71 @@
+# Keep a repository as a read-only archive
+
+An archived repository is a complete copy of another one, with every branch, tag, note and review it
+had, that nobody can change. Use it to keep an old history readable, for example before you replace
+that history with a new one. This is not the same as [archiving a branch](archive-branches.md).
+
+You register one with a command on the server's machine. **No command undoes it**, or changes who
+may read it.
+
+## What an archived repository does
+
+- Nobody can write to it, the owner included: no pushes, merges, reviews, tags, packages, LFS
+  uploads or grants.
+- mf leaves it alone: no schedules, CI, merge queue, mirrors, branch archiving or `git gc`.
+- Only its owner and the readers you name when you register it can read it. Other grants, `*`
+  included, don't open it, and the grants commands don't change it.
+- The readers can clone it, and open its branches and reviews.
+- It is in every backup, and a restore brings it back read only for the same readers.
+
+Only what is in git is kept. CI logs, packages, grants and queue state of the original are not
+copied. A repository that uses Git LFS is refused.
+
+## Register one
+
+You need a shell on the server's machine, as the user mf runs as.
+
+1. Stop all writes to the original, so that its refs don't change while you copy it.
+2. Make a bare snapshot and the list of its refs:
+
+   ```sh
+   git clone --mirror <url of the original> demo.git
+   git --git-dir=demo.git for-each-ref --format='%(objectname) %(refname)' > demo.refs
+   ```
+
+   Compare the list with the original. The command below accepts exactly these refs, no more and no
+   fewer.
+3. If the list has refs under `refs/notes/mf-tmp/`, remove them from the snapshot and make the list
+   again. They are mf's scratch refs, which no backup keeps:
+
+   ```sh
+   git --git-dir=demo.git for-each-ref --format='delete %(refname)' refs/notes/mf-tmp/ |
+     git --git-dir=demo.git update-ref --stdin
+   ```
+4. Register it under a new name:
+
+   ```sh
+   mf repo register-archive demo-2024 --root <data root> --from demo.git --refs demo.refs \
+     --owner person:alex --reader agent:demo-reader
+   ```
+
+mf copies the snapshot, checks every ref, all objects and `HEAD` (which must be `main`), and only
+then gives the copy its name. If a check fails, nothing is registered.
+
+A reader is a person (`person:<handle>`) or an agent (`agent:<name>`). An agent is known by the name
+in its token, so everyone who uses that token can read the archive. The token must also reach the
+repository: one limited to other repositories does not.
+
+## Before you go back to an older mf
+
+An mf from before this feature doesn't know archived repositories. It would treat one as an ordinary
+repository: readable by the ordinary grants, open to pushes, and with its schedules running. So
+register one only when you no longer expect to go back to such a version. If you must go back, first
+stop mf and move `<data root>/repos/<name>.git` out of the data root. Move it back once the newer
+version runs again.
+
+## If mf.db is lost or older than the archive
+
+The archive is marked in two places: in `mf.db`, and in the file `mf-archived.json` in the
+repository's directory. If the two differ, or only the file is there, nobody can write and only the
+owner can read. If a marker can't be read, mf refuses both reading and writing. In either case,
+restore an `mf.db` from a backup made after you registered the archive.

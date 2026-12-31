@@ -98,7 +98,7 @@ fn count_of(forge: &Forge, repo: &str) -> Result<usize> {
 }
 
 fn repos(forge: &Forge) -> Result<Vec<String>> {
-    forge.repo_list().map_err(|_| anyhow::anyhow!("listing repos for reviewers"))
+    forge.live_repos().map_err(|_| anyhow::anyhow!("listing repos for reviewers"))
 }
 
 /// Whether any repo's main asks for reviewers. One whose config cannot be read does not.

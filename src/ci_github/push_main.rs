@@ -234,7 +234,7 @@ pub fn spawn(root: Root) {
                 let Ok(rd) = std::fs::read_dir(root.repos_dir()) else { return };
                 let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".git").map(String::from)).collect();
                 names.sort();
-                for repo in names {
+                for repo in crate::archived_repo::leave_out(&root.dir, names) {
                     let push = |dir: &Path, s: &Allowed, sha: &str| match crate::ci_settings::Settings::load(&root) {
                         Ok(cs) => match &cs.sandbox {
                             crate::ci_settings::Sandbox::Spawn(r) => push_in_box(r, &root.work_dir(), dir, s, sha),

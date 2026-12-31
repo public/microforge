@@ -43,9 +43,7 @@ impl OrphansConfig {
 /// Posts the report on every repo now: what it did, for the log and `mf orphans`.
 pub fn run_once(root: &Root) -> Result<String> {
     let c = crate::store::open(&root.dir)?;
-    let rd = std::fs::read_dir(root.repos_dir()).with_context(|| format!("reading {}", root.repos_dir().display()))?;
-    let mut repos: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "git") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
-    repos.sort();
+    let repos = crate::archived_repo::live_paths(root)?;
     let mut reported = vec![];
     let mut failed = vec![];
     for r in repos {

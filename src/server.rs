@@ -307,6 +307,15 @@ fn handle(forge: &Forge, mut req: Request) {
         return;
     }
 
+    // An archived repository takes nothing but reads, whoever asks and whatever the route (mf-lmtk).
+    if let Some(r) = repo_in_path(&path)
+        && !plain_read(req.method(), &path, &query)
+        && let Err(e) = crate::archived_repo::refuse_write(&forge.root.dir, &r)
+    {
+        let _ = req.respond(error_resp(e));
+        return;
+    }
+
     // Who is calling, as wicket's egress says (mf-dlf.7): attribution for the push and review events
     // this request makes, never authorization. A missing or bad header changes nothing.
     let _caller = crate::caller::serving(crate::caller::from_header(&forge.root, req.header("Wicket-Caller"), req.method().as_str(), &path));
@@ -314,11 +323,6 @@ fn handle(forge: &Forge, mut req: Request) {
     // A read-only token reads: GET and HEAD, and git's fetch (a POST to git-upload-pack), and
     // nothing that writes.
     if principal.read_only {
-        let fetch = *req.method() == Method::Post && path.starts_with("/git/") && path.ends_with("/git-upload-pack");
-        // LFS's batch API is a POST, and a read token downloads its objects through it; the batch
-        // itself refuses the token's uploads (mf-1l2.1).
-        let lfs = *req.method() == Method::Post && path.starts_with("/git/") && path.ends_with("/info/lfs/objects/batch");
-        let get = matches!(req.method(), Method::Get | Method::Head) && !path.ends_with("/git-receive-pack") && !query.contains("service=git-receive-pack");
         // A signed-in page may rerun CI (mf-ys9.4): it changes no code. The header is one a
         // cross-site form can't send, and the cookie is SameSite=Strict besides.
         let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -326,7 +330,7 @@ fn handle(forge: &Forge, mut req: Request) {
         // A signed-in owner opens a review thread from the review page (mf-mn8): a note, never a
         // verdict or a merge, and only with the page's own header.
         let thread = via_session && *req.method() == Method::Post && matches!(segs.as_slice(), ["api", "repos", _, "review", "threads"]) && req.header("X-MF-Page") == Some("1");
-        let reads = fetch || get || rerun || thread || lfs;
+        let reads = plain_read(req.method(), &path, &query) || rerun || thread;
         if !reads {
             let why = format!("this token is read-only: {} {path} writes", req.method());
             let _ = req.respond(error_resp(Error::Forbidden(why)));
@@ -776,6 +780,17 @@ fn lfs_object_path(path: &str) -> bool {
     matches!(segs.as_slice(), ["git", repo, "info", "lfs", "objects", oid] if repo.ends_with(".git") && crate::lfs::valid_oid(oid))
 }
 
+/// Whether a request only reads: a GET or HEAD that isn't a push's, git's fetch, or LFS's batch, a
+/// POST through which a read token downloads its objects (the batch itself refuses the token's
+/// uploads, mf-1l2.1).
+fn plain_read(method: &Method, path: &str, query: &str) -> bool {
+    match method {
+        Method::Get | Method::Head => !path.ends_with("/git-receive-pack") && !query.contains("service=git-receive-pack"),
+        Method::Post => path.starts_with("/git/") && (path.ends_with("/git-upload-pack") || path.ends_with("/info/lfs/objects/batch")),
+        _ => false,
+    }
+}
+
 /// The repo a request is about, from its path: `/git/<repo>.git/...` or
 /// `/api/repos/<repo>/...` (not `/api/repos` itself, or `/api/repos/import`).
 fn repo_in_path(path: &str) -> Option<String> {
@@ -917,7 +932,7 @@ fn drain_why(body: &Value) -> Result<Option<&str>, Error> {
 fn audit_drain(forge: &Forge, p: &Principal, draining: bool, lease: Option<u64>) {
     let pz = crate::ci_drain::paused();
     let details = json!({ "drain": draining, "by": p.actor(), "for": lease, "except": pz.as_ref().map(|z| z.through.iter().map(|(r, s)| format!("{r}@{s}")).collect::<Vec<_>>()), "said": pz.as_ref().map(|z| z.said.clone()) });
-    for name in forge.repo_list().unwrap_or_default() {
+    for name in forge.live_repos().unwrap_or_default() {
         if let Ok(repo) = forge.repo(&name) {
             forge.audit(&repo, p, "ci_drain", details.clone());
         }

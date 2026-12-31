@@ -187,6 +187,7 @@ mf is young. Commands, config and stored data will still change. Missing:
 - [Tutorial: two agents and a reviewer](docs/tutorial.md)
 - [Turn on web pages, enrol a passkey, protect a path](docs/how-to/web-pages.md)
 - [Archive and restore branches](docs/how-to/archive-branches.md)
+- [Keep a repository as a read-only archive](docs/how-to/keep-a-read-only-copy.md)
 - [Git LFS](docs/how-to/git-lfs.md): big files, for authors, CI and whoever runs the store.
 - [Back up and restore](docs/how-to/back-up-and-restore.md), and [repo upkeep](docs/how-to/repo-upkeep.md).
 - [The manual](docs/manual.md): all commands, and running mf in wicket.

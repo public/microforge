@@ -454,6 +454,8 @@ fn push_entry(root: &Root, e: &MirrorEntry) -> Result<(Vec<String>, String)> {
     if !repo.is_dir() {
         bail!("no repo {} on this server", e.repo);
     }
+    // An archived repository goes nowhere (mf-lmtk).
+    crate::archived_repo::refuse_write(&root.dir, &e.repo).map_err(|e| anyhow::anyhow!("{e}"))?;
     let all: Vec<String> = crate::git::refs(&repo)?.into_iter().map(|(r, _)| r).collect();
     let selected = select_refs(&e.refs, &all)?;
     let secret = match &e.credential_file {

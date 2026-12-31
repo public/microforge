@@ -294,6 +294,7 @@ pub struct Job {
 /// Queue a CI job: a row in the server's database (mf-chb.1), so every process on the host
 /// (this hook, mf serve, the shell's mf) queues and claims through one transaction.
 pub fn spool_job(root: &Path, job: &Job) -> Result<()> {
+    crate::archived_repo::refuse_write(root, &job.repo).map_err(|e| anyhow::anyhow!("{e}"))?;
     let c = crate::store::open(root)?;
     crate::store::spool_add(&c, job)?;
     // A queue row's CI state is part of the page's copy (mf-g5o): rebuild it soon.

@@ -1529,6 +1529,11 @@ fn serve_git(git: Option<&GitReads>, repo: &str, rest: &str, query: &str, req: c
     if !git.repos_dir.join(repo).is_dir() {
         return refuse(req, 404, "no such repo");
     }
+    // An archived repository is only its readers' (mf-lmtk), whatever the config lists.
+    if let Err(e) = crate::archived_repo::refuse_write_at(&git.repos_dir.join(repo)) {
+        eprintln!("mf ci: a job's fetch of {name}: {e:#}");
+        return refuse(req, 403, &format!("this job may not fetch {name}"));
+    }
     http_backend(&git.repos_dir, repo, rest, query, &[("http.receivepack", "false")], None, req);
 }
 

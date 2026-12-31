@@ -1355,7 +1355,7 @@ impl BatchLike for BackfillCommit {
 pub fn spawn_backfill(forge: std::sync::Arc<Forge>) {
     let _ = SERVER_STARTED.set(Utc::now());
     std::thread::spawn(move || {
-        let repos = match forge.repo_list() {
+        let repos = match forge.live_repos() {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("mf ci: CI history backfill: listing repos: {e:?}");
@@ -1370,7 +1370,7 @@ pub fn spawn_backfill(forge: std::sync::Arc<Forge>) {
         }
         loop {
             std::thread::sleep(std::time::Duration::from_secs(RESYNC_EVERY_S));
-            let names = match forge.repo_list() {
+            let names = match forge.live_repos() {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("mf ci: CI evidence resync: listing repos: {e:?}");

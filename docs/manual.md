@@ -5,7 +5,8 @@ HTTP, gates `main`, and runs CI. What it is and a first try are in the
 [README](../README.md), its design in [DESIGN.md](../DESIGN.md). A guided first run with two
 agents, a reviewer and the merge queue is in the [tutorial](tutorial.md); turning on web pages,
 passkeys and protecting a path is in [Web pages and passkeys](how-to/web-pages.md). Archiving old branches and
-getting them back is in [Archive and restore branches](how-to/archive-branches.md). Big files are in
+getting them back is in [Archive and restore branches](how-to/archive-branches.md). Keeping a whole repository that nobody can change is in
+[Keep a repository as a read-only archive](how-to/keep-a-read-only-copy.md). Big files are in
 [Git LFS](how-to/git-lfs.md). Backups are in [Back up and restore](how-to/back-up-and-restore.md), and
 git gc in [Repo upkeep](how-to/repo-upkeep.md). How the queue batches and drops branches is in
 [The merge queue](explanation/merge-queue.md), with its commands and settings in

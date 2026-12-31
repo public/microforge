@@ -95,6 +95,7 @@ pub fn run_pre_receive() -> i32 {
         let root = std::env::var("MF_ROOT").map_err(|_| "MF_ROOT not set".to_string())?;
         let here = std::env::current_dir().map_err(|e| e.to_string())?.canonicalize().map_err(|e| e.to_string())?;
         let repo = repo_name().map_err(|e| format!("{e:#}"))?;
+        crate::archived_repo::refuse_write(Path::new(&root), &repo).map_err(|e| e.to_string())?;
         crate::push_guard::check(&crate::hooks::hook_root(&root, std::env::var_os("MF_CONFIG")), &here, &repo, &updates)
     })();
     match checked {

@@ -355,9 +355,7 @@ fn recorded_merges(repo: &Path) -> BTreeMap<String, BTreeSet<String>> {
 pub fn archive_recorded(root: &Root) -> Result<Vec<(String, String, String)>> {
     let mut out = vec![];
     let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-    let rd = std::fs::read_dir(root.repos_dir()).with_context(|| format!("reading {}", root.repos_dir().display()))?;
-    let mut repos: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "git") && !p.file_name().unwrap().to_string_lossy().starts_with('.')).collect();
-    repos.sort();
+    let repos = crate::archived_repo::live_paths(root)?;
     for repo in repos {
         let name = repo.file_stem().unwrap().to_string_lossy().to_string();
         let recorded = recorded_merges(&repo);
