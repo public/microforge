@@ -203,6 +203,28 @@ pub(super) fn plain_tar(tar: &Path) -> bool {
     said == Some(sum)
 }
 
+/// Carry the completed source run's report and validated output into the new run's own files.
+/// The verdict still stands if old evidence is missing, just as it does when GitHub omits it.
+pub(super) fn reuse_evidence(a: &super::Ask, earlier: u64, log: &Path) {
+    if earlier == a.run {
+        return;
+    }
+    let Some(logs) = log.parent() else { return };
+    let from = crate::ci::log_file(logs, earlier, Some(&a.job.id));
+    let carry_log = || -> Result<()> {
+        let mut old = File::open(&from)?.take(super::LOG_MAX as u64);
+        std::io::copy(&mut old, &mut crate::ci_worker::open_log_to_append(log)?)?;
+        Ok(())
+    };
+    if let Err(e) = carry_log() {
+        super::say(log, &format!("microforge: could not carry forward GitHub's report: {e:#}\n"));
+    }
+    let held = crate::ci::out_dir(&from);
+    if held.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        crate::ci::log_out(log, crate::ci::collect_out(&held, &crate::ci::out_dir(log)));
+    }
+}
+
 /// mf's side: what came of the box's tar, into the run's `.out` as a home box's goes, and said in
 /// the job's log. `tar`: where the feed put it; `said`: the box's result of it.
 pub(super) fn keep(log: &Path, tar: &Path, said: Option<OutSaid>) {

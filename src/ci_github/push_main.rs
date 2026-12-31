@@ -160,7 +160,7 @@ pub fn write_request(repo: &Path, s: &Allowed, sha: &str, dir: &Path) -> Result<
     std::fs::create_dir_all(dir)?;
     let bundle = "main.bundle";
     write_bundle(repo, sha, &dir.join(bundle)).context("writing main's bundle")?;
-    let req = BoxRequest { repo: s.repo.clone(), branch: "main".into(), commit: sha.into(), bundle: bundle.into(), timeout_s: PUSH_TIME.as_secs(), sweep_prefix: None, live: vec![], delete: vec![], main: true };
+    let req = BoxRequest { repo: s.repo.clone(), branch: "main".into(), commit: sha.into(), bundle: bundle.into(), timeout_s: PUSH_TIME.as_secs(), sweep_prefix: None, live: vec![], delete: vec![], main: true, pickup: false, known_run: None };
     req.check()?;
     std::fs::write(dir.join("req.json"), format!("{:#}\n", serde_json::to_value(&req)?))?;
     Ok(req)

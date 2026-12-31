@@ -225,6 +225,7 @@ impl T {
             main: Some(&self.main),
             run: 5,
             attempt: 1,
+            lineage: None,
             scheduled: false,
             job: &self.job,
             timeout: Duration::from_secs(60),
@@ -336,7 +337,7 @@ fn github_giving_no_answer_sends_the_job_home_once_with_no_verdict_of_its_own() 
     let a = t.ask(&sha, "refs/heads/agent/x");
     let ran = go(&gh, &a, &t.log);
     assert!(matches!(&ran, Ran::Home(why) if why.contains("didn't answer")), "{ran:?}");
-    assert_eq!(gh.deleted.lock().unwrap().len(), 1, "its branch is deleted");
+    assert!(gh.deleted.lock().unwrap().is_empty(), "silence is not proof the run ended");
     // Asked again (a restart before the job ran here), it stays home: GitHub's run, if it ever
     // comes, is never this job's verdict.
     gh.silent.store(false, Ordering::SeqCst);
@@ -357,6 +358,7 @@ fn a_refused_push_or_no_runner_or_a_cancelled_run_sends_it_home() {
         let ran = go(&gh, &t.ask(&sha, "refs/heads/agent/x"), &t.log);
         assert!(matches!(ran, Ran::Home(_)), "{case}: {ran:?}");
         assert!(t.log().contains("the job runs here"), "{case}: {}", t.log());
+        assert_eq!(gh.deleted.lock().unwrap().len(), usize::from(case == "cancelled"), "only the cancelled run was seen to finish");
     }
 }
 
@@ -373,14 +375,14 @@ fn a_restarted_mf_picks_its_run_up_again_without_pushing_again() {
     std::thread::scope(|s| {
         first = Some(s.spawn(|| run_job(gh.as_ref(), &a, &t.log, &quit, TEST_PATIENCE)).join().unwrap());
     });
-    // A stop deletes its branch and records it; a restart is no stop: put the row back as a
-    // killed mf leaves it.
+    // A stop isn't proof that GitHub stopped. Put the row back as a killed mf leaves it.
     assert!(matches!(first, Some(Ran::Stopped)));
+    assert!(gh.deleted.lock().unwrap().is_empty());
     let c = db(&t.f.forge.root.dir).unwrap();
     let mut r = row(&c, &a).unwrap().unwrap();
     assert_eq!(r.run_id, Some(77));
     r.state = "pushed".into();
-    put(&c, &a, &r).unwrap();
+    put(&c, &a, &r, "public/microforge").unwrap();
     let ran = go(&gh, &a, &t.log);
     assert!(matches!(ran, Ran::Done(Outcome::Exited(0))), "{ran:?}");
     assert_eq!(gh.pushes.lock().unwrap().len(), 1, "not pushed again");
@@ -523,7 +525,7 @@ fn a_run_past_the_jobs_time_is_its_timeout() {
     gh.pushes.lock().unwrap().push(("c".repeat(40), "mf/r/5/ci/test-1-aaaa".into()));
     gh.polls.store(1, Ordering::SeqCst);
     let r = Row { branch: "mf/r/5/ci/test-1-aaaa".into(), commit: "c".repeat(40), run_id: Some(77), state: "pushed".into(), pushed_at: now() - 600, started_at: Some(now() - 600), result: None, why: None };
-    put(&c, &a, &r).unwrap();
+    put(&c, &a, &r, "public/microforge").unwrap();
     let ran = go(&gh, &a, &t.log);
     assert!(matches!(ran, Ran::Done(Outcome::TimedOut)), "{ran:?}");
     assert_eq!(row_of(&t, &a).unwrap().result.as_deref(), Some("timeout"));
@@ -536,7 +538,7 @@ fn the_sweep_deletes_leftover_branches_but_not_a_live_jobs() {
     let c = db(&t.f.forge.root.dir).unwrap();
     let sha = t.f.commit("agent/x", Some("main"), "a.rs");
     let a = t.ask(&sha, "refs/heads/agent/x");
-    put(&c, &a, &Row { branch: "mf/r/5/ci/test-1-live".into(), commit: "c".repeat(40), run_id: None, state: "pushed".into(), pushed_at: now(), started_at: None, result: None, why: None }).unwrap();
+    put(&c, &a, &Row { branch: "mf/r/5/ci/test-1-live".into(), commit: "c".repeat(40), run_id: None, state: "pushed".into(), pushed_at: now(), started_at: None, result: None, why: None }, "public/microforge").unwrap();
     *gh.extra.lock().unwrap() = vec!["mf/r/5/ci/test-1-live".into(), "mf/r/1/ci/test-1-old".into(), "mf/other/1/x-1-n".into()];
     assert_eq!(sweep(gh.as_ref(), &c, "r").unwrap(), 1);
     assert_eq!(gh.deleted.lock().unwrap().as_slice(), ["mf/r/1/ci/test-1-old".to_string()]);
@@ -634,9 +636,9 @@ fn a_job_kept_home_writes_no_request_and_mf_never_starts_a_box() {
 #[test]
 fn mf_takes_no_verdict_from_a_result_that_is_big_malformed_or_of_another_commit() {
     let d = tempfile::tempdir().unwrap();
-    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: false };
+    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: false, pickup: false, known_run: None };
     let p = d.path().join("result.json");
-    let ok = serde_json::json!({"commit": req.commit, "branch": req.branch, "run_id": 7, "conclusion": "pass"});
+    let ok = serde_json::json!({"commit": req.commit, "branch": req.branch, "run_id": 7, "conclusion": "pass", "terminal": true});
     std::fs::write(&p, ok.to_string()).unwrap();
     assert_eq!(read_result(&p, &req), Ok(Verdict::Pass));
     let bad = |v: serde_json::Value, want: &str| {
@@ -655,7 +657,10 @@ fn mf_takes_no_verdict_from_a_result_that_is_big_malformed_or_of_another_commit(
     bad(v, "none of mf's");
     let mut v = ok.clone();
     v["run_id"] = serde_json::Value::Null;
-    bad(v, "no GitHub run");
+    bad(v, "does not establish");
+    let mut v = ok.clone();
+    v["terminal"] = false.into();
+    bad(v, "does not establish");
     let mut v = ok.clone();
     v["extra"] = 1.into();
     bad(v, "malformed");
@@ -677,7 +682,7 @@ fn either_of_gits_words_for_parted_mains_is_said_in_mfs_plain_ones() {
     std::fs::create_dir_all(&dir).unwrap();
     git_out(&t.f.bare, &["update-ref", BUNDLE_REF, &sha]).unwrap();
     git_out(&t.f.bare, &["bundle", "create", "--quiet", &dir.join("main.bundle").to_string_lossy(), BUNDLE_REF]).unwrap();
-    let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: sha, bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true };
+    let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: sha, bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true, pickup: false, known_run: None };
     std::fs::write(dir.join("req.json"), serde_json::to_string(&req).unwrap()).unwrap();
     for (said, parted) in [(" ! [rejected] x -> main (non-fast-forward)", true), (" ! [rejected] x -> main (fetch first)", true), (" ! [remote rejected] x -> main (pre-receive hook declined)", false)] {
         let gh = Fake::passing();
@@ -864,7 +869,7 @@ pub(super) fn runner(gateway: String) -> crate::ci_spawn::SpawnRunner {
 /// writes no result. Each shows its request in the job's log.
 fn box_passes(r: &BoxRequest) -> String {
     let deleted = std::iter::once(r.branch.clone()).chain(r.delete.iter().cloned()).collect();
-    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted, out: None };
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted, terminal: true, out: None };
     format!("cat \"$MF_BOX/req.json\"; echo 'microforge: ran on GitHub, pass'; printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
 }
 fn box_fails(r: &BoxRequest) -> String {
@@ -872,7 +877,7 @@ fn box_fails(r: &BoxRequest) -> String {
 }
 /// A verdict, but GitHub took none of its deletes.
 fn box_deletes_nothing(r: &BoxRequest) -> String {
-    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted: vec![], out: None };
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: "pass".into(), why: None, deleted: vec![], terminal: true, out: None };
     format!("printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
 }
 /// mf's own program refusing its request (a bad bundle, say) before any delete.
@@ -898,10 +903,10 @@ fn a_job_goes_to_github_from_a_box_of_its_own_and_its_verdict_comes_back_from_it
     let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
     let r = runner(gw);
     let a = t.ask(&sha, "refs/heads/agent/x");
-    // A branch an earlier mf's box left (it restarted under it): the next box deletes it.
+    // A branch an earlier box could not delete after it saw GitHub complete the run.
     let c = db(a.db_root).unwrap();
     let old = Ask { run: 1, ..t.ask(&sha, "refs/heads/agent/x") };
-    put(&c, &old, &Row { branch: "mf/r/1/ci/test-1-dead".into(), commit: "c".repeat(40), run_id: None, state: "pushing".into(), pushed_at: 1, started_at: None, result: None, why: None }).unwrap();
+    put(&c, &old, &Row { branch: "mf/r/1/ci/test-1-dead".into(), commit: "c".repeat(40), run_id: Some(70), state: "terminal_left".into(), pushed_at: 1, started_at: None, result: None, why: None }, "public/microforge").unwrap();
 
     let got = send_as(&t, &a, Some(&r), box_passes).expect("a verdict").unwrap();
     assert!(matches!(got, Outcome::Exited(0)), "{got:?}");
@@ -931,8 +936,9 @@ fn a_job_goes_to_github_from_a_box_of_its_own_and_its_verdict_comes_back_from_it
     let a3 = Ask { attempt: 3, ..t.ask(&sha, "refs/heads/agent/x") };
     assert!(send_as(&t, &a3, Some(&r), box_says_nothing).is_none());
     assert!(t.log().contains("runs here, not on GitHub: no result from the GitHub box"), "{}", t.log());
-    // Its branch may be on GitHub (no result says it went): its row stays, for the next box to delete.
+    // Its branch may still be running on GitHub: keep it recoverable and out of the sweep.
     assert_eq!(row(&c, &a3).unwrap().unwrap().state, "pushing");
+    assert!(leftovers(&c, "r", "public/microforge").unwrap().is_empty());
     assert!(off("public/microforge").is_none(), "a box without a verdict leaves GitHub on");
     *BOX_COMMAND.lock().unwrap() = None;
 }
@@ -1099,6 +1105,160 @@ fn jobs_preparing_at_once_each_bundle_their_own_commit_and_leave_no_ref_in_mfs_r
     assert!(!refs.contains("mf-github"), "{refs}");
 }
 
+/// A box that says what it was asked, then waits for the test to hand it a result: the GitHub box
+/// that is still running. `$MF_BOX/req.json` is copied to `$MF_GITHUB_HELD/req.json`.
+fn box_held(_: &BoxRequest) -> String {
+    let held = HELD.lock().unwrap().clone().unwrap().display().to_string();
+    format!("cp \"$MF_BOX/req.json\" '{held}/.req' && mv '{held}/.req' \"{held}/req-$(basename \"$MF_BOX\").json\"; while [ ! -e '{held}/release' ]; do sleep 0.05; done; cp '{held}/result.json' \"$MF_BOX/result.json\"")
+}
+static HELD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The requests boxes were given so far, once there are `n` of them.
+fn held_requests(held: &Path, n: usize) -> Vec<BoxRequest> {
+    let t0 = Instant::now();
+    loop {
+        let got: Vec<BoxRequest> = std::fs::read_dir(held)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("req-"))
+            .map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).unwrap()).unwrap())
+            .collect();
+        if got.len() >= n {
+            return got;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "no {n}th box");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_restart_while_the_github_box_runs_keeps_the_jobs_branch_and_does_not_delete_it() {
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let held = t.f.d.path().join("held");
+    std::fs::create_dir_all(&held).unwrap();
+    *HELD.lock().unwrap() = Some(held.clone());
+    let (gw, _) = github_gateway(t.f.d.path().join("boxes"), None);
+    let r = runner(gw);
+    let gh = Fake::passing();
+    let first = Ask { lineage: Some(42), ..t.ask(&sha, "refs/heads/agent/x") };
+    // The restarted mf queues the same spool lineage again, under a new run number.
+    let again = Ask { run: 6, lineage: Some(42), ..t.ask(&sha, "refs/heads/agent/x") };
+    let c = db(first.db_root).unwrap();
+    std::thread::scope(|s| {
+        // The first mf: its box pushes, and GitHub's job runs.
+        let old_mf = s.spawn(|| send_as(&t, &first, Some(&r), box_held));
+        let sent = held_requests(&held, 1).remove(0);
+        let repo = &t.f.bare;
+        gh.push(repo, &sent.commit, &sent.branch).unwrap();
+        // It dies: a new process has no box running.
+        LIVE.lock().unwrap().clear();
+        // Another job's box meanwhile leaves that branch alone.
+        assert_eq!(leftovers(&c, "r", "public/microforge").unwrap(), Vec::<String>::new());
+
+        let new_mf = s.spawn(|| send_as(&t, &again, Some(&r), box_held));
+        let asked = held_requests(&held, 2);
+        let picked = asked.into_iter().find(|q| q.pickup).expect("the second box only waits");
+        assert_eq!((&picked.branch, &picked.commit), (&sent.branch, &sent.commit));
+        assert!(!picked.delete.contains(&sent.branch), "{picked:?}");
+        assert!(gh.deleted.lock().unwrap().is_empty(), "kept while its run runs");
+        // That box's program, against the same GitHub: it sees the run through.
+        let dir = t.f.d.path().join("second");
+        save_request(&picked, &dir).unwrap();
+        github_box(gh.as_ref(), &dir.join("req.json"), &held.join("result.json"), TEST_PATIENCE).unwrap();
+        std::fs::write(held.join("release"), "").unwrap();
+        let got = new_mf.join().unwrap().expect("GitHub's verdict").unwrap();
+        assert!(matches!(got, Outcome::Exited(0)), "{got:?}");
+        // The dead mf's thread is only the test's: its box ends with the same file.
+        let _ = old_mf.join().unwrap();
+    });
+    assert_eq!(gh.pushes.lock().unwrap().len(), 1, "one GitHub run for the job");
+    assert_eq!(*gh.deleted.lock().unwrap(), vec![gh.pushes.lock().unwrap()[0].1.clone()], "deleted after its run, once");
+    assert_eq!(row(&c, &again).unwrap().unwrap().state, "done");
+    assert!(t.log().contains("mf stopped while job ci/test of run 5 was on GitHub"), "{}", t.log());
+    *BOX_COMMAND.lock().unwrap() = None;
+}
+
+#[test]
+fn a_failed_pickup_stays_recoverable_and_old_age_does_not_prove_completion() {
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let other = t.f.commit("agent/x", None, "b.rs");
+    let github = "public/microforge";
+    let a = Ask { lineage: Some(42), ..t.ask(&sha, "refs/heads/agent/x") };
+    let c = db(a.db_root).unwrap();
+    let row_at_push = Row { branch: "mf/r/5/ci/test-1-ab".into(), commit: "c".repeat(40), run_id: Some(77), state: "pushed".into(), pushed_at: 1, started_at: None, result: None, why: None };
+    put(&c, &a, &row_at_push, github).unwrap();
+    for no in [Ask { sha: &other, ..a }, Ask { git_ref: "refs/heads/agent/y", ..a }, Ask { lineage: Some(43), ..a }] {
+        assert!(matches!(recovery(&c, &no, github).unwrap(), Recovery::New));
+    }
+    assert!(recovery(&c, &a, "public/other").is_err());
+    let taken = recovery(&c, &a, github).unwrap();
+    assert!(matches!(taken, Recovery::Wait(_)));
+    assert!(recovery(&c, &a, github).is_err(), "one caller at a time");
+    drop(taken);
+
+    let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
+    let runner = runner(gw);
+    let again = Ask { run: 6, ..a };
+    assert!(send_as(&t, &again, Some(&runner), box_says_nothing).is_none());
+    let later = Ask { run: 7, ..a };
+    let Recovery::Wait(wait) = recovery(&c, &later, github).unwrap() else { panic!("the job is still recoverable") };
+    assert_eq!((wait.branch, wait.commit, wait.run_id, wait.pushed_at), (row_at_push.branch, row_at_push.commit, Some(77), 1));
+    assert_eq!(asks.lock().unwrap().len(), 1);
+    assert!(leftovers(&c, "r", github).unwrap().is_empty(), "age and a failed waiter do not prove that GitHub finished");
+    *BOX_COMMAND.lock().unwrap() = None;
+}
+
+#[test]
+fn only_the_requeued_spool_lineage_reuses_a_github_verdict_left_before_mfs_note() {
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let a = t.ask(&sha, "refs/heads/agent/x");
+    let c = db(a.db_root).unwrap();
+    let job = crate::hooks::Job { repo: "r".into(), git_ref: a.git_ref.into(), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+    let enqueue = || {
+        crate::store::spool_add(&c, &job).unwrap();
+        crate::store::spool_last_id(&c).unwrap()
+    };
+    let spool = enqueue();
+    let lineage = |id| Some(crate::store::spool_lineage(&c, id).unwrap());
+    let first = Ask { lineage: lineage(spool), ..a };
+    let logs = t.f.d.path().join("logs");
+    let log = |run| crate::ci::log_file(&logs, run, Some(&t.job.id));
+    let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
+    let runner = runner(gw);
+    *BOX_COMMAND.lock().unwrap() = Some(box_passes);
+    let send_to = |a: &Ask, sandbox| send(a, &t.allowed(), &log(a.run), sandbox, &never, &t.f.d.path().join("work"));
+    assert!(matches!(send_to(&first, Some(&runner)), Some(Ok(Outcome::Exited(0)))));
+    let old_out = crate::ci::out_dir(&log(first.run));
+    std::fs::create_dir_all(&old_out).unwrap();
+    std::fs::write(old_out.join("summary.md"), "Completed remotely").unwrap();
+    // Pretend mf went down after the terminal result was saved but before posting its CI note.
+    // Put the same work back at the back of the line, changing the spool row's id.
+    crate::store::spool_put_back(&c, spool).unwrap();
+    let moved = crate::store::spool_last_id(&c).unwrap();
+    assert_ne!(moved, spool);
+    let resumed = Ask { run: 6, lineage: lineage(moved), ..a };
+    assert!(matches!(send_to(&resumed, None), Some(Ok(Outcome::Exited(0)))));
+    assert!(std::fs::read_to_string(log(resumed.run)).unwrap().contains("reusing GitHub run 77's pass"));
+    assert_eq!(std::fs::read_to_string(crate::ci::out_dir(&log(resumed.run)).join("summary.md")).unwrap(), "Completed remotely");
+    assert_eq!(asks.lock().unwrap().len(), 1, "the restarted job asked for no box and made no push");
+
+    // Same commit, branch and job, but a fresh request: it must get its own verdict.
+    let ordinary = Ask { run: 7, lineage: lineage(enqueue()), ..a };
+    *BOX_COMMAND.lock().unwrap() = Some(box_fails);
+    assert!(matches!(send_to(&ordinary, Some(&runner)), Some(Ok(Outcome::Exited(1)))));
+    assert_eq!(asks.lock().unwrap().len(), 2);
+    *BOX_COMMAND.lock().unwrap() = None;
+}
+
 #[test]
 fn only_the_branches_a_box_says_it_deleted_are_marked_deleted() {
     // rev-github: a box that exited 1 before its delete loop (a bad bundle) had every leftover
@@ -1111,13 +1271,14 @@ fn only_the_branches_a_box_says_it_deleted_are_marked_deleted() {
     let r = runner(gw);
     let c = db(t.ask(&sha, "refs/heads/agent/x").db_root).unwrap();
     let old = Ask { run: 1, ..t.ask(&sha, "refs/heads/agent/x") };
-    put(&c, &old, &Row { branch: "mf/r/1/ci/test-1-dead".into(), commit: "c".repeat(40), run_id: None, state: "pushed".into(), pushed_at: 1, started_at: None, result: None, why: None }).unwrap();
+    put(&c, &old, &Row { branch: "mf/r/1/ci/test-1-dead".into(), commit: "c".repeat(40), run_id: Some(70), state: "terminal_left".into(), pushed_at: 1, started_at: None, result: None, why: None }, "public/microforge").unwrap();
     for (attempt, cmd) in [(1, box_bails as fn(&BoxRequest) -> String), (2, box_deletes_nothing)] {
         let a = Ask { attempt, ..t.ask(&sha, "refs/heads/agent/x") };
         let _ = send_as(&t, &a, Some(&r), cmd);
-        assert_eq!(row(&c, &old).unwrap().unwrap().state, "pushed", "attempt {attempt}: the leftover is still there to delete");
+        assert_eq!(row(&c, &old).unwrap().unwrap().state, "terminal_left", "attempt {attempt}: the leftover is still there to delete");
         let mine = row(&c, &a).unwrap().unwrap();
-        assert!(mine.state == "pushing" || mine.state == "pushed", "attempt {attempt}: its own branch may be on GitHub still: {mine:?}");
+        let state = if attempt == 1 { "pushing" } else { "terminal_left" };
+        assert_eq!(mine.state, state, "attempt {attempt}: {mine:?}");
     }
     // A box that deleted them: both marked.
     let a = Ask { attempt: 3, ..t.ask(&sha, "refs/heads/agent/x") };
@@ -1212,7 +1373,7 @@ fn a_second_repo_naming_the_same_github_repo_sends_no_test_box_or_request() {
         queue_run: false,
         retry: None,
     };
-    assert!(try_job(&ctx, &t.job, &t.log, Duration::from_secs(60), Some(&r), &never).is_none());
+    assert!(try_job(&ctx, &t.job, &t.log, Duration::from_secs(60), Some(&r), None, &never).is_none());
     assert!(asks.lock().unwrap().is_empty(), "no box asked for: {:?}", asks.lock().unwrap());
     assert!(work.read_dir().is_err() || work.read_dir().unwrap().next().is_none(), "no request written");
     assert!(t.log().contains("other is not listed in github.toml"), "{}", t.log());
@@ -1500,7 +1661,7 @@ fn after_fetch_covers_sending_the_out_tar_and_the_result() {
     // The generated script uses these same limits, no relink after the last try, and .mf-feed
     // honours the call-site timeout.
     let d = tempfile::tempdir().unwrap();
-    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: false };
+    let req = BoxRequest { repo: "o/r".into(), branch: "mf/r/1/ci/test-1-ab".into(), commit: "a".repeat(40), bundle: "commit.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: false, pickup: false, known_run: None };
     write_payload(d.path(), &req).unwrap();
     let script = std::fs::read_to_string(d.path().join("run.sh")).unwrap();
     let out_tries = (1..=OUT_SEND_TRIES).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
@@ -1538,7 +1699,7 @@ fn the_box_fetches_after_the_verdict_and_says_so_in_its_result() {
 
 /// A box that leaves `make`'s tar where the GitHub box leaves the run's, and its result.
 fn box_with(r: &BoxRequest, conclusion: &str, out: Option<OutSaid>, make: &str) -> String {
-    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: conclusion.into(), why: None, deleted: vec![r.branch.clone()], out };
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: Some(77), conclusion: conclusion.into(), why: None, deleted: vec![r.branch.clone()], terminal: true, out };
     format!("cd \"$MF_BOX\" && mkdir -p o && ( {make} ) && printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
 }
 

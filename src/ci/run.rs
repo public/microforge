@@ -904,7 +904,7 @@ impl Run {
                     Sandbox::Spawn(r) => Some(r),
                     _ => None,
                 };
-                crate::ci_github::try_job(&ctx, pj, &log, timeout, sandbox, &move || my_stop.load(SeqCst))
+                crate::ci_github::try_job(&ctx, pj, &log, timeout, sandbox, self.spool, &move || my_stop.load(SeqCst))
             }
             _ => None,
         };

@@ -381,8 +381,16 @@ only the notes.
   box asked for. Nodes short only of room never turn it off. At most `[ci.spawn] github_boxes`
   (default 6; 0 sends nothing) run at once, past which a job runs here: each is one of mf's
   children while it waits for GitHub, so six of them leave job boxes ten of the manifest's 16
-  `max_children`. An mf restart ends a GitHub box with its run, which is queued again; the next
-  box deletes the branch it left.
+  `max_children`. An mf restart ends a GitHub box, but not the run on GitHub: the job's run is queued
+  again, and its GitHub job pushes nothing, waits for the run mf already started (the same branch
+  and commit) from a new box, and takes its result. If mf already saved the verified verdict but
+  stopped before recording the CI job's result, recovery uses that verdict and its kept evidence.
+  That applies only to the same interrupted work, tracked by its original spool entry (or the same
+  run and attempt without a spool entry), never to a new request for the same ref and commit.
+  A failed waiter or timeout does not prove GitHub finished: mf leaves the branch alone. Only after
+  observing the matching run complete will mf try to delete its branch; if that delete fails, a
+  later box can retry it. If mf stopped before the push reached GitHub, there is no run to find,
+  and the job runs here.
 - **GitHub Actions runs mf did not start (mf-wtcx).** For each repo of the server's `github.toml`,
   one small box reads GitHub every 15 minutes (GET only; three quarters of the hourly limit at
   most) and mf keeps each finished run it did not start as a run of its own, numbered like any:

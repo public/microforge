@@ -23,9 +23,7 @@ use crate::ci::Outcome;
 use crate::config::Root;
 use crate::workflow::PlannedJob;
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
-#[cfg(test)]
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -342,6 +340,8 @@ pub struct Ask<'a> {
     pub main: Option<&'a str>,
     pub run: u64,
     pub attempt: u32,
+    /// The original spool entry, retained across restart requeues; never inherited by a new run request.
+    pub lineage: Option<i64>,
     pub scheduled: bool,
     pub job: &'a PlannedJob,
     pub timeout: Duration,
@@ -643,7 +643,8 @@ pub struct Row {
     pub branch: String,
     pub commit: String,
     pub run_id: Option<u64>,
-    /// pushing | pushed | home | done | stopped
+    /// pushing | pushed | home | done | stopped; terminal_left (GitHub ended, delete still due),
+    /// swept, adopted (another row waits for its run now).
     pub state: String,
     pub pushed_at: i64,
     pub started_at: Option<i64>,
@@ -672,6 +673,13 @@ pub fn db(root: &Path) -> Result<Connection> {
             PRIMARY KEY (repo, run, job, attempt)
          );",
     )?;
+    // Rows written before these were recorded cannot be matched to a restart or destination.
+    for col in ["git_ref TEXT", "github_repo TEXT", "lineage INTEGER"] {
+        match c.execute_batch(&format!("ALTER TABLE github_jobs ADD COLUMN {col}")) {
+            Err(e) if !e.to_string().contains("duplicate column name") => return Err(e.into()),
+            _ => {}
+        }
+    }
     Ok(c)
 }
 
@@ -690,11 +698,11 @@ pub fn row(c: &Connection, a: &Ask) -> Result<Option<Row>> {
     .optional()?)
 }
 
-pub fn put(c: &Connection, a: &Ask, r: &Row) -> Result<()> {
+pub fn put(c: &Connection, a: &Ask, r: &Row, github: &str) -> Result<()> {
     let (repo, n, j, t) = key(a);
     c.execute(
-        "INSERT OR REPLACE INTO github_jobs (repo, run, job, attempt, sha, branch, commit_sha, run_id, state, pushed_at, started_at, result, why) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        rusqlite::params![repo, n, j, t, a.sha, r.branch, r.commit, r.run_id.map(|v| v as i64), r.state, r.pushed_at, r.started_at, r.result, r.why],
+        "INSERT OR REPLACE INTO github_jobs (repo, run, job, attempt, sha, branch, commit_sha, run_id, state, pushed_at, started_at, result, why, git_ref, github_repo, lineage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        rusqlite::params![repo, n, j, t, a.sha, r.branch, r.commit, r.run_id.map(|v| v as i64), r.state, r.pushed_at, r.started_at, r.result, r.why, a.git_ref, github, a.lineage],
     )?;
     Ok(())
 }
@@ -809,7 +817,7 @@ pub fn run_job(gh: &dyn Github, a: &Ask, log: &Path, stop: &dyn Fn() -> bool, p:
         _ => {}
     }
     let save = |r: &Row| {
-        if let Err(e) = put(&c, a, r) {
+        if let Err(e) = put(&c, a, r, &setting.repo) {
             eprintln!("mf ci: {}: job {}: recording its GitHub run: {e:#}", a.repo_name, a.job.id);
         }
     };
@@ -878,10 +886,9 @@ pub enum Drove {
 /// Shared by mf (in-process) and the GitHub box (`mf ci github-box`).
 #[allow(clippy::too_many_arguments)]
 pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: Duration, p: Patience, say: &dyn Fn(&str), stop: &dyn Fn() -> bool, save: &dyn Fn(&Row)) -> Drove {
-    // mf can't cancel a run (it may only read GitHub's API): a run it gave up on is ignored,
-    // and its branch deleted.
+    // A failed waiter (including a failed push whose remote answer may have been lost) does
+    // not prove the GitHub run ended. Only a matching completed run authorizes deletion.
     let end_home = |r: &mut Row, why: String| {
-        let _ = gh.delete(&r.branch);
         r.state = "home".into();
         r.why = Some(why.clone());
         save(r);
@@ -908,7 +915,6 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
     };
     loop {
         if stop() {
-            let _ = gh.delete(&r.branch);
             r.state = "stopped".into();
             save(r);
             return Drove::Stopped;
@@ -918,7 +924,12 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
             None => match gh.runs(&r.branch, &r.commit) {
                 Ok(v) => {
                     failing = None;
-                    match v.into_iter().find(|x| is_ours(x, &r.branch, &r.commit)) {
+                    let mut ours = v.into_iter().filter(|x| is_ours(x, &r.branch, &r.commit));
+                    let found = ours.next();
+                    if ours.next().is_some() {
+                        return end_home(r, "more than one GitHub run matches mf's push".into());
+                    }
+                    match found {
                         Some(x) => {
                             r.run_id = Some(x.id);
                             save(r);
@@ -935,7 +946,7 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
                 },
             },
             Some(id) => match gh.run(id, Duration::from_secs(60)) {
-                Ok(x) if !is_ours(&x, &r.branch, &r.commit) => return end_home(r, format!("GitHub's run {id} is not of mf's commit")),
+                Ok(x) if x.id != id || !is_ours(&x, &r.branch, &r.commit) => return end_home(r, format!("GitHub's run {id} is not of mf's commit")),
                 Ok(x) => {
                     failing = None;
                     Some(x)
@@ -948,7 +959,10 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
         };
         if let Some(x) = seen {
             match verdict(&x) {
-                Some(Err(why)) => return end_home(r, why),
+                Some(Err(why)) => {
+                    delete_completed_branch(gh, &r.branch, say);
+                    return end_home(r, why);
+                }
                 Some(Ok(v)) => {
                     say(&format!("microforge: ran on GitHub ({gh_repo}), {}: {}\n", v.word(), run_link(&x)));
                     // The verdict is the run's conclusion: its report is for people, and a report
@@ -957,7 +971,7 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
                         Ok(text) => say(&clean_log(text.as_bytes())),
                         Err(e) => say(&format!("microforge: GitHub's report of the run is unreadable ({e:#}); see {}\n", run_link(&x))),
                     }
-                    let _ = gh.delete(&r.branch);
+                    delete_completed_branch(gh, &r.branch, say);
                     r.state = "done".into();
                     r.result = Some(v.word().into());
                     save(r);
@@ -968,7 +982,6 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
                     let t = *r.started_at.get_or_insert_with(now);
                     save(r);
                     if (now() - t).max(0) as u64 > (timeout + p.grace).as_secs() {
-                        let _ = gh.delete(&r.branch);
                         r.state = "done".into();
                         r.result = Some("timeout".into());
                         save(r);
@@ -982,6 +995,12 @@ pub fn drive(gh: &dyn Github, repo: &Path, r: &mut Row, gh_repo: &str, timeout: 
             }
         }
         std::thread::sleep(p.poll);
+    }
+}
+
+fn delete_completed_branch(gh: &dyn Github, branch: &str, say: &dyn Fn(&str)) {
+    if let Err(e) = gh.delete(branch) {
+        say(&format!("microforge: could not delete GitHub branch {branch}: {e:#}\n"));
     }
 }
 
@@ -1002,7 +1021,7 @@ pub struct BoxRequest {
     pub branch: String,
     /// The commit to push: no parents, in the bundle under BUNDLE_REF.
     pub commit: String,
-    /// The bundle's file, relative to the request's directory.
+    /// The bundle's file, relative to the request's directory; none for a `pickup`.
     pub bundle: String,
     /// The job's own time.
     pub timeout_s: u64,
@@ -1020,6 +1039,13 @@ pub struct BoxRequest {
     /// all its history in the bundle, pushed without force; no run, no deletes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub main: bool,
+    /// `commit` was sent to `branch` by a box of an earlier mf (mf-64mb): push nothing, wait for
+    /// that run, and delete the branch after it as ever.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pickup: bool,
+    /// On pickup, the already-observed GitHub run, if mf learned it before restarting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_run: Option<u64>,
 }
 
 /// What the box hands back (`result.json`): data to mf, which takes a verdict from it only for
@@ -1038,6 +1064,9 @@ pub struct BoxResult {
     /// those only (rev-github), and the others stay for the next box to delete.
     #[serde(default)]
     pub deleted: Vec<String>,
+    /// A matching GitHub run was observed completed, even when the delete failed.
+    #[serde(default)]
+    pub terminal: bool,
     /// What came of the run's `$MF_OUT` artifact (mf-x4dd): none if the run had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<OutSaid>,
@@ -1047,6 +1076,8 @@ pub struct BoxResult {
 struct Deleting<'a> {
     gh: &'a dyn Github,
     deleted: std::sync::Mutex<Vec<String>>,
+    own: &'a str,
+    terminal: std::sync::atomic::AtomicBool,
 }
 
 impl Github for Deleting<'_> {
@@ -1069,6 +1100,10 @@ impl Github for Deleting<'_> {
         self.gh.artifact_zip(id, limit)
     }
     fn delete(&self, branch: &str) -> Result<()> {
+        // drive() is the only caller for the box's own branch, and only after completion.
+        if branch == self.own {
+            self.terminal.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.gh.delete(branch)?;
         let mut d = self.deleted.lock().unwrap_or_else(|e| e.into_inner());
         if !d.iter().any(|b| b == branch) {
@@ -1115,9 +1150,7 @@ impl BoxRequest {
         if !sha_ok(&self.commit) {
             bail!("commit {:?} is not a sha", self.commit);
         }
-        if self.bundle.is_empty() || self.bundle.contains('/') || self.bundle.starts_with('.') {
-            bail!("bundle {:?} must be a file beside the request", self.bundle);
-        }
+        self.check_source()?;
         if self.timeout_s == 0 || self.timeout_s > 24 * 3600 {
             bail!("timeout_s {} is out of range", self.timeout_s);
         }
@@ -1143,6 +1176,20 @@ impl BoxRequest {
         }
         if let Some(b) = self.delete.iter().find(|b| !branch_ok(b) || **b == self.branch) {
             bail!("branch to delete {b:?} is not a leftover of mf's");
+        }
+        Ok(())
+    }
+
+    fn check_source(&self) -> Result<()> {
+        if self.known_run.is_some_and(|id| !self.pickup || id == 0) {
+            bail!("only a pickup can name an existing run");
+        }
+        if self.pickup {
+            if self.main || !self.bundle.is_empty() || self.sweep_prefix.is_some() {
+                bail!("a pickup waits for one job's run: no push of main, no bundle, no sweep");
+            }
+        } else if self.bundle.is_empty() || self.bundle.contains('/') || self.bundle.starts_with('.') {
+            bail!("bundle {:?} must be a file beside the request", self.bundle);
         }
         Ok(())
     }
@@ -1196,12 +1243,21 @@ pub fn write_request_with(a: &Ask, setting: &Allowed, sweep: Option<&[String]>, 
         live: sweep.unwrap_or_default().to_vec(),
         delete: delete.to_vec(),
         main: false,
+        pickup: false,
+        known_run: None,
     };
-    req.check()?;
-    let tmp = dir.join(".req.json");
-    std::fs::write(&tmp, format!("{:#}\n", serde_json::to_value(&req)?))?;
-    std::fs::rename(&tmp, dir.join("req.json"))?;
+    save_request(&req, dir)?;
     Ok(Ok(req))
+}
+
+/// Checks `req` and writes it as `dir`'s req.json.
+fn save_request(req: &BoxRequest, dir: &Path) -> Result<()> {
+    req.check()?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(".req.json");
+    std::fs::write(&tmp, format!("{:#}\n", serde_json::to_value(req)?))?;
+    std::fs::rename(&tmp, dir.join("req.json"))?;
+    Ok(())
 }
 
 /// The box's result as mf takes it: a verdict only from a small, well-formed result of the commit
@@ -1216,6 +1272,8 @@ pub fn read_result(path: &Path, req: &BoxRequest) -> std::result::Result<Verdict
 pub struct BoxRead {
     /// Its verdict, or why none.
     pub verdict: std::result::Result<Verdict, String>,
+    pub run_id: Option<u64>,
+    pub terminal: bool,
     /// The branches it deleted.
     pub deleted: Vec<String>,
     pub out: Option<OutSaid>,
@@ -1233,13 +1291,18 @@ pub fn read_box_result(path: &Path, req: &BoxRequest) -> std::result::Result<Box
     if r.commit != req.commit || r.branch != req.branch {
         return Err(format!("its result is of another commit or branch ({} on {})", r.commit, r.branch));
     }
+    if let (Some(expected), Some(actual)) = (req.known_run, r.run_id)
+        && expected != actual
+    {
+        return Err("its result is of another GitHub run".into());
+    }
     let v = match Verdict::from_word(&r.conclusion) {
-        Some(v) if r.run_id.is_some() => Ok(v),
-        Some(_) => Err("its result names no GitHub run".into()),
+        Some(v) if r.run_id.is_some() && (r.terminal || matches!(v, Verdict::Timeout)) => Ok(v),
+        Some(_) => Err("its result does not establish GitHub's verdict".into()),
         None if r.conclusion == "home" => Err(r.why.unwrap_or_else(|| "GitHub gave no verdict".into()).chars().take(500).collect()),
         None => Err(format!("its result's conclusion {:?} is none of mf's", r.conclusion.chars().take(40).collect::<String>())),
     };
-    Ok(BoxRead { verdict: v, deleted: r.deleted, out: r.out })
+    Ok(BoxRead { verdict: v, run_id: r.run_id, terminal: r.terminal && r.run_id.is_some(), deleted: r.deleted, out: r.out })
 }
 
 /// The GitHub box's program (`mf ci github-box`): reads `req`, pushes its commit, waits for the
@@ -1255,11 +1318,13 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
     let tmp = tempfile::tempdir()?;
     let repo = tmp.path().join("r.git");
     init_bare(&repo, object_format(&req.commit))?;
-    let bundle = dir.join(&req.bundle);
-    git_out(&repo, &["fetch", "--quiet", "--no-tags", &bundle.to_string_lossy(), &format!("{BUNDLE_REF}:{BUNDLE_REF}")]).context("reading the bundle")?;
-    let got = String::from_utf8_lossy(&git_out(&repo, &["rev-parse", BUNDLE_REF])?).trim().to_string();
-    if got != req.commit {
-        bail!("the bundle holds {got}, not {}", req.commit);
+    if !req.pickup {
+        let bundle = dir.join(&req.bundle);
+        git_out(&repo, &["fetch", "--quiet", "--no-tags", &bundle.to_string_lossy(), &format!("{BUNDLE_REF}:{BUNDLE_REF}")]).context("reading the bundle")?;
+        let got = String::from_utf8_lossy(&git_out(&repo, &["rev-parse", BUNDLE_REF])?).trim().to_string();
+        if got != req.commit {
+            bail!("the bundle holds {got}, not {}", req.commit);
+        }
     }
     if req.main {
         // mf-eh3u.5: `<sha>:refs/heads/main`, no `+`, no --force: git refuses what isn't a
@@ -1272,27 +1337,29 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
                 ("home".to_string(), Some(if parted { format!("{MAINS_PARTED} git said: {e}") } else { e }))
             }
         };
-        let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: None, conclusion, why, deleted: vec![], out: None };
+        let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: None, conclusion, why, deleted: vec![], terminal: false, out: None };
         write_result(out, &res)?;
         return Ok(res);
     }
-    // Only a commit without history ever leaves (mf-200p): checked here too.
-    let head = git_out(&repo, &["cat-file", "commit", &req.commit])?;
-    if String::from_utf8_lossy(&head).lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("parent ")) {
-        bail!("commit {} has parents: mf pushes none", req.commit);
+    // Only a commit without history ever leaves (mf-200p): checked here too. A pickup sends none.
+    if !req.pickup {
+        let head = git_out(&repo, &["cat-file", "commit", &req.commit])?;
+        if String::from_utf8_lossy(&head).lines().take_while(|l| !l.is_empty()).any(|l| l.starts_with("parent ")) {
+            bail!("commit {} has parents: mf pushes none", req.commit);
+        }
     }
     let say = |t: &str| {
         let mut o = std::io::stdout().lock();
         let _ = o.write_all(t.as_bytes());
         let _ = o.flush();
     };
-    let gh = &Deleting { gh, deleted: Default::default() };
+    let gh = &Deleting { gh, deleted: Default::default(), own: &req.branch, terminal: Default::default() };
     for b in &req.delete {
         if let Err(e) = gh.delete(b) {
             eprintln!("mf ci github-box: deleting leftover branch {b}: {e:#}");
         }
     }
-    let mut r = Row { branch: req.branch.clone(), commit: req.commit.clone(), run_id: None, state: "pushing".into(), pushed_at: now(), started_at: None, result: None, why: None };
+    let mut r = Row { branch: req.branch.clone(), commit: req.commit.clone(), run_id: req.known_run, state: if req.pickup { "pushed" } else { "pushing" }.into(), pushed_at: now(), started_at: None, result: None, why: None };
     let d = drive(gh, &repo, &mut r, &req.repo, Duration::from_secs(req.timeout_s), p, &say, &|| false, &|_| {});
     if let Some(px) = &req.sweep_prefix {
         match gh.branches(px) {
@@ -1320,7 +1387,8 @@ pub fn github_box(gh: &dyn Github, req_path: &Path, out: &Path, p: Patience) -> 
             artifact::fetch(gh, id, dir, spare.min(artifact::FETCH_LIMIT), p.poll, &say)
         }
     };
-    let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: r.run_id, conclusion, why, deleted, out: kept };
+    let terminal = gh.terminal.load(std::sync::atomic::Ordering::Relaxed);
+    let res = BoxResult { commit: req.commit.clone(), branch: req.branch.clone(), run_id: r.run_id, conclusion, why, deleted, terminal, out: kept };
     write_result(out, &res)?;
     Ok(res)
 }
@@ -1387,6 +1455,7 @@ pub fn github_request_main(repo: &Path, root: &Root, sha: &str, branch: &str, jo
         main: main.as_deref(),
         run,
         attempt: 1,
+        lineage: None,
         scheduled: false,
         job,
         timeout: Duration::from_secs(job.timeout_minutes.unwrap_or(60) * 60),
@@ -1758,18 +1827,73 @@ pub fn box_zone(s: &Allowed) -> serde_json::Value {
 /// The token's secret in wicket (Contents write and Actions read, of the setting's repo only).
 pub const GITHUB_SECRET: &str = "github-write-pat";
 
-/// The branches boxes of an earlier mf left (it restarted under them, or they died): this mf's
-/// running boxes' aren't among them.
-fn leftovers(c: &Connection, repo_name: &str) -> Result<Vec<String>> {
+/// Only branches whose exact GitHub run was seen completed and whose delete failed.
+fn leftovers(c: &Connection, repo_name: &str, github: &str) -> Result<Vec<String>> {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut st = c.prepare("SELECT DISTINCT branch FROM github_jobs WHERE repo = ?1 AND state IN ('pushing', 'pushed') ORDER BY pushed_at LIMIT 100")?;
-    let v = st.query_map([repo_name], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let mut st = c.prepare("SELECT DISTINCT branch FROM github_jobs WHERE repo = ?1 AND github_repo = ?2 AND state = 'terminal_left' ORDER BY pushed_at LIMIT 100")?;
+    let v = st.query_map([repo_name, github], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
     Ok(v.into_iter().filter(|b| !live.contains(b) && branch_ok(b)).collect())
 }
 
-fn swept(c: &Connection, repo_name: &str, branches: &[String]) {
+/// A branch a box of this mf has, from before its row is written until after its last.
+struct Live(String);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
+/// A job an earlier mf sent to GitHub and didn't see the end of.
+struct Orphan {
+    run: i64,
+    attempt: i64,
+    branch: String,
+    commit: String,
+    run_id: Option<u64>,
+    pushed_at: i64,
+    live: Live,
+}
+
+struct Completed {
+    run: u64,
+    run_id: u64,
+    verdict: Option<Verdict>,
+}
+
+enum Recovery {
+    New,
+    Wait(Orphan),
+    Completed(Completed),
+}
+
+/// A restart continues the same spooled request (or the very same run and attempt if unspooled).
+/// Repo, ref and SHA alone do not establish lineage: an ordinary rerun gets its own dispatch.
+fn recovery(c: &Connection, a: &Ask, github: &str) -> Result<Recovery> {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let old = c.query_row(
+        "SELECT run, attempt, branch, commit_sha, run_id, pushed_at, state, result, github_repo FROM github_jobs
+         WHERE repo = ?1 AND job = ?2 AND sha = ?3 AND git_ref = ?4 AND github_repo IS NOT NULL
+           AND (lineage = ?5 OR (?5 IS NULL AND lineage IS NULL AND run = ?6 AND attempt = ?7))
+           AND state IN ('pushing','pushed','done','home','terminal_left','swept')
+         ORDER BY run DESC, attempt DESC LIMIT 1",
+        rusqlite::params![a.repo_name, a.job.id, a.sha, a.git_ref, a.lineage, a.run as i64, a.attempt],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<i64>>(4)?.and_then(|id| u64::try_from(id).ok()).filter(|&id| id != 0), r.get::<_, i64>(5)?, r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, String>(8)?)),
+    ).optional()?;
+    let Some((run, attempt, branch, commit, run_id, pushed_at, state, result, destination)) = old else { return Ok(Recovery::New) };
+    anyhow::ensure!(destination == github, "this interrupted job used a different GitHub repository");
+    anyhow::ensure!(branch_ok(&branch) && sha_ok(&commit), "the recorded GitHub branch or commit is invalid");
+    if !matches!(state.as_str(), "pushing" | "pushed") {
+        let run_id = run_id.filter(|&id| id != 0).context("the recorded completed job has no GitHub run id")?;
+        return Ok(Recovery::Completed(Completed { run: run as u64, run_id, verdict: result.as_deref().and_then(Verdict::from_word) }));
+    }
+    anyhow::ensure!(live.insert(branch.clone()), "another box is already waiting for this GitHub branch");
+    Ok(Recovery::Wait(Orphan { run, attempt, live: Live(branch.clone()), branch, commit, run_id, pushed_at }))
+}
+
+fn swept(c: &Connection, repo_name: &str, github: &str, branches: &[String]) {
     for b in branches {
-        if let Err(e) = c.execute("UPDATE github_jobs SET state = 'swept' WHERE repo = ?1 AND branch = ?2 AND state IN ('pushing', 'pushed')", rusqlite::params![repo_name, b]) {
+        if let Err(e) = c.execute("UPDATE github_jobs SET state = 'swept' WHERE repo = ?1 AND branch = ?2 AND github_repo = ?3 AND state = 'terminal_left'", rusqlite::params![repo_name, b, github]) {
             eprintln!("mf ci: {repo_name}: recording leftover branch {b} as deleted: {e:#}");
         }
     }
@@ -1853,7 +1977,7 @@ exit "$c"
 /// ci's one call (mf-200p): the job's outcome from GitHub, or None to run it here as before. The
 /// GitHub work is a box of its own (`sandbox`'s spawn), never mf's process: mf decides and builds
 /// the commit, the box pushes it, waits for its run, and hands back the verdict.
-pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, timeout: Duration, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool) -> Option<Result<Outcome>> {
+pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, timeout: Duration, sandbox: Option<&crate::ci_spawn::SpawnRunner>, spool: Option<i64>, stop: &dyn Fn() -> bool) -> Option<Result<Outcome>> {
     // Cheap first: most repos and jobs never ask.
     let s = match Setting::load(ctx.repo) {
         Ok(Some(s)) => s,
@@ -1888,6 +2012,13 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
             }
         },
     };
+    let lineage = match spool.map(|id| crate::store::open(&ctx.forge.root.dir).and_then(|c| crate::store::spool_lineage(&c, id))).transpose() {
+        Ok(lineage) => lineage,
+        Err(e) => {
+            say(log, &format!("microforge: runs here, not on GitHub: reading its restart lineage: {e:#}\n"));
+            return None;
+        }
+    };
     let a = Ask {
         repo: ctx.repo,
         repo_name: ctx.repo_name,
@@ -1897,6 +2028,7 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
         main: ctx.main,
         run: ctx.run,
         attempt: ctx.attempt,
+        lineage,
         scheduled: ctx.scheduled,
         job,
         timeout,
@@ -1911,13 +2043,107 @@ fn queue_branches(forge: &crate::forge::Forge, repo: &str) -> Result<Vec<String>
     Ok(crate::merge_queue::load(forge)?.into_iter().filter(|e| e.open() && e.repo == repo).map(|e| e.git_ref).collect())
 }
 
+/// What a job's box is asked to do, its branch held live.
+struct Sent {
+    req: BoxRequest,
+    live: Live,
+    /// The run and attempt of the row whose GitHub run it only waits for (mf-64mb).
+    earlier: Option<(i64, i64)>,
+    pushed_at: i64,
+}
+
+/// Writes the request into `dir`: to wait for `orphan`'s run, or else to send `a`'s job, at most
+/// `boxes` of which are out at once. Err: why it runs here.
+fn box_request(a: &Ask, s: &Allowed, orphan: Option<Orphan>, old: &[String], dir: &Path, log: &Path, boxes: usize) -> std::result::Result<Sent, String> {
+    if let Some(o) = orphan {
+        s.check().map_err(|e| format!("{e:#}"))?;
+        if let Some(why) = never_there(a) {
+            return Err(why);
+        }
+        let delete = old.iter().filter(|b| **b != o.branch).cloned().collect();
+        let req = BoxRequest { repo: s.repo.clone(), branch: o.branch, commit: o.commit, bundle: String::new(), timeout_s: a.timeout.as_secs().max(1), sweep_prefix: None, live: vec![], delete, main: false, pickup: true, known_run: o.run_id };
+        save_request(&req, dir).map_err(|e| format!("writing its request: {e:#}"))?;
+        return Ok(Sent { req, live: o.live, earlier: Some((o.run, o.attempt)), pushed_at: o.pushed_at });
+    }
+    let req = write_request_with(a, s, None, old, dir, &|t| say(log, t)).map_err(|e| format!("writing its request: {e:#}"))??;
+    // Live before its row: a box beside it never reads this branch as a leftover.
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.len() >= boxes {
+        return Err(format!("{boxes} GitHub boxes are running already ([ci.spawn] github_boxes)"));
+    }
+    live.insert(req.branch.clone());
+    drop(live);
+    let live = Live(req.branch.clone());
+    Ok(Sent { req, live, earlier: None, pushed_at: now() })
+}
+
+/// The row of `run` and `attempt` is done with: `a`'s own waits for its GitHub run now.
+fn adopted(c: &Connection, a: &Ask, run: i64, attempt: i64) {
+    if (run, attempt) == (a.run as i64, a.attempt as i64) {
+        return;
+    }
+    if let Err(e) = c.execute("UPDATE github_jobs SET state = 'adopted' WHERE repo = ?1 AND run = ?2 AND job = ?3 AND attempt = ?4", rusqlite::params![a.repo_name, run, a.job.id, attempt]) {
+        eprintln!("mf ci: {}: job {}: recording that run {run}'s GitHub run is waited for: {e:#}", a.repo_name, a.job.id);
+    }
+}
+
+fn receive_box(end: Result<crate::ci_spawn::BoxEnd>, result: &Path, req: &BoxRequest) -> std::result::Result<BoxRead, String> {
+    use crate::ci_spawn::Ended;
+    match end {
+        Err(e) => {
+            let t = format!("{e:#}");
+            if let Some(why) = lasting(&t) {
+                set_off(&req.repo, &why);
+            }
+            Err(format!("its GitHub box didn't run: {t}"))
+        }
+        Ok(b) => match b.ended {
+            Ended::Exited(0) => read_box_result(result, req),
+            Ended::Exited(n) => Err(format!("its GitHub box exited {n}")),
+            Ended::Box(why) => Err(format!("its GitHub box ended: {why}")),
+            Ended::TimedOut => Err("its GitHub box ran past its time".into()),
+        },
+    }
+}
+
+/// A waiter may report no verdict without ever observing remote completion. Only an explicit
+/// terminal observation closes dispatch recovery, even if removal of the branch failed.
+fn record_remote_end(row: &mut Row, read: &BoxRead) {
+    row.run_id = read.run_id.or(row.run_id);
+    if read.terminal {
+        row.state = match (read.deleted.contains(&row.branch), read.verdict.is_ok()) {
+            (true, true) => "done",
+            (true, false) => "home",
+            (false, _) => "terminal_left",
+        }.into();
+    }
+}
+
 /// `try_job`'s job, once it is one its repo sends: Some(its outcome), or None to run it here.
 /// `work`: where its box's directory goes.
 fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool, work: &Path) -> Option<Result<Outcome>> {
-    use crate::ci_spawn::{Child, Ended, Feed, Nodes, STOPPED};
+    use crate::ci_spawn::{Child, Feed, Nodes, STOPPED};
     let home = |why: &str| {
         say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));
         None
+    };
+    let (job, timeout) = (a.job, a.timeout);
+    let c = match db(a.db_root) {
+        Ok(c) => c,
+        Err(e) => return home(&format!("mf.db: {e:#}")),
+    };
+    let orphan = match recovery(&c, a, &s.repo) {
+        Ok(Recovery::New) => None,
+        Ok(Recovery::Wait(o)) => Some(o),
+        Ok(Recovery::Completed(result)) => return match result.verdict {
+            Some(v) => {
+                artifact::reuse_evidence(a, result.run, log);
+                say(log, &format!("microforge: reusing GitHub run {}'s {} from interrupted mf run {}\n", result.run_id, v.word(), result.run));
+                Some(Ok(v.outcome()))
+            }
+            None => home("the interrupted job's GitHub run ended without a verdict"),
+        },
+        Err(e) => return home(&format!("reading its GitHub recovery state: {e:#}")),
     };
     if let Some(why) = off(&s.repo) {
         return home(&format!("GitHub is off for this mf: {why}"));
@@ -1928,15 +2154,10 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
         return home(why);
     };
     let full = || LIVE.lock().unwrap_or_else(|e| e.into_inner()).len() >= r.github_boxes;
-    if full() {
+    if orphan.is_none() && full() {
         return home(&format!("{} GitHub boxes are running already ([ci.spawn] github_boxes)", r.github_boxes));
     }
-    let (job, timeout) = (a.job, a.timeout);
-    let c = match db(a.db_root) {
-        Ok(c) => c,
-        Err(e) => return home(&format!("mf.db: {e:#}")),
-    };
-    let old = leftovers(&c, a.repo_name).unwrap_or_else(|e| {
+    let old = leftovers(&c, a.repo_name, &s.repo).unwrap_or_else(|e| {
         eprintln!("mf ci: {}: reading leftover GitHub branches: {e:#}", a.repo_name);
         vec![]
     });
@@ -1945,30 +2166,24 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
         Err(e) => return home(&format!("making its box's directory: {e}")),
     };
     let dir = tmp.path().join("box");
-    let req = match write_request_with(a, s, None, &old, &dir, &|t| say(log, t)) {
-        Ok(Ok(req)) => req,
-        Ok(Err(why)) => return home(&why),
-        Err(e) => return home(&format!("writing its request: {e:#}")),
+    let Sent { req, live: taken, earlier, pushed_at } = match box_request(a, s, orphan, &old, &dir, log, r.github_boxes) {
+        Ok(x) => x,
+        Err(why) => return home(&why),
     };
     if let Err(e) = write_payload(&dir, &req) {
         return home(&format!("writing its box's payload: {e:#}"));
     }
-    // Live before its row: a box beside it never reads this branch as a leftover.
-    {
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if live.len() >= r.github_boxes {
-            return home(&format!("{} GitHub boxes are running already ([ci.spawn] github_boxes)", r.github_boxes));
-        }
-        live.insert(req.branch.clone());
+    let mut row = Row { branch: req.branch.clone(), commit: req.commit.clone(), run_id: req.known_run, state: if req.pickup { "pushed" } else { "pushing" }.into(), pushed_at, started_at: None, result: None, why: None };
+    if let Err(e) = put(&c, a, &row, &s.repo) {
+        return home(&format!("recording its GitHub dispatch before starting the box: {e:#}"));
     }
-    let mut row = Row { branch: req.branch.clone(), commit: req.commit.clone(), run_id: None, state: "pushing".into(), pushed_at: now(), started_at: None, result: None, why: None };
-    let save = |row: &Row| {
-        if let Err(e) = put(&c, a, row) {
-            eprintln!("mf ci: {}: job {}: recording its GitHub box: {e:#}", a.repo_name, job.id);
+    match earlier {
+        None => say(log, &format!("microforge: job {} goes to GitHub ({}) from a box of its own: branch {} commit {}\n", job.id, s.repo, req.branch, req.commit)),
+        Some((run, attempt)) => {
+            adopted(&c, a, run, attempt);
+            say(log, &format!("microforge: mf stopped while job {} of run {run} was on GitHub ({}): waiting for that run, pushing nothing: branch {} commit {}\n", job.id, s.repo, req.branch, req.commit));
         }
-    };
-    save(&row);
-    say(log, &format!("microforge: job {} goes to GitHub ({}) from a box of its own: branch {} commit {}\n", job.id, s.repo, req.branch, req.commit));
+    }
     let zone = box_zone(s);
     let child = Child { name: BOX_NAME, image: None, memory: BOX_MEMORY, cpus: 1, reach: &[], job_box: false, nodes: Nodes::default(), git: None, memory_reserve: Some(BOX_MEMORY_RESERVE_MB), cpus_reserve: Some(BOX_CPUS_RESERVE), warm: &[], zone: Some(&zone) };
     let result = tmp.path().join("result.json");
@@ -1977,47 +2192,27 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
         f.offer_to_children(&r.gateway)?;
         crate::ci_spawn::run_bounded(r, f, &child, &dir, log, timeout + BOX_EXTRA, Some(&result), Some(&out_tar), ROOM_WAIT)
     });
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&req.branch);
-    // Whether its program ran to its end: then it deleted its branch and the leftovers.
-    // What its result says it deleted: only those leftovers are marked, and its own row ends only
-    // if its own branch went (rev-github: a box that bailed out before deleting marked them all).
-    let mut out = None;
-    let (got, deleted) = match end {
-        Err(e) => {
-            let t = format!("{e:#}");
-            if let Some(why) = lasting(&t) {
-                set_off(&s.repo, &why);
+    let got = match receive_box(end, &result, &req) {
+        Ok(read) => {
+            record_remote_end(&mut row, &read);
+            let gone: Vec<String> = old.into_iter().filter(|b| read.deleted.contains(b)).collect();
+            swept(&c, a.repo_name, &s.repo, &gone);
+            // Keep evidence before publishing a completion that a restarted worker can reuse.
+            if read.verdict.is_ok() {
+                artifact::keep(log, &out_tar, read.out);
             }
-            (Err(format!("its GitHub box didn't run: {t}")), vec![])
+            read.verdict
         }
-        Ok(b) => match b.ended {
-            Ended::Exited(0) => match read_box_result(&result, &req) {
-                Ok(read) => {
-                    out = read.out;
-                    (read.verdict, read.deleted)
-                }
-                Err(why) => (Err(why), vec![]),
-            },
-            Ended::Exited(n) => (Err(format!("its GitHub box exited {n}")), vec![]),
-            Ended::Box(why) => (Err(format!("its GitHub box ended: {why}")), vec![]),
-            Ended::TimedOut => (Err("its GitHub box ran past its time".into()), vec![]),
-        },
+        Err(why) => Err(why),
     };
-    let gone: Vec<String> = old.iter().filter(|b| deleted.contains(b)).cloned().collect();
-    swept(&c, a.repo_name, &gone);
-    if deleted.contains(&req.branch) {
-        row.state = if got.is_ok() { "done" } else { "home" }.into();
-        row.result = got.as_ref().ok().map(|v| v.word().to_string());
-        row.why = got.as_ref().err().cloned();
-        save(&row);
+    row.result = got.as_ref().ok().map(|v| v.word().to_string());
+    row.why = got.as_ref().err().cloned();
+    if let Err(e) = put(&c, a, &row, &s.repo) {
+        eprintln!("mf ci: {}: job {}: recording its GitHub box's result: {e:#}", a.repo_name, job.id);
     }
-    // Else its row stays: the next box deletes its branch, if it pushed one (or GitHub has none).
+    drop(taken);
     match got {
-        Ok(v) => {
-            // Before the job is judged: every reader of its `.out` then finds it there.
-            artifact::keep(log, &out_tar, out);
-            Some(Ok(v.outcome()))
-        }
+        Ok(v) => Some(Ok(v.outcome())),
         Err(_) if stop() => Some(Err(anyhow::anyhow!("{STOPPED}"))),
         Err(why) => {
             eprintln!("mf ci: {}@{}: job {} runs here, not on GitHub: {why}", a.repo_name, &a.sha[..12.min(a.sha.len())], job.id);

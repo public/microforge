@@ -11503,7 +11503,7 @@ test -z "$(git ls-remote origin)"
         for run in 3..=(4 + crate::ci_workers::NEVER_STARTED_MAX as u64) {
             cut_before_its_box(&f, &c, &cut, run, crate::ci_workers::QUICK_CUT * 2);
             assert!(crate::store::spool_holds(&c, "r", &cut).unwrap(), "restart {run} after a long wait: queued again");
-            assert_eq!(crate::store::spool_requeues(&c, "r", &cut).unwrap(), 0, "its count starts again");
+            assert_eq!(crate::store::spool_requeues(&c, "r", "refs/heads/agent/cut", &cut).unwrap(), 0, "its count starts again");
         }
     }
 
@@ -11517,10 +11517,16 @@ test -z "$(git ls-remote origin)"
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         let job = |branch: &str, sha: &str| crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.into(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
         crate::store::spool_add(&c, &job("agent/cut", &cut)).unwrap();
+        let original = crate::store::spool_last_id(&c).unwrap();
         crate::store::spool_add(&c, &job("agent/later", &later)).unwrap();
+        // A different ref at the same SHA (and a fresh request on the very same ref) must not
+        // stand in for the interrupted claim, whose original id is its GitHub restart lineage.
+        crate::store::spool_add(&c, &job("agent/also-cut", &cut)).unwrap();
+        crate::store::spool_add(&c, &job("agent/cut", &cut)).unwrap();
         for (run, attempt) in [(1u64, 1u32), (2, 2)] {
-            let (_, j) = crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
-            assert_eq!(j.sha, cut);
+            let (id, j) = crate::store::spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
+            assert_eq!((id, j.sha), (original, cut.clone()));
+            assert_eq!(crate::store::spool_lineage(&c, id).unwrap(), original);
             let n: crate::base::CiNote = serde_json::from_value(serde_json::json!({
                 "status": "running", "run": run, "sha": cut, "ref": "refs/heads/agent/cut", "started": chrono::Utc::now().to_rfc3339(),
                 "log": format!("mf ci log {run}"), "pushed_by": "alex", "worker": "old:gone",
@@ -11530,9 +11536,9 @@ test -z "$(git ls-remote origin)"
             f.forge.write_ci_note(&f.bare, &n).unwrap();
             interrupted(&f.forge, chrono::Utc::now() + chrono::Duration::seconds(1), &[me().to_string()]).unwrap();
             crate::store::spool_drop_claims_but(&c, &[me().to_string()]).unwrap();
-            let waiting: Vec<String> = crate::store::spool_waiting(&c).unwrap().into_iter().map(|j| j.sha).collect();
-            assert_eq!(waiting, vec![cut.clone(), later.clone()], "restart {run}: it keeps its place");
-            assert_eq!(crate::store::spool_requeues(&c, "r", &cut).unwrap(), 0, "restart {run}: not a quick-restart count");
+            let waiting: Vec<String> = crate::store::spool_waiting(&c).unwrap().into_iter().map(|j| j.git_ref).collect();
+            assert_eq!(waiting, ["refs/heads/agent/cut", "refs/heads/agent/later", "refs/heads/agent/also-cut", "refs/heads/agent/cut"], "restart {run}: it keeps its place among distinct requests");
+            assert_eq!(crate::store::spool_requeues(&c, "r", "refs/heads/agent/cut", &cut).unwrap(), 0, "restart {run}: not a quick-restart count");
         }
     }
 
@@ -11552,7 +11558,7 @@ test -z "$(git ls-remote origin)"
         assert_eq!(waiting(&c), vec![cut.clone(), later.clone()], "the first time, it keeps its place");
         cut_before_its_box(&f, &c, &cut, 2, SOON);
         assert_eq!(waiting(&c), vec![later, cut.clone()], "the second time, it goes to the back");
-        assert_eq!(crate::store::spool_requeues(&c, "r", &cut).unwrap(), 2, "its count goes with it");
+        assert_eq!(crate::store::spool_requeues(&c, "r", "refs/heads/agent/cut", &cut).unwrap(), 2, "its count goes with it");
     }
 
     #[test]

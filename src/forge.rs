@@ -3808,7 +3808,7 @@ pub fn drop_claims_but(forge: &Forge, alive: &[String]) -> anyhow::Result<usize>
 /// (its place, as `how` says: mf-w82b), or a new row when the spool holds none for it.
 pub fn requeue(forge: &Forge, job: &Job, alive: &[String], how: crate::store::Requeue) -> anyhow::Result<()> {
     let c = crate::store::open(&forge.root.dir)?;
-    if !crate::store::spool_requeue(&c, &job.repo, &job.sha, alive, how)? {
+    if !crate::store::spool_requeue(&c, job, alive, how)? {
         crate::hooks::spool_job(&forge.root.dir, job)?;
     }
     Ok(())

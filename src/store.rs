@@ -294,6 +294,7 @@ pub fn open(root: &Path) -> Result<Connection> {
     retry_busy(|| add_column(&c, "spool", "not_before", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     // A merge queue candidate's ref, for its run's warm directories (mf-9yp).
     retry_busy(|| add_column(&c, "spool", "candidate", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spool", "lineage", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "remote_jobs", "low", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     // A runner job's claim (mf-g9fu): the id its runner sent with it, so a repeat of a claim whose
     // answer was lost gets the same job; and when its runner first said it was on it (a beat, a
@@ -1518,8 +1519,8 @@ pub fn spool_put_back(c: &Connection, id: i64) -> Result<Option<i64>> {
     c.execute_batch("SAVEPOINT put_back")?;
     let moved = c
         .execute(
-            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures, not_before, candidate)
-             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1, ?2, candidate FROM spool WHERE id = ?1",
+            "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, failures, not_before, candidate, lineage)
+             SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues, failures + 1, ?2, candidate, COALESCE(lineage, id) FROM spool WHERE id = ?1",
             params![id, not_before],
         )
         .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));
@@ -1531,6 +1532,12 @@ pub fn spool_put_back(c: &Connection, id: i64) -> Result<Option<i64>> {
         }
     }
     Ok(Some(failures))
+}
+
+/// Identity of the original spool entry. Only putting that entry back carries the identity to
+/// another row; a fresh request at the same ref and SHA always gets a different one.
+pub fn spool_lineage(c: &Connection, id: i64) -> Result<i64> {
+    Ok(c.query_row("SELECT COALESCE(lineage, id) FROM spool WHERE id = ?1", [id], |r| r.get(0))?)
 }
 
 /// How long a run put back after its `failures`-th failure waits, in seconds (mf-61nw): 10 s,
@@ -2228,19 +2235,21 @@ pub enum Requeue {
     Started,
 }
 
-/// A run a restart cut off goes back to waiting in its own spool row (mf-8o9.3.3): the rows of
-/// `repo`@`sha` claimed by a worker not in `alive` are claimed by none again, keeping their id (its
-/// place among runs of its class, and in the line) and any `--first`. True when the run now waits
-/// in the spool, by that row or one already waiting; false when it holds none and must be added.
+/// A run a restart cut off goes back to waiting in its own spool row (mf-8o9.3.3): the row for its
+/// exact repo/ref/SHA claimed by a worker not in `alive` is released, keeping its id (its place
+/// in line) and any `--first` unless moved below. A new request waiting for the same commit
+/// doesn't stand in for a held claim. True when the job now waits on that ref; false when the
+/// spool has no such work and it must be added.
 ///
 /// `how` says what counts (`requeues`) and whether it keeps its place. A run cut off soon after it
 /// was taken, before its box, keeps it only the first time: kept at the front, a run that stops
 /// the server would be taken first after every restart (mf-w82b, 2026-12-21: a restart loop). From
 /// the second time its row goes to the back of the spool (a new id, `--first` dropped).
-pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String], how: Requeue) -> Result<bool> {
+pub fn spool_requeue(c: &Connection, job: &Job, alive: &[String], how: Requeue) -> Result<bool> {
+    let same = params![job.repo, job.git_ref, job.sha];
     let claimed: Vec<(i64, String, i64)> = {
-        let mut st = c.prepare("SELECT id, claimed_by, requeues FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NOT NULL")?;
-        st.query_map(params![repo, sha], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
+        let mut st = c.prepare("SELECT id, claimed_by, requeues FROM spool WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3 AND claimed_by IS NOT NULL")?;
+        st.query_map(same, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, by, requeues) in claimed {
         if alive.contains(&by) {
@@ -2260,8 +2269,8 @@ pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String], ho
                 c.execute_batch("SAVEPOINT spool_back")?;
                 let moved = c
                     .execute(
-                        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, candidate)
-                         SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues + 1, candidate FROM spool WHERE id = ?1",
+                        "INSERT INTO spool (repo, git_ref, sha, pushed_by, on_behalf_of, added, claimed_by, first_at, scheduled, requeues, candidate, lineage)
+                         SELECT repo, git_ref, sha, pushed_by, on_behalf_of, added, NULL, NULL, scheduled, requeues + 1, candidate, COALESCE(lineage, id) FROM spool WHERE id = ?1",
                         [id],
                     )
                     .and_then(|_| c.execute("DELETE FROM spool WHERE id = ?1", [id]));
@@ -2275,13 +2284,13 @@ pub fn spool_requeue(c: &Connection, repo: &str, sha: &str, alive: &[String], ho
             }
         }
     }
-    Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND sha = ?2 AND claimed_by IS NULL", params![repo, sha], |r| r.get::<_, i64>(0))? > 0)
+    Ok(c.query_row("SELECT COUNT(*) FROM spool WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3 AND claimed_by IS NULL", same, |r| r.get::<_, i64>(0))? > 0)
 }
 
-/// How many times restarts have put `repo`@`sha`'s run back in the spool (mf-w82b): the most any
-/// of its rows says, 0 with none.
-pub fn spool_requeues(c: &Connection, repo: &str, sha: &str) -> Result<i64> {
-    Ok(c.query_row("SELECT COALESCE(MAX(requeues), 0) FROM spool WHERE repo = ?1 AND sha = ?2", params![repo, sha], |r| r.get(0))?)
+/// How many times restarts have put this repo/ref/SHA back in the spool (mf-w82b): the most
+/// any of its rows says, 0 with none.
+pub fn spool_requeues(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> Result<i64> {
+    Ok(c.query_row("SELECT COALESCE(MAX(requeues), 0) FROM spool WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", params![repo, git_ref, sha], |r| r.get(0))?)
 }
 
 /// The spool row of a run mf is taking over after a restart, now claimed by `me` (so recovery's

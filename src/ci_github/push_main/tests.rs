@@ -207,7 +207,7 @@ fn a_listed_repo_without_a_github_setting_does_nothing_at_all() {
 
 #[test]
 fn a_push_of_main_pushes_main_alone_and_a_job_never_pushes_main() {
-    let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: "a".repeat(40), bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true };
+    let req = BoxRequest { repo: "o/r".into(), branch: "main".into(), commit: "a".repeat(40), bundle: "main.bundle".into(), timeout_s: 60, sweep_prefix: None, live: vec![], delete: vec![], main: true, pickup: false, known_run: None };
     req.check().unwrap();
     for bad in [
         BoxRequest { branch: "mf/r/1/x".into(), ..req.clone() },
@@ -224,7 +224,7 @@ fn a_push_of_main_pushes_main_alone_and_a_job_never_pushes_main() {
 
 /// The box's stand-in: main pushed, as `mf ci github-box` says it.
 fn box_pushes(r: &BoxRequest) -> String {
-    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: None, conclusion: "pushed".into(), why: None, deleted: vec![], out: None };
+    let res = BoxResult { commit: r.commit.clone(), branch: r.branch.clone(), run_id: None, conclusion: "pushed".into(), why: None, deleted: vec![], terminal: false, out: None };
     format!("cat \"$MF_BOX/req.json\"; printf '%s' '{}' > \"$MF_BOX/result.json\"", serde_json::to_string(&res).unwrap())
 }
 

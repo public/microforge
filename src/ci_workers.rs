@@ -949,16 +949,6 @@ pub(crate) fn restarts_before_a_box() -> String {
 pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String]) -> Result<(usize, Vec<(String, String)>)> {
     let mut n = 0;
     let mut adopted = vec![];
-    // Commits already waiting in the spool: a run queued again by an earlier restart isn't twice.
-    // Recovery still runs if the spool can't be read: treat none as waiting rather than skip
-    // marking interrupted notes (a run requeued by an earlier restart may be queued once more).
-    let waiting: std::collections::HashSet<(String, String)> = match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_waiting(&c)) {
-        Ok(v) => v.into_iter().map(|j| (j.repo, j.sha)).collect(),
-        Err(e) => {
-            eprintln!("mf ci: reading the spool for interrupted runs: {e:#}; treating none as waiting");
-            Default::default()
-        }
-    };
     for name in forge.repo_list().map_err(|e| anyhow::anyhow!("{e:?}"))? {
         // One repo, or one run, that can't be recovered doesn't stop the others' (mf-kf7v).
         let repo = match forge.repo(&name) {
@@ -992,7 +982,7 @@ pub fn interrupted(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
                     continue;
                 }
             };
-            match interrupted_one(forge, since, alive, &waiting, &name, &repo, note, &sha) {
+            match interrupted_one(forge, since, alive, &name, &repo, note, &sha) {
                 Ok(Some(Recovered::Marked)) => n += 1,
                 Ok(Some(Recovered::Adopted)) => adopted.push((name.clone(), sha.clone())),
                 Ok(None) => {}
@@ -1013,7 +1003,7 @@ enum Recovered {
 
 /// Recovers one commit's run, if a gone worker left it queued or running (see `interrupted`).
 #[allow(clippy::too_many_arguments)]
-fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String], waiting: &std::collections::HashSet<(String, String)>, name: &str, repo: &Path, mut note: CiNote, sha: &str) -> Result<Option<Recovered>> {
+fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &[String], name: &str, repo: &Path, mut note: CiNote, sha: &str) -> Result<Option<Recovered>> {
     let (name, sha) = (name.to_string(), sha.to_string());
     if note.status != "queued" && note.status != "running" {
         return Ok(None);
@@ -1067,7 +1057,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     // taken, each time, may be what stops the server, and past the cap it ends below with
     // its own reason. One that waited longer (a deploy cutting its wait short) counts afresh.
     let quick = chrono::DateTime::parse_from_rfc3339(&note.started).is_ok_and(|t| since.signed_duration_since(t) < chrono::Duration::from_std(QUICK_CUT).unwrap_or_default());
-    let requeues = match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_requeues(&c, &name, &sha)) {
+    let requeues = match crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_requeues(&c, &name, &note.git_ref, &sha)) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("mf ci: {name}@{}: reading how often run {} was put back: {e:#}", &sha[..12.min(sha.len())], note.run);
@@ -1076,14 +1066,10 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     };
     let capped = never_started && quick && requeues >= NEVER_STARTED_MAX;
     if again && never_started && !capped {
-        if !waiting.contains(&(name.clone(), sha.clone())) {
-            let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
-            let how = if quick { crate::store::Requeue::Quick } else { crate::store::Requeue::Waited };
-            crate::forge::requeue(forge, &job, alive, how)?;
-            eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; queued again", &sha[..12.min(sha.len())], note.run);
-        } else {
-            eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; its spool row waits already", &sha[..12.min(sha.len())], note.run);
-        }
+        let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
+        let how = if quick { crate::store::Requeue::Quick } else { crate::store::Requeue::Waited };
+        crate::forge::requeue(forge, &job, alive, how)?;
+        eprintln!("mf ci: {name}@{}: run {} was still waiting for a box; queued again", &sha[..12.min(sha.len())], note.run);
         // The old run is cut off whether or not its spool row was already waiting: the next run
         // gets a new number, so the old row must not stay unfinished.
         crate::ci_evidence::mark_interrupted(&forge.root.dir, &name, &sha, note.run);
@@ -1098,12 +1084,10 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
         note.summary = Some(REQUEUED.into());
         crate::forge::InProcess::new(forge).post_result(&name, &note)?;
         crate::ci_evidence::mark_interrupted(&forge.root.dir, &name, &sha, note.run);
-        if !waiting.contains(&(name.clone(), sha.clone())) {
-            let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
-            // In the row it had, so it keeps its place in the spool and the line (mf-8o9.3.3);
-            // REQUEUE_MAX counts it, not the spool row (mf-w82b).
-            crate::forge::requeue(forge, &job, alive, crate::store::Requeue::Started)?;
-        }
+        let job = Job { repo: name.clone(), git_ref: note.git_ref.clone(), sha: sha.clone(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: vec![], candidate: None };
+        // Keep its row and place in line, even when a fresh request for this commit already
+        // waits. The original row carries the GitHub dispatch lineage (mf-64mb).
+        crate::forge::requeue(forge, &job, alive, crate::store::Requeue::Started)?;
         eprintln!("mf ci: {name}@{}: run {} was interrupted; queued again", &sha[..12.min(sha.len())], note.run);
         return Ok(Some(Recovered::Marked));
     }
