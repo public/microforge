@@ -77,15 +77,22 @@ impl Client {
         Ok(())
     }
 
-    pub fn review(&self, repo: &str, branch: &str, verdict: &str, comments: Option<String>) -> Result<()> {
-        self.review_with(repo, branch, verdict, comments, false)
-    }
-
-    pub fn review_with(&self, repo: &str, branch: &str, verdict: &str, comments: Option<String>, no_queue: bool) -> Result<()> {
+    pub fn review(&self, repo: &str, branch: &str, verdict: &str, comments: Option<String>, no_queue: bool, commit: Option<&str>) -> Result<()> {
         let v = self.post(
             &format!("/api/repos/{}/review", enc(repo)),
-            json!({ "ref": branch, "verdict": verdict, "comments": comments, "no_queue": no_queue }),
+            json!({ "ref": branch, "verdict": verdict, "comments": comments, "no_queue": no_queue, "commit": commit }),
         )?;
+        // A server from before the guard ignores it (mf-usez): say so when it mattered.
+        if let Some(want) = commit
+            && v["sha"].as_str() != Some(want)
+        {
+            let next = if verdict == "approve" {
+                format!("it may be queued already; if that isn't the commit you read, take the approval back with mf review changes {branch} -m \"<why>\"")
+            } else {
+                "if that isn't the commit you read, read it and record a new verdict".into()
+            };
+            anyhow::bail!("this server is too old to check --commit {want}: it recorded the verdict on {}; {next}", v["sha"].as_str().unwrap_or("?"));
+        }
         self.print(&v, |v| {
             let what = if verdict == "approve" { "approved" } else { "requested changes on" };
             let queue = v["queue"].as_str().map(|q| format!("\n{q}")).unwrap_or_default();

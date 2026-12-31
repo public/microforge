@@ -1004,12 +1004,12 @@ impl Forge {
         }))
     }
 
+    #[cfg(test)]
     pub fn approve(&self, p: &Principal, repo_name: &str, branch: &str) -> Result<Value> {
         self.review_with_queue(p, repo_name, branch, "approve", None, false)
     }
 
-    /// Record a verdict on the branch's head commit. The latest verdict from
-    /// each reviewer is the one that counts.
+    #[cfg(test)]
     pub fn review(
         &self,
         p: &Principal,
@@ -1021,9 +1021,19 @@ impl Forge {
         self.review_with_queue(p, repo_name, branch, verdict, comments, false)
     }
 
-    /// A verdict, with `no_queue`: an approve in a repo that names reviewers also asks the merge
+    /// `record_verdict` on whatever commit the branch is at, for tests.
+    #[cfg(test)]
+    pub(crate) fn review_with_queue(&self, p: &Principal, repo_name: &str, branch: &str, verdict: &str, comments: Option<String>, no_queue: bool) -> Result<Value> {
+        self.record_verdict(p, repo_name, branch, verdict, comments, no_queue, None)
+    }
+
+    /// Record a verdict on the branch's head commit. The latest verdict from
+    /// each reviewer is the one that counts. With `no_queue`: an approve in a repo that names reviewers also asks the merge
     /// queue to queue the approved head when its own CI passes (mf-wbi.4), unless opted out.
-    pub(crate) fn review_with_queue(
+    /// `expected` is the commit the reviewer read (mf-usez): with another at the branch's head,
+    /// nothing is recorded or queued.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_verdict(
         &self,
         p: &Principal,
         repo_name: &str,
@@ -1031,6 +1041,7 @@ impl Forge {
         verdict: &str,
         comments: Option<String>,
         no_queue: bool,
+        expected: Option<&str>,
     ) -> Result<Value> {
         if !matches!(verdict, "approve" | "changes") {
             return Err(Error::BadRequest("verdict must be approve or changes".into()));
@@ -1041,6 +1052,16 @@ impl Forge {
         }
         let repo = self.repo(repo_name)?;
         let (full, sha) = self.head(&repo, branch)?;
+        // The verdict below is written for this `sha`, whatever the branch does meanwhile, so
+        // comparing it is enough: a later push gets no verdict from here.
+        if let Some(want) = expected
+            && want != sha
+        {
+            return Err(Error::Refused(json!({
+                "error": format!("{full} is at {sha}, not at {want}: no verdict was recorded. Read the new commits, then review again"),
+                "ref": full, "sha": sha, "expected": want,
+            })));
+        }
         self.finish_archive_cleanup(repo_name, &full)?;
         let _g = self.write.lock().unwrap();
         let review = Review {

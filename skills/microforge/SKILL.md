@@ -146,7 +146,8 @@ For each branch:
   and read the diff against `main` (or from the last reviewed sha the row's `since` and
   `last_verdict` name; `--replaces` names a predecessor branch to diff from). Check it
   against the bead's done-when and its tests; read `mf ci status <branch>`.
-- **Approve** with `mf review approve <branch> -m "<what you checked>"`. When the server
+- **Approve** with `mf review approve <branch> --commit <full sha you read> -m "<what you checked>"`:
+  refused, with nothing recorded, if the branch has moved since. When the server
   has mf-wbi.4 (a repo with `reviewers`), an approve on a green head queues it for merging
   when its CI is green; a branch whose merge changes human-only paths (`needs a passkey`)
   is held out of the queue until its passkey approval exists: mf asks the approver and tells

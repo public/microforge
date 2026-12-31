@@ -1034,6 +1034,9 @@ enum ReviewCmd {
         /// Don't record a --when-green queue request (in a repo with reviewers).
         #[arg(long)]
         no_queue: bool,
+        /// The commit you reviewed, by its full id: refused if the branch's head is another.
+        #[arg(long)]
+        commit: Option<String>,
     },
     /// Request changes on the branch's head commit
     ///
@@ -1048,6 +1051,9 @@ enum ReviewCmd {
         /// Read comments from a file ("-" for stdin).
         #[arg(short = 'F', long)]
         file: Option<PathBuf>,
+        /// The commit you reviewed, by its full id: refused if the branch's head is another.
+        #[arg(long)]
+        commit: Option<String>,
     },
     /// Show the newest review and its comments
     ///
@@ -2488,11 +2494,11 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             return Ok(if happened { 0 } else { 2 });
         }
         Cmd::Watch { branch, all } => client()?.watch(&repo()?, branch.as_deref(), *all)?,
-        Cmd::Review { cmd: ReviewCmd::Approve { branch, message, no_queue } } => {
-            client()?.review_with(&repo()?, branch, "approve", message.clone(), *no_queue)?
+        Cmd::Review { cmd: ReviewCmd::Approve { branch, message, no_queue, commit } } => {
+            client()?.review(&repo()?, branch, "approve", message.clone(), *no_queue, commit.as_deref())?
         }
-        Cmd::Review { cmd: ReviewCmd::Changes { branch, message, file } } => {
-            client()?.review(&repo()?, branch, "changes", Some(text_of(message, file)?))?
+        Cmd::Review { cmd: ReviewCmd::Changes { branch, message, file, commit } } => {
+            client()?.review(&repo()?, branch, "changes", Some(text_of(message, file)?), false, commit.as_deref())?
         }
         Cmd::Review { cmd: ReviewCmd::Show { branch } } => client()?.review_show(&repo()?, branch)?,
         Cmd::Review { cmd: ReviewCmd::Draft { branch, off } } => client()?.review_draft(&repo()?, branch, !off)?,

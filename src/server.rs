@@ -967,6 +967,26 @@ fn own_reviewer_flag(body: &Value) -> Result<bool, Error> {
     }
 }
 
+/// A verdict's `commit`: the full id of the commit it is about (mf-usez), if the caller names one,
+/// in the body or, as `ref` may be, in the query. Anything else there, or a different commit in
+/// each, is refused, never taken for no guard.
+fn expected_commit(body: &Value, query: &str) -> Result<Option<String>, Error> {
+    let bad = || Error::BadRequest("commit: the full id of the commit you reviewed, in lowercase hex".into());
+    let in_body = match body.get("commit") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or_else(bad)?.to_string()),
+    };
+    let in_query = query_param(query, "commit");
+    let full = |s: &String| matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !in_body.iter().chain(&in_query).all(full) {
+        return Err(bad());
+    }
+    match (in_body, in_query) {
+        (Some(b), Some(q)) if b != q => Err(Error::BadRequest(format!("commit: the body names {b} and the query {q}"))),
+        (b, q) => Ok(b.or(q)),
+    }
+}
+
 fn request_review(forge: &Forge, p: &Principal, repo: &str, query: &str, body: &Value) -> Result<Resp, Error> {
     let s = |k: &str| body.get(k).and_then(Value::as_str).map(str::to_string);
     let branch = need(body, query, "ref")?;
@@ -1313,7 +1333,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
             let git_ref = need(body, query, "ref")?;
             let verdict = need(body, query, "verdict")?;
-            let v = if no_queue { forge.review_with_queue(p, r, &git_ref, &verdict, comments, true)? } else { forge.review(p, r, &git_ref, &verdict, comments)? };
+            let v = forge.record_verdict(p, r, &git_ref, &verdict, comments, no_queue, expected_commit(body, query)?.as_deref())?;
             json_resp(200, &v)
         }
         (Route::ReviewDraft, [r]) => {
@@ -1363,7 +1383,7 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
         (Route::Approve, [r]) => {
             let git_ref = need(body, query, "ref")?;
             let no_queue = body.get("no_queue").and_then(Value::as_bool).unwrap_or(false);
-            let v = if no_queue { forge.review_with_queue(p, r, &git_ref, "approve", None, true)? } else { forge.approve(p, r, &git_ref)? };
+            let v = forge.record_verdict(p, r, &git_ref, "approve", None, no_queue, expected_commit(body, query)?.as_deref())?;
             json_resp(200, &v)
         }
         (Route::Merge, [r]) => json_resp(200, &forge.merge(p, r, &need(body, query, "ref")?)?),
@@ -2219,6 +2239,42 @@ mod tests {
         }
         // Reads still work.
         assert_eq!(call("GET", "/api/whoami"), 200);
+    }
+
+    #[test]
+    fn a_verdict_naming_its_commit_is_recorded_only_while_the_branch_is_there() {
+        use crate::config::{NewToken, Role};
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"rev1\"]\n");
+        let read = f.commit("agent/x", Some("main"), "read.txt");
+        let head = f.commit("agent/x", None, "pushed-since.txt");
+        let rev = f.forge.root.add_token("alex", Role::Agent, &NewToken { agent: Some("rev1".into()), ..Default::default() }).unwrap();
+        let url = serve_here(Forge::new(f.forge.root.clone()));
+        let post = |path: &str, body: Value| match ureq::post(&format!("{url}/api/repos/r/{path}")).set("Authorization", &format!("Bearer {rev}")).send_json(body) {
+            Ok(r) => (r.status(), r.into_json::<Value>().unwrap()),
+            Err(ureq::Error::Status(c, r)) => (c, r.into_json::<Value>().unwrap()),
+            Err(e) => panic!("{e}"),
+        };
+        let verdict = |commit: Value| post("review", json!({ "ref": "agent/x", "verdict": "approve", "commit": commit }));
+        let when_green = || crate::store::open(&f.forge.root.dir).unwrap().query_row("SELECT count(*) FROM when_green", [], |r| r.get::<_, i64>(0)).unwrap_or(0); // no table until the first request
+        let (code, said) = verdict(json!(read));
+        assert_eq!((code, &said["sha"], &said["expected"]), (409, &json!(head), &json!(read)), "{said}");
+        assert_eq!(post("approve", json!({ "ref": "agent/x", "commit": read })).0, 409);
+        // Named in the query it guards the same, and it can't disagree with the body.
+        for route in ["approve", "review"] {
+            let asked = format!("{route}?ref=agent/x&verdict=approve&commit={read}");
+            assert_eq!(post(&asked, json!({})).0, 409, "{route}");
+            assert_eq!(post(&asked, json!({ "commit": head })).0, 400, "{route}");
+        }
+        // A guard mf can't use is never taken for none.
+        for bad in [json!(""), json!(&head[..12]), json!(7), json!(head.to_uppercase())] {
+            assert_eq!(verdict(bad.clone()).0, 400, "{bad}");
+        }
+        assert!(f.forge.reviews(&f.bare, &read).unwrap().is_empty() && f.forge.reviews(&f.bare, &head).unwrap().is_empty());
+        assert_eq!(when_green(), 0);
+        let (code, said) = verdict(json!(head));
+        assert_eq!((code, &said["sha"]), (200, &json!(head)), "{said}");
+        assert_eq!((f.forge.reviews(&f.bare, &head).unwrap().len(), when_green()), (1, 1));
     }
 
     #[test]
