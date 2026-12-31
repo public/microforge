@@ -405,6 +405,13 @@ fn releases(why: &str) -> &'static str {
     if why.starts_with("its author owned the batch's failure: ") {
         return AGAIN;
     }
+    if why.starts_with("taken out of the queue by ") {
+        return " Queue it again when ready.";
+    }
+    // The same head would only be dropped again, and its reason says what to do.
+    if why.starts_with(crate::merge_queue::UNRELATED) {
+        return "";
+    }
     if for_changes(why) {
         return " Push a fix.";
     }

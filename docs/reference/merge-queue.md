@@ -22,9 +22,17 @@ mf queue release --rerun -m "why"         # run main alone once more instead
 - A branch joins the queue only once its own CI passed on its head, so a batch fails only on a clash.
   With `--when-green`, mf tells you, and the request ends, if that CI fails or the head moves.
 - `--first` puts a branch at the front, behind only a candidate already under test.
+- A queued branch whose head one ahead of it already holds (the other is stacked on it) gets no
+  candidate of its own: it says `lands with <branch>`, and is merged when that one is, its branch
+  moved to the commit that landed. If that one is dropped or taken out, it gets its own turn.
+  With the stacked branch queued ahead of its base, both land as one commit titled for the stacked
+  one; the base's commit messages are in its text only.
 - In a repository that names `reviewers`, `mf review approve` also records a `--when-green` request
   for the approved head (and queues it at once when its CI already passed). `--no-queue` opts out.
-- `mf own` is for the branch's queuer, its author or an owner.
+  It doesn't end an earlier request, and a request waits for CI, not for an approval: when the
+  branch is queued or asked for already, the answer names who asked and when, and `mf unqueue` ends it.
+- `mf own` is for the branch's queuer, its author or an owner. On an entry still waiting its turn it
+  records `taken out of the queue by <who>: <why>`, and tells nobody of a failure.
 - `mf unqueue` is for whoever may queue the branch, and needs a reason. It judges nothing: approval
   and CI results stay, it doesn't count as a drop, and `mf merge --queue` puts the branch back. The
   branches behind it are rebuilt without it. mf sends no "ready to merge" notice for that head.

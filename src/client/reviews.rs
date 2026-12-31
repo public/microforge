@@ -70,7 +70,10 @@ impl Client {
 
     pub fn approve_with(&self, repo: &str, branch: &str, no_queue: bool) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/approve", enc(repo)), json!({ "ref": branch, "no_queue": no_queue }))?;
-        self.print(&v, |v| format!("approved {} at {}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or("")));
+        self.print(&v, |v| {
+            let queue = v["queue"].as_str().map(|q| format!("\n{q}")).unwrap_or_default();
+            format!("approved {} at {}{queue}", v["ref"].as_str().unwrap_or(""), v["sha"].as_str().unwrap_or(""))
+        });
         Ok(())
     }
 

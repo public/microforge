@@ -52,7 +52,7 @@
         g(&["cherry-pick", &x]);
         let main = g(&["rev-parse", "HEAD"]);
         let repo = w.join(".git");
-        let cand = squash(&repo, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let cand = squash(&repo, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
         let msg = g(&["log", "-1", "--format=%B", &cand]);
         assert!(msg.starts_with("what it ended as\n"), "titled by its last commit: {msg}");
         assert!(msg.contains("first of its own") && msg.contains("Its body."), "{msg}");
@@ -94,7 +94,7 @@
                 "Bob", "bob@example.invalid", "last own title\n\nSecond body.\n\nFixes: #7",
             );
             let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-            let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+            let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
             let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
             let who = bare_git(&f, &["log", "-1", "--format=%an|%ae|%cn|%ce", &cand]);
             (msg, who)
@@ -128,7 +128,7 @@
             commit_as_author(&f, "agent/upper", Some(&lower_head), "upper-a", "Upper A body.\n", "Ada", "ada@example.invalid", "upper first\n\nUpper A body.");
             let upper_head = commit_as_author(&f, "agent/upper", None, "upper-b", "Upper B body.\n", "Ada", "ada@example.invalid", "upper last\n\nUpper B body.");
             let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-            let cand = squash(&f.bare, &upper_head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+            let cand = squash(&f.bare, &upper_head, &main, Some(&main), Some(&lower_head), &[], None).unwrap().unwrap();
             bare_git(&f, &["log", "-1", "--format=%B", &cand])
         };
         let first = run("first");
@@ -158,7 +158,7 @@
                 f.publish("agent/upper");
                 let head = commit_as_author(&f, "agent/upper", None, "upper-two", "Upper two body.\n", "Bob", "bob@example.invalid", "upper last\n\nUpper two body.");
                 let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), &[], None).unwrap().unwrap();
                 let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
                 let who = bare_git(&f, &["log", "-1", "--format=%an|%ae", &cand]);
                 let want = if title == "first" { "upper first" } else { "upper last" };
@@ -195,7 +195,7 @@
                 commit_as_author(&f, "agent/upper", Some(&lower_head), "landed", "Landed body.\n", "Copy Author", "copy@example.invalid", "copy title\n\nCopy body.");
                 let head = commit_as_author(&f, "agent/upper", None, "own", "Own body.\n", "Bob", "bob@example.invalid", "own title\n\nOwn body.");
                 let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), &[], None).unwrap().unwrap();
                 let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
                 let who = bare_git(&f, &["log", "-1", "--format=%an|%ae", &cand]);
                 assert!(msg.starts_with("own title\n"), "title {title}, author {author:?}: {msg}");
@@ -233,7 +233,7 @@
                 commit_as_author(&f, "agent/empty", None, "second", "Second body.\n", "Ada", "ada@example.invalid", "next title\n\nSecond body.");
                 let head = commit_as_author(&f, "agent/empty", None, "third", "Third body.\n", "Bob", "bob@example.invalid", "last title\n\nThird body.");
                 let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-                let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
                 let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
                 let want = if title == "first" { "next title" } else { "last title" };
                 assert!(msg.starts_with(&format!("{want}\n")), "title {title}, author {author:?}: {msg}");
@@ -259,7 +259,7 @@
                 f.git(&["merge", "--no-ff", "-m", "merge main into upper", "main"]);
                 let head = f.publish("agent/upper");
                 let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), None).unwrap().unwrap();
+                let cand = squash(&f.bare, &head, &main, Some(&main), Some(&lower_head), &[], None).unwrap().unwrap();
                 let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
                 assert_eq!(msg, format!("merge {}", &head[..12]), "title {title}, author {author:?}: {msg}");
             }
@@ -277,7 +277,7 @@
             f.commit_file("main", Some("main"), crate::repoconf::PATH, &conf);
             let head = commit_as_author(&f, "agent/one", Some("main"), "only", "Only body.\n", "Ada", "ada@example.invalid", "only title\n\nOnly body.");
             let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
-            let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+            let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
             bare_git(&f, &["log", "-1", "--format=%B", &cand])
         };
         for author in [None, Some("Configured Person <configured@example.com>")] {
@@ -3153,6 +3153,135 @@
     }
 
     #[test]
+    fn an_approval_without_queueing_names_the_earlier_request_and_leaves_it_to_its_ci() {
+        let f = fx();
+        let branch = "refs/heads/agent/wg";
+        let sha = f.commit("agent/wg", Some("main"), "wg");
+        add_when_green(&f.forge, &f.owner, "r", &[branch.into()]).unwrap();
+        let said = f.forge.review_with_queue(&f.owner, "r", "agent/wg", "approve", None, true).unwrap();
+        let queue = said["queue"].as_str().unwrap_or_default();
+        assert!(queue.contains("request by alex (") && queue.contains("mf unqueue agent/wg"), "{said}");
+        sweep_when_green_all(&f.forge).unwrap();
+        assert!(load(&f.forge).unwrap().is_empty(), "the approval queued nothing");
+        f.note_on(&sha, branch, "pass", 21, "2999-01-01T00:00:00Z");
+        assert!(when_green_ci(&f.forge, "r", branch, &sha, "pass").unwrap().is_some(), "its own trigger still does");
+    }
+
+    #[test]
+    fn a_request_whose_ci_passed_queued_before_any_approval_and_the_approval_says_so() {
+        // A request waits for CI alone: once that passes, no later approval is what queues it.
+        let f = fx();
+        let branch = "refs/heads/agent/wg";
+        let sha = f.commit("agent/wg", Some("main"), "wg");
+        add_when_green(&f.forge, &f.owner, "r", &[branch.into()]).unwrap();
+        f.note_on(&sha, branch, "pass", 21, "2999-01-01T00:00:00Z");
+        sweep_when_green_all(&f.forge).unwrap();
+        assert_eq!(load(&f.forge).unwrap().len(), 1, "queued with no approval at all");
+        assert!(when_green_requests(&f.forge).unwrap().is_empty());
+        let said = f.forge.review_with_queue(&f.owner, "r", "agent/wg", "approve", None, true).unwrap();
+        let queue = said["queue"].as_str().unwrap_or_default();
+        assert!(queue.contains("already in the merge queue (queued by alex at ") && queue.contains("mf unqueue agent/wg"), "{said}");
+    }
+
+    #[test]
+    fn owning_out_a_waiting_entry_names_who_took_it_out_and_claims_no_failure() {
+        let f = fx();
+        f.commit("agent/a", Some("main"), "a");
+        f.queue("agent/a");
+        assert_eq!(f.entry("agent/a").state, "queued");
+        let out = own(&f.forge, &f.owner, "r", "agent/a", "not today").unwrap();
+        assert_eq!(out.why, "taken out of the queue by alex: not today");
+        let row = f.forge.queue(Some("r")).unwrap().as_array().unwrap().iter().find(|b| b["ref"] == "refs/heads/agent/a").cloned().unwrap();
+        assert_eq!(row["waits"][0]["text"], "Dropped: taken out of the queue by alex: not today. Queue it again when ready.", "{row}");
+    }
+
+    #[test]
+    fn a_branch_with_no_common_history_is_dropped_and_the_one_behind_it_merges() {
+        let f = fx();
+        f.git(&["checkout", "-q", "--orphan", "agent/orphan"]);
+        std::fs::write(f.d.path().join("w/orphan.txt"), "its own").unwrap();
+        f.git(&["add", "orphan.txt"]);
+        f.git(&["commit", "-qm", "a history of its own"]);
+        f.publish("agent/orphan");
+        f.commit("agent/b", Some("main"), "b");
+        f.queue("agent/orphan");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let dropped = f.entry("agent/orphan");
+        assert_eq!(dropped.state, "dropped");
+        assert!(dropped.why.starts_with("no common history with main"), "{}", dropped.why);
+        let b = f.entry("agent/b");
+        f.note_on(b.sha.as_deref().unwrap(), &cand_ref(&b), "pass", 22, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/b").state, "merged");
+        let (row, _) = board_row(&f, "agent/orphan");
+        assert!(row["waits"][0]["text"].as_str().unwrap().ends_with("push."), "queueing the same head again would not help: {row}");
+    }
+
+    #[test]
+    fn a_branch_held_by_one_ahead_of_it_lands_with_that_one() {
+        let f = fx();
+        f.commit_file("agent/a", Some("main"), "x", "a");
+        f.commit_file("agent/b", Some("agent/a"), "x", "b");
+        f.commit("agent/c", Some("main"), "c");
+        f.queue("agent/b");
+        f.queue("agent/a");
+        f.queue("agent/c");
+        step(&f.forge).unwrap();
+        let held = f.entry("agent/a");
+        assert!(held.open() && held.why.starts_with("lands with agent/b"), "{} {}", held.state, held.why);
+        let c = f.entry("agent/c");
+        f.note_on(c.sha.as_deref().unwrap(), &cand_ref(&c), "pass", 22, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        for branch in ["agent/a", "agent/b", "agent/c"] {
+            assert_eq!(f.entry(branch).state, "merged", "{branch}: {}", f.entry(branch).why);
+        }
+        assert!(f.entry("agent/a").why.starts_with("landed with agent/b"), "{}", f.entry("agent/a").why);
+        assert_eq!(f.git(&["ls-remote", f.bare.to_str().unwrap(), "refs/heads/agent/a"]), "", "its branch is archived");
+        let audit = f.forge.audit_show("r").unwrap().to_string();
+        assert!(audit.contains("\"landed_with\":\"refs/heads/agent/b\""), "{audit}");
+    }
+
+    #[test]
+    fn a_branch_held_by_one_that_is_dropped_gets_its_own_turn() {
+        let f = fx();
+        f.commit_file("agent/a", Some("main"), "x", "a");
+        f.commit_file("agent/b", Some("agent/a"), "x", "b");
+        f.queue("agent/b");
+        f.queue("agent/a");
+        step(&f.forge).unwrap();
+        let b = f.entry("agent/b");
+        f.note_on(b.sha.as_deref().unwrap(), &cand_ref(&b), "fail", 22, "2999-01-01T00:00:00Z");
+        f.main_green();
+        step(&f.forge).unwrap();
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/b").state, "dropped");
+        let a = f.entry("agent/a");
+        assert_eq!(a.state, "rebased", "{}", a.why);
+    }
+
+    #[test]
+    fn a_stacked_branch_landing_after_its_base_is_titled_with_its_own_subject() {
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "squash_title = \"first\"\n");
+        f.commit("agent/a", Some("main"), "a1");
+        f.commit("agent/a", None, "a2");
+        f.commit("agent/b", Some("agent/a"), "b");
+        // The base moves on after the stacked branch left it.
+        f.commit("agent/a", Some("agent/a"), "a3");
+        for (branch, run) in [("agent/a", 22), ("agent/b", 23)] {
+            f.queue(branch);
+            step(&f.forge).unwrap();
+            let e = f.entry(branch);
+            f.note_on(e.sha.as_deref().unwrap(), &cand_ref(&e), "pass", run, "2999-01-01T00:00:00Z");
+            step(&f.forge).unwrap();
+            assert_eq!(f.entry(branch).state, "merged", "{}", f.entry(branch).why);
+        }
+        let log = git_output(&f.bare, &["log", "--format=%s", "-2", "main"]).unwrap().stdout;
+        assert_eq!(String::from_utf8_lossy(&log).lines().collect::<Vec<_>>(), ["b", "a1"]);
+    }
+
+    #[test]
     fn a_when_green_request_queues_the_head_once_its_own_ci_passes() {
         // mf-6ub: a reviewer who approves a branch whose CI is still running records the request;
         // the branch joins the queue when that head passes, without their asking again.
@@ -3354,7 +3483,7 @@
         own(&f.forge, &f.owner, "r", "agent/drop", "it broke the build").unwrap();
         let (row, kinds) = board_row(&f, "agent/drop");
         assert_eq!(kinds, ["dropped"], "{row}");
-        assert_eq!(row["waits"][0]["text"], "Dropped: its author owned the batch's failure: it broke the build. Push a fix or queue it again.", "{row}");
+        assert_eq!(row["waits"][0]["text"], "Dropped: taken out of the queue by alex: it broke the build. Queue it again when ready.", "{row}");
         assert_eq!(row["waits"][0]["commit"], serde_json::Value::Null);
         // The places and the drops are read apart, so a row can be in both: queued, it has no drop.
         // Made here with an open entry older than the dropped one.
@@ -4901,27 +5030,27 @@
                 let from = if k == 0 { Some(main.as_str()) } else { None };
                 head = commit_as_author(&f, branch, from, &format!("{branch}-{k}"), msg, name, email, msg);
             }
-            let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+            let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
             bare_git(&f, &["log", "-1", "--format=%an|%ae|%cn|%ce", &cand])
         };
         let bot = ("dependabot[bot]", "49699333+dependabot[bot]@users.noreply.github.com", "bot commit");
         let who = squash_branch("agent/bot", &[bot, bot]);
         assert_eq!(who, "dependabot[bot]|49699333+dependabot[bot]@users.noreply.github.com|Alex Stapleton|alex@example.com", "all one bot: bot author, configured committer");
         let head = git::resolve(&f.bare, "refs/heads/agent/bot").unwrap().unwrap();
-        let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
         let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
         assert!(!msg.contains("Co-authored-by: dependabot[bot]"), "the author bot is not a co-author too: {msg}");
         let who = squash_branch("agent/bot-person", &[bot, ("Bob Person", "bob@example.com", "person commit")]);
         assert_eq!(who, "Alex Stapleton|alex@example.com|Alex Stapleton|alex@example.com", "bot with a person: configured author and committer");
         let head = git::resolve(&f.bare, "refs/heads/agent/bot-person").unwrap().unwrap();
-        let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
         let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
         assert!(msg.contains("Co-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"), "a bot beside another writer is a co-author, not a model/tool: {msg}");
         assert!(msg.contains("Co-authored-by: Bob Person <bob@example.com>"), "{msg}");
         let who = squash_branch("agent/not-bots", &[("dev-bot", "dev-bot@agents.invalid", "agent one"), ("abbot", "abbot@example.com", "abbot commit")]);
         assert_eq!(who, "Alex Stapleton|alex@example.com|Alex Stapleton|alex@example.com", "agents and people with bot in their name are not bots");
         let head = git::resolve(&f.bare, "refs/heads/agent/not-bots").unwrap().unwrap();
-        let cand = squash(&f.bare, &head, &main, Some(&main), None, None).unwrap().unwrap();
+        let cand = squash(&f.bare, &head, &main, Some(&main), None, &[], None).unwrap().unwrap();
         let msg = bare_git(&f, &["log", "-1", "--format=%B", &cand]);
         assert!(msg.contains("Co-authored-by: dev-bot <dev-bot@agents.invalid>") && msg.contains("Co-authored-by: abbot <abbot@example.com>"), "{msg}");
     }

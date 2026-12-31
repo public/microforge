@@ -2773,12 +2773,13 @@ fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
     })
 }
 
-/// Records a merge event durably (mf-vz3g). `key` is unique per repo and kind.
+/// Records a merge event durably (mf-vz3g), once per issue and commit: two branches of two issues
+/// can land at one commit (mf-l8hc).
 #[allow(clippy::too_many_arguments)]
 pub fn outbox_merge(c: &Connection, repo: &str, issue: &str, git_ref: &str, sha: &str, actor: &str, previous_main: Option<&str>, branch_named: bool, at: i64) -> Result<()> {
     c.execute(
         "INSERT OR IGNORE INTO issue_outbox (repo, kind, key, issue, git_ref, sha, actor, previous_main, branch_named, at) VALUES (?1, 'merge', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![repo, sha, issue, git_ref, sha, actor, previous_main, branch_named as i64, at],
+        params![repo, format!("{issue}:{sha}"), issue, git_ref, sha, actor, previous_main, branch_named as i64, at],
     )?;
     Ok(())
 }

@@ -1129,7 +1129,15 @@ impl Forge {
             }
         }
         // What it does to the branch in the queue (mf-u7z0), read before anyone is told of it.
-        let queue = (verdict == "changes").then(|| crate::merge_queue::changes_effect(self, repo_name, &repo, &full, &sha, &review.actor, review.role)).flatten();
+        let mut queue = (verdict == "changes").then(|| crate::merge_queue::changes_effect(self, repo_name, &repo, &full, &sha, &review.actor, review.role)).flatten();
+        // An approval that holds back from queueing undoes no earlier request (mf-bpnl): say what
+        // still stands, so the reviewer can withdraw it.
+        if verdict == "approve" && no_queue {
+            match crate::merge_queue::still_asked(self, repo_name, &full, &sha) {
+                Ok(said) => queue = said,
+                Err(e) => eprintln!("mf: {repo_name}: approving {full}: its queue request: {e:#}"),
+            }
+        }
         if verdict == "changes" {
             crate::wake::review_changes(&self.root, repo_name, &full, &sha, &p.actor(), review.comments.as_deref().unwrap_or(""));
         } else if queues_branch {
@@ -1195,6 +1203,37 @@ impl Forge {
         let changes = crate::change_requests::MfChangeRequests::new(&self.root, repo_name, &repo);
         let refs = crate::refs::BareRefs::new(&repo);
         self.merge_with(p, repo_name, branch, &approvals, &changes, &refs, None)
+    }
+
+    /// What main moving to `sha` does for a branch that landed in it: its Beads record, its
+    /// archive, the audit entry (`how`, completed here), its review closed and the merge notice.
+    /// For the branch merged, and for one the queue closes because that one held it (mf-l8hc).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn close_landed(&self, repo: &std::path::Path, p: &Principal, repo_name: &str, full: &str, sha: &str, previous_main: Option<&str>, mut how: Value, changes: &dyn crate::change_requests::ChangeRequests, refs: &dyn crate::refs::Refs) -> Value {
+        crate::wake::coordinator::merged(&self.root, repo_name, full, sha);
+        // Record the merge for its Beads comment and close now, directly after main moved and
+        // before archiving or the audit (mf-vz3g): a restart right after this merge still posts
+        // and closes once. A failure here is one log line and the merge still answers as merged.
+        crate::issues::record_merge(&self.root, repo_name, full, sha, &p.actor(), previous_main, chrono::Utc::now().timestamp());
+        let archived = match crate::archive::archive_landed(refs, full, sha) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("mf: archiving {full} after merge: {e:#}");
+                None
+            }
+        };
+        how["ref"] = json!(full);
+        how["sha"] = json!(sha);
+        how["previous_main"] = json!(previous_main);
+        how["archived"] = json!(archived);
+        let audit = self.audit(repo, p, "merge", how);
+        // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
+        let change = crate::change_requests::Change { repo: repo_name.to_string(), git_ref: full.to_string(), sha: sha.to_string(), actor: p.actor(), queued_by: None };
+        if let Err(e) = changes.landed(&change, sha) {
+            eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
+        }
+        crate::wake::merged(&self.root, repo_name, full, sha, &p.actor(), previous_main);
+        audit
     }
 
     /// `merge` through the given approvals and change-request adapters (the merge queue passes
@@ -1294,11 +1333,6 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
-        crate::wake::coordinator::merged(&self.root, repo_name, &full, &sha);
-        // Record the merge for its Beads comment and close now, directly after main moved and
-        // before archiving or the audit (mf-vz3g): a restart right after this merge still posts
-        // and closes once. A failure here is one log line and the merge still answers as merged.
-        crate::issues::record_merge(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref(), chrono::Utc::now().timestamp());
         mark_queue_dirty(&self.root.dir, repo_name);
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main
         // runs from, so a branch can't change what gets signed by merging.
@@ -1307,15 +1341,8 @@ impl Forge {
         {
             eprintln!("mf merge: recording main before {}: {e:#}", &sha[..12]);
         }
-        let archived = match crate::archive::archive_landed(refs, &full, &sha) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("mf: archiving {full} after merge: {e:#}");
-                None
-            }
-        };
-        let branch_head = head.unwrap_or(&sha);
-        let audit = self.audit(&repo, p, "merge", json!({ "ref": full, "sha": sha, "head": branch_head, "previous_main": main, "human_only": human_only, "approval": approval, "archived": archived }));
+        let how = json!({ "head": head.unwrap_or(&sha), "human_only": human_only, "approval": approval });
+        let audit = self.close_landed(&repo, p, repo_name, &full, &sha, main.as_deref(), how, changes, refs);
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![], candidate: None };
@@ -1323,12 +1350,6 @@ impl Forge {
             eprintln!("mf merge: queueing main's run: {e:#}");
         }
         let issue = issue_of(&full);
-        // The branch's review is closed: its name's next review starts a new one (mf-t50.1).
-        let change = crate::change_requests::Change { repo: repo_name.to_string(), git_ref: full.clone(), sha: sha.clone(), actor: p.actor(), queued_by: None };
-        if let Err(e) = changes.landed(&change, &sha) {
-            eprintln!("mf: {repo_name}: closing {full}'s review ref: {e:#}");
-        }
-        crate::wake::merged(&self.root, repo_name, &full, &sha, &p.actor(), main.as_deref());
         // An approved branch main just moved past hears from its owner wake-up (mf-wbi.2).
         crate::wake::main_moved(&self.root, repo_name, &sha, main.as_deref(), Some(&full));
         // Mirrors configured with on_merge push off the merge's path (mf-msg): the merge never

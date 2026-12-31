@@ -1210,6 +1210,21 @@ fn pending_for(c: &rusqlite::Connection, repo: &str, git_ref: &str) -> rusqlite:
     .optional()
 }
 
+/// What an approval that doesn't queue leaves standing (mf-bpnl): the branch already in the
+/// queue, or a `--when-green` request for `sha`, with who asked and when. Neither waits for an
+/// approval: a request queues its head when that head's CI passes.
+pub(crate) fn still_asked(forge: &Forge, repo: &str, full: &str, sha: &str) -> Result<Option<String>> {
+    let branch = full.trim_start_matches("refs/heads/");
+    let held = if let Some(e) = load(forge)?.into_iter().find(|e| e.open() && e.repo == repo && e.git_ref == full) {
+        format!("it is already in the merge queue (queued by {} at {})", e.by, e.added)
+    } else if let Some(w) = when_green_for(forge, repo, full)?.filter(|w| w.sha == sha) {
+        format!("an earlier --when-green request by {} ({}) still stands: it queues once its CI passes and nothing else holds it", w.by, w.at)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(format!("{held}; mf unqueue {branch} -m \"<why>\" withdraws it")))
+}
+
 /// Whether the queue's latest entry for `git_ref` was dropped on exactly `sha`, the head it had
 /// accepted (mf-hqyz): its owner and queuer already heard `queue_dropped`, so a merge-ready notice
 /// for the same head is skipped. A head it never accepted (moved to after queueing) is not this,
@@ -1722,9 +1737,11 @@ pub fn places(forge: &Forge) -> Vec<(String, String, usize, Entry)> {
 /// stacked on one. Then only `head`'s own changes since `below` go onto `base` (mf-uar, 2026-12-09: a
 /// branch stacked on another in one batch always conflicted, because the lower branch's original
 /// commits and its squashed candidate brought the same changes twice).
+/// `others`: the heads of the other branches the queue has had; a commit one of those carries
+/// doesn't title the squash (`own_commits`).
 /// `pusher`: the wicket caller recorded as the branch's last pusher (mf-d9bo), credited when the
 /// repo sets `commit_author`.
-fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>, pusher: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
+fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option<&str>, others: &[String], pusher: Option<&str>) -> Result<std::result::Result<String, Vec<String>>> {
     let below = below.filter(|b| git::is_ancestor(repo, b, head).unwrap_or(false));
     let onto = stacked_onto(repo, base, below)?;
     let tree = match merge_tree(repo, &onto, head)? {
@@ -1734,15 +1751,38 @@ fn squash(repo: &Path, head: &str, base: &str, main: Option<&str>, below: Option
     let commits = branch_commits(repo, head, main, below)?;
     let conf = crate::repoconf::RepoConfig::load_or_default(repo);
     let title = conf.squash_title();
+    let own = own_commits(repo, &commits, head, main, others)?;
     if let Some(ca) = conf.commit_author() {
-        let (msg, author) = credited_message(repo, &commits, head, &ca, pusher, title)?;
+        let (msg, author) = credited_message(repo, &commits, &own, head, &ca, pusher, title)?;
         return Ok(Ok(commit_squashed_as(repo, &tree, base, &author, &ca, &msg)?));
     }
-    let (msg, authors) = squash_message(repo, &commits, head, title)?;
+    let (msg, authors) = squash_message(repo, &commits, &own, head, title)?;
     Ok(Ok(commit_squashed(repo, &tree, base, &authors, &msg)?))
 }
 
-/// The subject a squash is titled with, from the subjects of `branch_commits` in order: the first
+/// The commits of `commits` that are this branch's to be titled by (mf-3cq4): not those it shares
+/// with another branch of `others`, as with the one it is stacked on once that has landed as a
+/// squash of its own, even if it moved on since. A branch stacked on this one holds all of it, so
+/// says nothing. All of them when that leaves none.
+fn own_commits(repo: &Path, commits: &[String], head: &str, main: Option<&str>, others: &[String]) -> Result<Vec<String>> {
+    // An old head may have been pruned: ignored, not the whole list lost.
+    let list = |args: &[String]| -> Result<std::collections::HashSet<String>> {
+        let all: Vec<&str> = ["rev-list", "--ignore-missing"].into_iter().chain(args.iter().map(String::as_str)).collect();
+        Ok(String::from_utf8_lossy(&git_output(repo, &all)?.stdout).lines().map(str::to_string).collect())
+    };
+    if others.is_empty() {
+        return Ok(commits.to_vec());
+    }
+    let above = list(&[vec!["--ancestry-path".to_string(), format!("^{head}")], others.to_vec()].concat())?;
+    let mut args = vec![head.to_string()];
+    args.extend(main.iter().map(|m| format!("^{m}")));
+    args.extend(others.iter().filter(|o| *o != head && !above.contains(*o)).map(|o| format!("^{o}")));
+    let left = list(&args)?;
+    let own: Vec<String> = commits.iter().filter(|c| left.contains(*c)).cloned().collect();
+    Ok(if own.is_empty() { commits.to_vec() } else { own })
+}
+
+/// The subject a squash is titled with, from the subjects of its `own_commits` in order: the first
 /// commit's or the last's, as the repo's `squash_title` says (mf-9r2u).
 fn squash_title_of(subjects: &[String], title: crate::repoconf::SquashTitle) -> Option<&str> {
     use crate::repoconf::SquashTitle;
@@ -1765,6 +1805,7 @@ fn pusher_of(forge: &Forge, repo_name: &str, git_ref: &str) -> Option<String> {
 fn credited_message(
     repo: &Path,
     commits: &[String],
+    own: &[String],
     head: &str,
     ca: &(String, String),
     pusher: Option<&str>,
@@ -1784,7 +1825,8 @@ fn credited_message(
     }
     let sifted = credit::sift(&bodies);
     let mut msg = String::new();
-    if let Some(heading) = squash_title_of(&subjects, title) {
+    let titles: Vec<String> = commits.iter().zip(&subjects).filter(|(c, _)| own.contains(c)).map(|(_, s)| s.clone()).collect();
+    if let Some(heading) = squash_title_of(&titles, title) {
         msg.push_str(heading);
         msg.push('\n');
         if commits.len() > 1 {
@@ -1885,6 +1927,7 @@ fn commit_field(repo: &Path, commit: &str, field: &str) -> Result<String> {
 fn squash_message(
     repo: &Path,
     commits: &[String],
+    own: &[String],
     head: &str,
     title: crate::repoconf::SquashTitle,
 ) -> Result<(String, Vec<(String, String)>)> {
@@ -1898,7 +1941,8 @@ fn squash_message(
         let subject = &subjects[k];
         let body = commit_field(repo, c, "%b")?;
         if k == 0 {
-            msg.push_str(squash_title_of(&subjects, title).unwrap_or(""));
+            let titles: Vec<String> = commits.iter().zip(&subjects).filter(|(c, _)| own.contains(c)).map(|(_, s)| s.clone()).collect();
+            msg.push_str(squash_title_of(&titles, title).unwrap_or(""));
             msg.push('\n');
             if commits.len() > 1 {
                 msg.push_str(&format!("\n{} commits, squashed by the merge queue; each one's message follows, in order.\n", commits.len()));
@@ -2710,10 +2754,15 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
     let approvals = crate::approvals::MfApprovals::new(&forge.root);
     let seams = QueueSeams { refs: &refs, ci: &ci, changes: &changes, approvals: &approvals };
     let head = refs.resolve(&e.git_ref)?.or(e.head.clone()).unwrap_or_default();
-    drop_entry(forge, repo, &seams, &r, e, e.head.clone().as_deref(), format!("its author owned the batch's failure: {why}"));
-    // Owned is named: the branches sharing its files hear of it (mf-gey1).
-    let how = json!({ "how": "owned", "reason": why, "read": format!("mf status {}", e.git_ref.trim_start_matches("refs/heads/")) });
-    crate::wake::queue_failed_nearby(&forge.root, repo, &e.git_ref, &head, how);
+    // An entry still waiting its turn was in no run: taking it out is no failure (mf-bpnl).
+    let waiting = e.state == "queued";
+    let said = if waiting { format!("taken out of the queue by {}: {why}", p.actor()) } else { format!("its author owned the batch's failure: {why}") };
+    drop_with(forge, repo, &seams, &r, e, e.head.clone().as_deref(), said, json!({ "by": p.actor() }));
+    if !waiting {
+        // Owned is named: the branches sharing its files hear of it (mf-gey1).
+        let how = json!({ "how": "owned", "reason": why, "read": format!("mf status {}", e.git_ref.trim_start_matches("refs/heads/")) });
+        crate::wake::queue_failed_nearby(&forge.root, repo, &e.git_ref, &head, how);
+    }
     let e = e.clone();
     save_changed(forge, &[&e])?;
     crate::base::mark_queue_dirty(&forge.root.dir, repo);
@@ -3342,6 +3391,7 @@ fn standing_chain(
     let refs = seams.refs;
     let mut chain: Vec<(usize, String, Option<String>)> = vec![];
     let mut below = main.map(str::to_string);
+    let mut heads: Vec<(String, String)> = vec![];
     for &i in idx {
         let e = &mut q[i];
         if !e.open() {
@@ -3360,7 +3410,14 @@ fn standing_chain(
             continue;
         }
         let stacked = e.state == "rebased" && e.head.as_deref() == Some(head.as_str()) && e.base.is_some() && e.base == below;
-        let Some(cand) = e.sha.clone().filter(|_| stacked) else { break };
+        let Some(cand) = e.sha.clone().filter(|_| stacked) else {
+            // Held by one below (mf-l8hc): no candidate of its own, and no end to the chain.
+            if e.state == "queued" && held_by(repo, &head, &heads).is_some() {
+                continue;
+            }
+            break;
+        };
+        heads.push((head, e.git_ref.clone()));
         chain.push((i, cand.clone(), ci_status_of(seams.ci, &cand, &e.added, e.died)?));
         below = Some(cand);
     }
@@ -3463,7 +3520,8 @@ fn merge_passing_batch(
         if *cand != head {
             refs.swap(&e.git_ref, Some(cand), Some(&head), "mf merge queue: the tested candidate")?;
         }
-        let p = Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        let p = entry_principal(e);
+        let before = main.clone();
         match forge.merge_with(&p, &e.repo, &e.git_ref, approvals, changes, refs, Some(&head)) {
             Ok(_) => {
                 apply_verdict(forge, name, batch, settings, true, Some(&head))?;
@@ -3473,6 +3531,8 @@ fn merge_passing_batch(
                 *main = Some(cand.clone());
                 merged += 1;
                 clear_streak(forge, name);
+                let with = e.git_ref.clone();
+                land_held(forge, name, repo, refs, changes, q, &with, &head, cand, before.as_deref());
             }
             // What lands is the candidate, checked against main (mf-o17n). When main changed a
             // protected file the branch changes too, the squash merged them and the signed change
@@ -4036,6 +4096,7 @@ fn rebuild_candidate(
     base: &Option<String>,
     main: Option<&str>,
     below: Option<&str>,
+    others: &[String],
     pusher: Option<&str>,
 ) -> Result<std::result::Result<String, Vec<String>>> {
     let kept = e.state == "rebased" && e.head.as_deref() == Some(head) && e.base == *base && e.sha.is_some();
@@ -4047,7 +4108,7 @@ fn rebuild_candidate(
         // Already one commit on its base: its own commit, and its CI counts, unless the repo
         // has `on: merge_queue` workflows its branch runs didn't run.
         Some(b) if one_commit_on(repo, head, b) && !crate::ci::workflow_files(repo, head).is_ok_and(|f| crate::workflow::has_merge_queue(&f)) => head.to_string(),
-        Some(b) => match squash(repo, head, b, main, below, pusher)? {
+        Some(b) => match squash(repo, head, b, main, below, others, pusher)? {
             Ok(new) => new,
             Err(files) => return Ok(Err(files)),
         },
@@ -4065,6 +4126,11 @@ fn rebuild_candidate(
     }
     e.sha = Some(cand.clone());
     Ok(Ok(cand))
+}
+
+/// Each branch the queue has had in `name`, with the head it had it at (mf-3cq4).
+fn branch_heads(q: &[Entry], name: &str) -> Vec<(String, String)> {
+    q.iter().filter(|e| e.repo == name).filter_map(|e| Some((e.git_ref.clone(), e.head.clone().or_else(|| e.approved.clone())?))).collect()
 }
 
 /// The open entries' candidates, stacked on main and each other: kept while they still stand on
@@ -4086,9 +4152,10 @@ fn rebuild_open_candidates(
     // not only the one directly below it (mf-gxe, 2026-12-09: mf-7ki sat on mf-em5 with mf-gc2 and
     // mf-j9m queued between them, and was dropped "conflicts with main"): with only the entry
     // directly below as `below`, its squash brought in changes the entries between already had.
-    let mut heads: Vec<String> = vec![];
+    let mut heads: Vec<(String, String)> = vec![];
     let mut ahead = 0usize;
     let mut stack: Vec<usize> = vec![];
+    let known = branch_heads(q, name);
     let cap = batch.current.unwrap_or(batch.size);
     let open: Vec<usize> = idx.iter().copied().filter(|&i| q[i].open()).take(cap).collect();
     if !open.is_empty() && batch.current.is_none() {
@@ -4102,7 +4169,8 @@ fn rebuild_open_candidates(
     let mut in_flight = false;
     for i in open {
         let e = &mut q[i];
-        if in_flight && e.state == "queued" {
+        let held = |head: &String| held_by(repo, head, &heads).is_some();
+        if in_flight && e.state == "queued" && !refs.resolve(&e.git_ref)?.as_ref().is_some_and(held) {
             e.why = "waiting for the next batch: the one ahead of it is under test".into();
             continue;
         }
@@ -4168,11 +4236,27 @@ fn rebuild_open_candidates(
                 continue;
             }
         }
+        // An entry ahead holds this whole branch (mf-l8hc): squashed onto that one's candidate it
+        // only conflicts with what was changed on top of it. It waits and lands with that one;
+        // if that one is dropped, this gets a candidate of its own.
+        if let Some(with) = held_by(repo, &head, &heads) {
+            set_ref(refs, &cand_ref(e), None);
+            e.state = "queued".into();
+            (e.head, e.sha, e.base) = (Some(head), None, None);
+            e.why = format!("lands with {}", with.trim_start_matches("refs/heads/"));
+            continue;
+        }
         // The nearest entry below whose head this branch holds: its head is the merge base its
         // squash needs, since everything between is already in `base`'s tree.
-        let below = heads.iter().rev().find(|h| git::is_ancestor(repo, h, &head).unwrap_or(false));
+        let below = heads.iter().rev().map(|(h, _)| h).find(|h| git::is_ancestor(repo, h, &head).unwrap_or(false));
         let pusher = pusher_of(forge, name, &e.git_ref);
-        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str), pusher.as_deref())? {
+        if let Some(b) = &base
+            && drop_unrelated(forge, name, seams, repo, e, b, &head)?
+        {
+            continue;
+        }
+        let others: Vec<String> = known.iter().filter(|(r, _)| *r != e.git_ref).map(|(_, h)| h.clone()).collect();
+        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str), &others, pusher.as_deref())? {
             Ok(cand) => cand,
             Err(files) => {
                 let on = if ahead > 0 { format!(" (with the {ahead} {} ahead of it in the queue)", if ahead == 1 { "branch" } else { "branches" }) } else { String::new() };
@@ -4188,11 +4272,58 @@ fn rebuild_open_candidates(
         if let Some(c) = e.sha.as_deref() {
             in_flight |= matches!(ci_status_of(seams.ci, c, &e.added, e.died)?.as_deref(), Some("queued") | Some("running")) || crate::store::spool_holds(&spool, name, c)?;
         }
-        heads.push(head);
+        heads.push((head, e.git_ref.clone()));
         ahead += 1;
         stack.push(i);
     }
     Ok(stack)
+}
+
+/// How a drop's reason starts for a branch that shares no commit with main (mf-ie3j).
+pub(crate) const UNRELATED: &str = "no common history with main";
+
+/// Drops `e` when its `head` shares no history with `base`: git refuses to merge the two, and as an
+/// error that would stop the repo's queue at this entry every step (mf-ie3j). Whether it did.
+fn drop_unrelated(forge: &Forge, name: &str, seams: &QueueSeams, repo: &Path, e: &mut Entry, base: &str, head: &str) -> Result<bool> {
+    let unrelated = git::merge_bases(repo, base, head)?.is_empty();
+    if unrelated {
+        drop_entry(forge, name, seams, repo, e, Some(head), format!("{UNRELATED}: rebase its changes onto main and push"));
+    }
+    Ok(unrelated)
+}
+
+/// The entry among `heads` (head, ref; those ahead) whose head holds `head`, nearest the front.
+fn held_by<'a>(repo: &Path, head: &str, heads: &'a [(String, String)]) -> Option<&'a str> {
+    heads.iter().find(|(h, _)| git::is_ancestor(repo, head, h).unwrap_or(false)).map(|(_, r)| r.as_str())
+}
+
+/// Who the queue acts as for `e`.
+fn entry_principal(e: &Entry) -> Principal {
+    Principal { user: e.on_behalf_of.clone().unwrap_or_else(|| e.by.clone()), role: Role::Agent, agent: e.on_behalf_of.as_ref().map(|_| e.by.clone()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false }
+}
+
+/// `with`'s `head` just merged as `cand` onto `before`: closes the entries whose branch it holds
+/// (mf-l8hc), whose commits are on main with it, as their own merge would. Each still has to be what
+/// the queue accepted, with no changes asked.
+#[allow(clippy::too_many_arguments)]
+fn land_held(forge: &Forge, name: &str, repo: &Path, refs: &dyn Refs, changes: &dyn crate::change_requests::ChangeRequests, q: &mut [Entry], with: &str, head: &str, cand: &str, before: Option<&str>) {
+    for e in q.iter_mut().filter(|e| e.open() && e.repo == name && e.git_ref != with) {
+        // Anything unread leaves the entry open: the next step judges it on its own. No error here,
+        // which would lose what the step knows of the merge just made.
+        let Ok(Some(own)) = refs.resolve(&e.git_ref) else { continue };
+        if !git::is_ancestor(repo, &own, head).unwrap_or(false) || unaccepted_head(forge, name, repo, e, &own, Some(cand)).is_some() || !matches!(queued_changes(forge, repo, e, &own), Ok((_, None))) {
+            continue;
+        }
+        if let Err(x) = refs.swap(&e.git_ref, Some(cand), Some(&own), "mf merge queue: landed with the branch that holds it") {
+            eprintln!("mf merge queue: {name}: {} landed with {with}, but its branch can't be moved: {x:#}", e.git_ref);
+            continue;
+        }
+        set_ref(refs, &cand_ref(e), None);
+        e.state = "merged".into();
+        e.why = format!("landed with {} as {}", with.trim_start_matches("refs/heads/"), &cand[..12]);
+        let how = json!({ "head": own, "landed_with": with });
+        forge.close_landed(repo, &entry_principal(e), name, &e.git_ref, cand, before, how, changes, refs);
+    }
 }
 
 /// Which of the stack's candidates has CI pending/failing, where the last known pass is, and the

@@ -1825,6 +1825,18 @@ mod tests {
     }
 
     #[test]
+    fn two_issues_landing_at_one_commit_each_keep_their_merge_row() {
+        let f = crate::testfx::fx();
+        set_beads_url(&f.forge.root, "http://127.0.0.1:9");
+        for branch in ["refs/heads/agent/mf-9-work", "refs/heads/agent/mf-8-work", "refs/heads/agent/mf-8-work"] {
+            record_merge(&f.forge.root, "r", branch, SHA, "alex", None, merge_at());
+        }
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let issues: Vec<_> = crate::store::outbox_rows(&c).unwrap().into_iter().filter_map(|r| r.issue).collect();
+        assert_eq!(issues, ["mf-9", "mf-8"]);
+    }
+
+    #[test]
     fn a_merge_row_survives_a_stop_before_the_worker_and_posts_and_closes_once_on_start() {
         let _h = test_hooks();
         let f = crate::testfx::fx();

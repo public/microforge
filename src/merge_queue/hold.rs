@@ -615,13 +615,17 @@ fn first_lane(
         }
     }
     let Some(i) = lane else { return Ok(()) };
+    let others: Vec<String> = branch_heads(q, name).into_iter().filter(|(r, _)| *r != q[i].git_ref).map(|(_, h)| h).collect();
     let e = &mut q[i];
     let Some(head) = seams.refs.resolve(&e.git_ref)? else {
         drop_entry(forge, name, seams, repo, e, None, "the branch is gone".into());
         return Ok(());
     };
+    if drop_unrelated(forge, name, seams, repo, e, main, &head)? {
+        return Ok(());
+    }
     let pusher = pusher_of(forge, name, &e.git_ref);
-    let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None, pusher.as_deref())? {
+    let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None, &others, pusher.as_deref())? {
         Ok(c) => c,
         Err(files) => {
             drop_entry(forge, name, seams, repo, e, Some(&head), format!("conflicts with main: {}", files.join(", ")));
@@ -1226,6 +1230,25 @@ mod tests {
         let cand = entry(&f, "agent/mf-9-fix").sha.unwrap();
         let msg = String::from_utf8_lossy(&git_output(&f.bare, &["log", "-1", "--format=%B", &cand]).unwrap().stdout).to_string();
         assert!(msg.contains("Co-authored-by: dev-lane <dev-lane@agents.invalid>"), "the first lane credits the pusher: {msg}");
+    }
+
+    #[test]
+    fn a_first_branch_with_no_common_history_is_dropped_during_a_hold() {
+        let f = fx();
+        failed_batch(&f);
+        let main = main_sha(&f);
+        note(&f, &main, MAIN, "fail", 40, &[("ci/test", "fail", &format!("{T} (run 40)"), None)]);
+        step(&f.forge).unwrap();
+        assert!(held(&f));
+        f.git(&["checkout", "-q", "--orphan", "agent/mf-9-orphan"]);
+        f.git(&["commit", "-qm", "a history of its own"]);
+        f.publish("agent/mf-9-orphan");
+        add(&f.forge, &f.owner, "r", &["agent/mf-9-orphan".to_string()], true).unwrap();
+        first(&f.forge, &f.owner, "r", &["agent/mf-9-orphan".to_string()]).unwrap();
+        step(&f.forge).unwrap();
+        let e = entry(&f, "agent/mf-9-orphan");
+        assert_eq!(e.state, "dropped", "{e:?}");
+        assert!(e.why.starts_with("no common history with main"), "{}", e.why);
     }
 
     #[test]

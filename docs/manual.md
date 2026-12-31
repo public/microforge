@@ -290,6 +290,7 @@ only the notes.
   once): as before.
   `squash_title = "first"` or `"last"` (default) chooses which commit's subject titles a squashed
   commit: the first commit the branch brings, or its last. The rest of the message is unchanged.
+  Commits that the branch it is stacked on already carries don't title it.
   Any other value counts as `"last"`, is logged once, and fails CI's config check. An older mf
   that doesn't know `squash_title` ignores the key, and its config check refuses it. A key this mf
   doesn't know in `.mf/config.toml` is ignored (logged once) when read, and refused by CI's config
