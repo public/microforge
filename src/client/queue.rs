@@ -115,7 +115,13 @@ impl Client {
     }
 
     pub fn ci_status(&self, repo: &str, branch: &str) -> Result<()> {
-        let v = self.ci(repo, branch)?;
+        let mut v = self.ci(repo, branch)?;
+        // The repo's connection to GitHub (mf-uaa4.1); an older server has none.
+        if let Ok(mut g) = self.get(&format!("/api/repos/{}/ci/github", enc(repo)))
+            && g["connection"].is_object()
+        {
+            v["github"] = g["connection"].take();
+        }
         let ann = self.get(&format!("/api/repos/{}/ci/annotations?ref={}", enc(repo), enc(branch))).unwrap_or(serde_json::Value::Null);
         self.print(&v, |v| {
             // A failed run's annotations come first (mf-i1t): the failed test, where, and why.
@@ -208,7 +214,7 @@ impl Client {
                     }
                 }
             }
-            for l in github_lines(v) {
+            for l in github_lines(v).into_iter().chain(connection_lines(&v["github"])) {
                 s.push_str(&format!("\n{l}"));
             }
             s
@@ -836,6 +842,50 @@ fn github_lines(v: &Value) -> Vec<String> {
     out
 }
 
+/// The repo's connection to GitHub (mf-uaa4.1), as `GET /api/repos/{r}/ci/github` gives it.
+fn connection_lines(c: &Value) -> Vec<String> {
+    if !c.is_object() {
+        return vec![];
+    }
+    let s = |k: &str| c[k].as_str();
+    let (name, reason) = (s("github"), s("reason"));
+    let mut out = vec![match (s("setting"), c["connected"] == true) {
+        (Some("set"), true) => format!("GitHub: connected to {}", s("url").or(name).unwrap_or("?")),
+        (Some("set"), false) => format!("GitHub: set up for {}, not used: {}", name.unwrap_or("?"), reason.unwrap_or("?")),
+        (Some("unreadable"), _) => format!("GitHub: not used: {}", reason.unwrap_or("its setting is unreadable")),
+        _ => match s("reads") {
+            Some(r) => format!("GitHub: mf reads the Actions runs of {r}; no job runs there and main is not pushed there"),
+            None => "GitHub: not connected".into(),
+        },
+    }];
+    let set = s("setting") == Some("set");
+    if set {
+        let jobs: Vec<&str> = c["jobs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        out.push(match (jobs.is_empty(), c["connected"] == true) {
+            (true, _) => "  no job runs there".into(),
+            (false, true) => format!("  jobs that run there: {}", jobs.join(", ")),
+            (false, false) => format!("  jobs set to run there, run here meanwhile: {}", jobs.join(", ")),
+        });
+    }
+    let main = &c["main"];
+    let at = |v: &Value| v.as_str().unwrap_or("?").replace('T', " ").replace('Z', " UTC");
+    match main["sha"].as_str() {
+        Some(sha) => out.push(format!("  main pushed {} to {} at {}", sha.get(..12).unwrap_or(sha), main["github"].as_str().unwrap_or("?"), at(&main["pushed_at"]))),
+        None if set && c["push_main"] == true => out.push("  main never pushed yet".into()),
+        None => {}
+    }
+    if set && c["push_main"] != true {
+        out.push("  main is not pushed there".into());
+    }
+    if main["behind_since"].is_string() {
+        let failures = main["failures"].as_u64().map(|n| format!(" ({n} failure(s) in a row)")).unwrap_or_default();
+        // Not said again when the first line already says it.
+        let error = main["error"].as_str().filter(|e| Some(*e) != reason).map(|e| format!(": {e}")).unwrap_or_default();
+        out.push(format!("  behind since {}{failures}{error}", at(&main["behind_since"])));
+    }
+    out
+}
+
 fn timed_parts(waited_s: Option<u64>, ran_s: Option<u64>, duration_s: Option<u64>) -> String {
     match (waited_s, ran_s) {
         (Some(w), Some(r)) => format!("ran {} after waiting {}", span(r), span(w)),
@@ -1421,6 +1471,24 @@ mod tests {
         assert!(attempt_lines(&json!({})).is_empty());
         let held = json!({ "paused": { "said": "paused by oval until 17:35 UTC: CI is draining" }, "attempts": [at(1, false, "no room: x")] });
         assert_eq!(start_lines(&held), ["paused by oval until 17:35 UTC: CI is draining", "start 1 at 16:04:11 on n1: no room: x"], "a drain's pause first");
+    }
+
+    #[test]
+    fn mf_ci_status_says_how_the_repo_stands_with_github() {
+        use super::connection_lines;
+        use serde_json::{Value, json};
+        let said = |c: Value| connection_lines(&c).join("\n");
+        let sha = "0123456789abcdef";
+        let pushed = json!({ "github": "o/r", "sha": sha, "pushed_at": "2026-12-31T10:00:00Z" });
+        assert_eq!(said(Value::Null), "", "an older server");
+        assert_eq!(said(json!({ "setting": "none", "connected": false, "main": {} })), "GitHub: not connected");
+        assert_eq!(said(json!({ "setting": "none", "connected": false, "reads": "o/r", "main": {} })), "GitHub: mf reads the Actions runs of o/r; no job runs there and main is not pushed there");
+        let set = |connected: bool, jobs: Value, push: bool, reason: Value, main: Value| json!({ "setting": "set", "connected": connected, "github": "o/r", "url": "https://github.com/o/r", "jobs": jobs, "push_main": push, "reason": reason, "main": main });
+        assert_eq!(said(set(true, json!(["ci/test", "ci/lint"]), true, Value::Null, pushed.clone())), "GitHub: connected to https://github.com/o/r\n  jobs that run there: ci/test, ci/lint\n  main pushed 0123456789ab to o/r at 2026-12-31 10:00:00 UTC");
+        assert_eq!(said(set(true, json!([]), false, Value::Null, json!({}))), "GitHub: connected to https://github.com/o/r\n  no job runs there\n  main is not pushed there");
+        assert_eq!(said(set(true, json!([]), true, Value::Null, json!({ "behind_since": "2026-12-31T10:00:00Z", "failures": 2, "error": "rejected" }))), "GitHub: connected to https://github.com/o/r\n  no job runs there\n  main never pushed yet\n  behind since 2026-12-31 10:00:00 UTC (2 failure(s) in a row): rejected");
+        assert_eq!(said(set(false, json!(["ci/test"]), true, json!("not listed"), json!({ "behind_since": "2026-12-31T10:00:00Z", "error": "not listed" }))), "GitHub: set up for o/r, not used: not listed\n  jobs set to run there, run here meanwhile: ci/test\n  main never pushed yet\n  behind since 2026-12-31 10:00:00 UTC");
+        assert_eq!(said(json!({ "setting": "unreadable", "connected": false, "reason": "its GitHub setting is unreadable: x", "main": {} })), "GitHub: not used: its GitHub setting is unreadable: x");
     }
 
     #[test]

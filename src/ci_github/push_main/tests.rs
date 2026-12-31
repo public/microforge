@@ -327,7 +327,7 @@ fn read(root: &Root) -> Facts {
 }
 
 fn yes(push_main: bool) -> Configured {
-    Configured::Yes { github: "public/microforge".into(), push_main }
+    Configured::Yes { github: "public/microforge".into(), jobs: vec!["ci/test".into()], push_main }
 }
 
 fn shown(root: &Root) -> String {
@@ -397,8 +397,9 @@ fn status_of_an_unreadable_setting_is_silent_until_main_has_been_pushed() {
     assert!(f.unused(root).is_some_and(|w| w.starts_with("its GitHub setting is unreadable: ")));
     assert_eq!(shown(root), "");
     keep(root, &pushed_state());
-    let lines = shown(root);
-    assert!(lines.starts_with(&format!("{HEAD}  main pushed 0123456789ab at 1970-01-01 00:00 UTC\n  GitHub not used: its GitHub setting is unreadable: .mf/github.toml on main")) && lines.ends_with('\n'), "{lines}");
+    let why = read(root).unused(root).unwrap();
+    assert!(why.starts_with("its GitHub setting is unreadable: .mf/github.toml on main"), "{why}");
+    assert_eq!(shown(root), format!("{HEAD}  main pushed 0123456789ab at 1970-01-01 00:00 UTC\n  GitHub not used: {why}\n"));
 }
 
 #[test]
@@ -407,4 +408,99 @@ fn status_of_an_unconfigured_repo_is_silent() {
     let r = read(&f.forge.root);
     assert_eq!((&r.setting, &r.main, r.listed(), r.unused(&f.forge.root)), (&Configured::No, &State::default(), false, None));
     assert_eq!(shown(&f.forge.root), "");
+}
+
+// mf-uaa4.1: the same facts as the API gives them to a repo's readers.
+
+fn api(root: &Root) -> serde_json::Value {
+    let listed = GithubRepos::load(root).ok().flatten().and_then(|r| r.get("r").map(str::to_string));
+    super::shown(root, &crate::store::open(&root.dir).unwrap(), "r", listed.as_deref()).unwrap()
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn the_api_names_the_repo_the_jobs_and_the_last_push() {
+    let t = setup(ON);
+    let root = &t.f.forge.root;
+    keep(root, &pushed_state());
+    assert_eq!(
+        api(root),
+        serde_json::json!({ "setting": "set", "connected": true, "github": "public/microforge", "url": "https://github.com/public/microforge", "reads": "public/microforge", "jobs": ["ci/test"], "push_main": true,
+            "main": { "github": "public/microforge", "sha": SHA, "pushed_at": "1970-01-01T00:00:00Z" } })
+    );
+}
+
+#[test]
+fn the_api_says_since_when_and_why_main_is_behind_and_only_while_it_is_pushed() {
+    let t = setup(ON);
+    let root = &t.f.forge.root;
+    let st = State { behind_since: Some(60), failures: 2, error: Some("git: To https://github.com/public/microforge\n ! [rejected] main -> main (non-fast-forward)\nerror: failed".into()), ..pushed_state() };
+    keep(root, &st);
+    let v = api(root);
+    assert_eq!((v["main"]["behind_since"].as_str(), v["main"]["failures"].as_u64()), (Some("1970-01-01T00:01:00Z"), Some(2)));
+    assert_eq!(v["main"]["error"], "git said: ! [rejected] main -> main (non-fast-forward)");
+    let t = setup("repo = \"public/microforge\"\njobs = [\"ci/test\"]\n");
+    keep(&t.f.forge.root, &st);
+    let v = api(&t.f.forge.root);
+    assert_eq!((v["push_main"].as_bool(), v["main"]["sha"].as_str(), v["main"]["behind_since"].as_str()), (Some(false), Some(SHA), None), "{v}");
+}
+
+#[test]
+fn the_api_says_why_a_setting_isnt_used_without_the_servers_own_words() {
+    let t = setup(ON);
+    let root = &t.f.forge.root;
+    let file = root.config.with_file_name(REPOS_FILE);
+    std::fs::write(&file, "[repos]\n").unwrap();
+    let v = api(root);
+    assert_eq!((v["connected"].as_bool(), v["reason"].as_str()), (Some(false), Some("r is not listed in github.toml")), "{v}");
+    // Its parse error would show other repos' lines and the server's path.
+    std::fs::write(&file, "[repos]\nsecret = ").unwrap();
+    let v = api(root);
+    assert_eq!(v["reason"], "github.toml is unreadable (the server's log says why)", "{v}");
+    assert!(!v.to_string().contains("secret"), "{v}");
+    for (why, said) in [
+        ("GitHub is off for this mf: node n1 refused", "GitHub is off for this mf (the server's log says why)"),
+        ("its GitHub box didn't run: gateway at /srv", "its GitHub box didn't run (the server's log says why)"),
+        ("making its box's directory: /srv/work: full", "making its box's directory (the server's log says why)"),
+        ("its GitHub setting is unreadable: git -C /srv/r.git failed", "its GitHub setting is unreadable (the server's log says why)"),
+        ("its GitHub box ended: node n1 lost /srv/nodes", "its GitHub box ended (the server's log says why)"),
+        ("mf.toml's [ci]: parsing /srv/mf.toml: secret", "mf.toml's [ci] (the server's log says why)"),
+        ("6 GitHub boxes are running already ([ci.spawn] github_boxes)", "all of mf's GitHub boxes are busy"),
+        ("no result from the GitHub box: /srv/work/result.json", "the server's log says why"),
+        ("something new about /srv", "the server's log says why"),
+        ("git: remote: blocked by node n1\nfatal: unable to access 'http://node.internal/'", "git's push failed (the server's log says why)"),
+        ("git: To https://github.com/o/r\n ! [rejected]        abc -> main (non-fast-forward)\nremote: node n1\nerror: failed", "git said: ! [rejected] abc -> main (non-fast-forward)"),
+        ("its GitHub box exited 2", "its GitHub box exited 2"),
+        ("git: no end after 120s", "git: no end after 120s"),
+        ("secret /srv is not listed in github.toml", "the server's log says why"),
+    ] {
+        assert_eq!(super::for_readers(why), said);
+    }
+}
+
+#[test]
+fn the_api_says_github_is_off_while_the_server_holds_it_off() {
+    // A repo of its own: the "off" memory is the process's.
+    let t = setup("repo = \"public/off-for-uaa41\"\njobs = [\"ci/test\"]\n");
+    let root = &t.f.forge.root;
+    std::fs::write(root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/off-for-uaa41\"\n").unwrap();
+    assert_eq!(api(root)["connected"], true);
+    set_off("public/off-for-uaa41", "no node may take its box");
+    let v = api(root);
+    assert_eq!((v["connected"].as_bool(), v["reason"].as_str()), (Some(false), Some("GitHub is off for this mf (the server's log says why)")), "{v}");
+}
+
+#[test]
+fn the_api_has_a_never_pushed_unreadable_settings_reason() {
+    let t = setup("repo = ");
+    let v = api(&t.f.forge.root);
+    assert_eq!((v["setting"].as_str(), v["connected"].as_bool(), &v["main"]), (Some("unreadable"), Some(false), &serde_json::json!({})), "{v}");
+    assert!(v["reason"].as_str().is_some_and(|w| w.starts_with("its GitHub setting is unreadable: .mf/github.toml on main") && !w.contains('\n')), "{v}");
+}
+
+#[test]
+fn the_api_says_a_repo_without_a_setting_is_not_connected() {
+    let f = fx();
+    assert_eq!(api(&f.forge.root), serde_json::json!({ "setting": "none", "connected": false, "main": {} }));
 }

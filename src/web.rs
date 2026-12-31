@@ -139,10 +139,13 @@ async function repos() {{
   const rs = await get('/api/repos');
   body.replaceChildren(mfSection('Repos', rs.map(r => ({{ name: link('/ui/ci/' + encodeURIComponent(r), r) }}))));
 }}
-let ghSeen = null;
 async function branches() {{
   document.getElementById('h').textContent = repo;
-  const bs = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/branches');
+  // Both are read before the page is drawn, so GitHub's runs never push mf's down later (mf-uaa4.1).
+  const [bs, gh] = await Promise.all([
+    get('/api/repos/' + encodeURIComponent(repo) + '/ci/branches'),
+    get('/api/repos/' + encodeURIComponent(repo) + '/ci/github').catch(() => ({{ failed: true }})),
+  ]);
   const branchHref = ref => '/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(ref));
   const mine = bs.map(b => ({{
     main: b.ref === 'refs/heads/main', live: live(b.status), at: Date.parse(b.started) || 0,
@@ -153,29 +156,23 @@ async function branches() {{
       sub: [b.summary, b.started ? when(b.started) : ''],
     }},
   }}));
-  // mf's own rows are drawn first: GitHub's never hold them back.
-  const draw = gh => {{
-    // A branch's page shows the runs on its head: a fork's run, or an older commit's, has no page.
-    const theirs = ((gh && gh.runs) || []).map(g => ({{
-      main: false, live: false, at: Date.parse(g.started) || 0,
-      row: {{
-        key: ['gh ' + g.run, g.status],
-        name: !g.head_repo && bs.some(b => b.ref === g.ref && b.sha === g.sha) ? link(branchHref(g.ref), short(g.ref)) : short(g.ref || ''),
-        end: status(g.status),
-        sub: [g.summary || '', g.started ? when(g.started) : '', ghMark(g), link(logHref(g.run), 'log of run ' + g.run), ...ghFacts(g)],
-      }},
-    }}));
-    // As the server orders mf's own: main, then what is live, then the newest.
-    const rows = [...mine, ...theirs].sort((a, b) => b.main - a.main || b.live - a.live || b.at - a.at).map(x => x.row);
-    const sections = [mfSection(theirs.length ? 'Runs' : 'Branches', rows)];
-    const trouble = gh && (gh.failed ? 'GitHub runs could not be read just now.' : gh.error && 'GitHub runs: ' + gh.error);
-    if (trouble) sections.push(el('p', trouble, 'mf-line'));
-    body.replaceChildren(...sections);
-    settle(body);
-  }};
-  draw(ghSeen);
-  ghSeen = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/github').catch(() => ({{ failed: true }}));
-  draw(ghSeen);
+  // A branch's page shows the runs on its head: a fork's run, or an older commit's, has no page.
+  const theirs = ((gh && gh.runs) || []).map(g => ({{
+    main: false, live: false, at: Date.parse(g.started) || 0,
+    row: {{
+      key: ['gh ' + g.run, g.status],
+      name: !g.head_repo && bs.some(b => b.ref === g.ref && b.sha === g.sha) ? link(branchHref(g.ref), short(g.ref)) : short(g.ref || ''),
+      end: status(g.status),
+      sub: [g.summary || '', g.started ? when(g.started) : '', ghMark(g), link(logHref(g.run), 'log of run ' + g.run), ...ghFacts(g)],
+    }},
+  }}));
+  // As the server orders mf's own: main, then what is live, then the newest.
+  const rows = [...mine, ...theirs].sort((a, b) => b.main - a.main || b.live - a.live || b.at - a.at).map(x => x.row);
+  const sections = [mfSection(theirs.length ? 'Runs' : 'Branches', rows)];
+  const trouble = gh && (gh.failed ? 'GitHub runs could not be read just now.' : gh.error && 'GitHub runs: ' + gh.error);
+  if (trouble) sections.push(el('p', trouble, 'mf-line'));
+  body.replaceChildren(...sections);
+  settle(body);
   if (bs.some(b => live(b.status))) setTimeout(() => branches().catch(e => say(e.message)), 5000);
 }}
 let job = null, logTimer = null, runTimer = null, ci = null, imported = [], sha = '', es = null, esErrorTimer = null, logPollError = false;

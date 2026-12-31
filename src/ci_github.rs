@@ -1142,7 +1142,7 @@ fn init_bare(repo: &Path, format: &str) -> Result<()> {
 
 /// What mf says when GitHub refuses main as no fast-forward, before git's own words (only the first
 /// 500 characters of a box's why are kept).
-const MAINS_PARTED: &str = "GitHub's main has commits that mf's main lacks, so nothing was pushed (mf never forces). Bring them into mf's main through an agent/ branch and review, or have the GitHub repository's owner reset its main to a commit of mf's main.";
+pub(crate) const MAINS_PARTED: &str = "GitHub's main has commits that mf's main lacks, so nothing was pushed (mf never forces). Bring them into mf's main through an agent/ branch and review, or have the GitHub repository's owner reset its main to a commit of mf's main.";
 
 impl BoxRequest {
     pub fn check(&self) -> Result<()> {

@@ -259,9 +259,9 @@ pub enum Configured {
     No,
     /// A file mf can't read: [`Facts::unused`] says why.
     Unreadable,
-    /// The GitHub repo it names, and whether main goes there. Not yet checked against the
-    /// server's list ([`Facts::unused`]).
-    Yes { github: String, push_main: bool },
+    /// The GitHub repo it names, the jobs that go there and whether main does. Not yet checked
+    /// against the server's list ([`Facts::unused`]).
+    Yes { github: String, jobs: Vec<String>, push_main: bool },
 }
 
 /// What mf knows of a repo's main on GitHub, from main and mf.db alone: reading it asks GitHub
@@ -279,7 +279,7 @@ pub struct Facts {
 pub fn facts(root: &Root, c: &Connection, repo: &str) -> Result<Facts> {
     let setting = match root.repo_path(repo).ok().map(|d| Setting::load(&d)) {
         None | Some(Ok(None)) => Configured::No,
-        Some(Ok(Some(s))) => Configured::Yes { github: s.repo, push_main: s.push_main },
+        Some(Ok(Some(s))) => Configured::Yes { github: s.repo, jobs: s.jobs, push_main: s.push_main },
         Some(Err(_)) => Configured::Unreadable,
     };
     Ok(Facts { repo: repo.into(), setting, main: load(c, repo)? })
@@ -309,6 +309,118 @@ impl Facts {
         }
         text
     }
+}
+
+/// The most jobs [`shown`] names, and the most of one name or reason.
+const JOBS_SHOWN: usize = 100;
+const TEXT_SHOWN: usize = 500;
+
+/// What a reader is told in place of words mf doesn't know to be safe: mf's log has them.
+const LOGGED: &str = "the server's log says why";
+
+/// A reason or a push's error as anyone who reads the repo may see it, on one line. Only what is
+/// known to hold nothing of the server's own (its paths, its nodes, other repos in [`REPOS_FILE`])
+/// passes: mf's own fixed sentences, what is wrong with this repo's setting or list entry, and
+/// git's line for a rejected ref. Anything else is [`LOGGED`].
+fn for_readers(why: &str) -> String {
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(TEXT_SHOWN).collect::<String>();
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let own = why.starts_with(&format!("{SETTING}: "))
+        || why.starts_with(&format!("its GitHub setting is unreadable: {SETTING} on main"))
+        || why.starts_with(&format!("{REPOS_FILE} lists "))
+        || why.strip_suffix(&format!(" is not listed in {REPOS_FILE}")).is_some_and(|repo| crate::config::valid_repo_name(repo).is_ok())
+        || why == format!("{REPOS_FILE} is missing beside mf.toml")
+        || why == "the GitHub box pushed nothing"
+        || why == "its GitHub box ran past its time"
+        || why.strip_prefix("its GitHub box exited ").is_some_and(number)
+        || why.strip_prefix("git: no end after ").and_then(|s| s.strip_suffix('s')).is_some_and(number);
+    if own {
+        return plain(why);
+    }
+    if why.ends_with("GitHub boxes are running already ([ci.spawn] github_boxes)") {
+        return "all of mf's GitHub boxes are busy".into();
+    }
+    // Git's words may quote whatever answered it (`remote:`, `fatal:` lines): only its line for
+    // the ref passes.
+    let parted = why.starts_with(MAINS_PARTED);
+    if parted || why.starts_with("git: ") {
+        let said: Vec<&str> = why.lines().map(str::trim).filter(|l| l.starts_with("! [rejected]") || l.starts_with("! [remote rejected]")).collect();
+        let said = if said.is_empty() { format!("git's push failed ({LOGGED})") } else { format!("git said: {}", said.join(" ")) };
+        return plain(&if parted { format!("{MAINS_PARTED} {said}") } else { said });
+    }
+    for what in [
+        &format!("{REPOS_FILE} is unreadable"),
+        "its GitHub setting is unreadable",
+        "GitHub is off for this mf",
+        "its GitHub box didn't run",
+        "its GitHub box ended",
+        "mf.toml's [ci]",
+        "making its box's directory",
+        "writing its request",
+        "writing its box's payload",
+    ] {
+        if why.strip_prefix(what).is_some_and(|rest| rest.starts_with(':')) {
+            return format!("{what} ({LOGGED})");
+        }
+    }
+    LOGGED.into()
+}
+
+/// `repo`'s connection to GitHub as the API gives it to whoever may read the repo (mf-uaa4.1).
+/// `listed` is the GitHub repo the server's list names for it, whose Actions runs mf reads.
+pub fn shown(root: &Root, c: &Connection, repo: &str, listed: Option<&str>) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let f = facts(root, c, repo)?;
+    let mut v = json!({});
+    let (setting, github, pushes) = match &f.setting {
+        Configured::No => ("none", None, false),
+        Configured::Unreadable => ("unreadable", None, false),
+        Configured::Yes { github, jobs, push_main } => {
+            v["jobs"] = json!(jobs.iter().take(JOBS_SHOWN).map(|j| j.chars().filter(|c| !c.is_control()).take(TEXT_SHOWN).collect::<String>()).collect::<Vec<_>>());
+            v["push_main"] = json!(push_main);
+            ("set", Some(github.as_str()), *push_main)
+        }
+    };
+    // "GitHub is off" is the running server's own memory, which `mf mirror status` hasn't.
+    let reason = f.unused(root).or_else(|| github.and_then(off).map(|why| format!("GitHub is off for this mf: {why}")));
+    let connected = setting == "set" && reason.is_none();
+    v["setting"] = json!(setting);
+    v["connected"] = json!(connected);
+    if let Some(g) = github.filter(|g| github_repo_ok(g)) {
+        v["github"] = json!(g);
+        v["url"] = json!(format!("https://github.com/{g}"));
+    }
+    if let Some(g) = listed {
+        v["reads"] = json!(g);
+    }
+    if let Some(why) = &reason {
+        v["reason"] = json!(for_readers(why));
+    }
+    let st = &f.main;
+    let mut main = json!({});
+    if let (Some(sha), Some(at)) = (&st.pushed, st.pushed_at) {
+        main["github"] = json!(st.github);
+        main["sha"] = json!(sha);
+        main["pushed_at"] = json!(iso(at));
+    }
+    // What the loop recorded about being behind stands only while it is meant to push.
+    if (pushes || setting == "unreadable")
+        && let Some(since) = st.behind_since
+    {
+        main["behind_since"] = json!(iso(since));
+        if st.failures > 0 {
+            main["failures"] = json!(st.failures);
+        }
+        if let Some(e) = &st.error {
+            main["error"] = json!(for_readers(e));
+        }
+    }
+    v["main"] = main;
+    Ok(v)
+}
+
+fn iso(t: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp(t, 0).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 /// `mf mirror status`'s lines: each repo whose main goes to GitHub.

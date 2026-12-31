@@ -399,7 +399,11 @@ only the notes.
   `mf ci log <run>` and `mf ci artifact <run>` read its logs and artifacts, `mf ci status <branch>`
   and the branch's CI page show the runs on its head. On those pages they are listed with mf's own runs
   and jobs, each marked as run on GitHub; the repo's CI page has the newest
-  (`GET /api/repos/<repo>/ci/github`). The first poll looks back a day. A fork's run says which
+  (`GET /api/repos/<repo>/ci/github`). That answer's `connection` (mf-uaa4.1) and
+  `mf ci status` also say, to whoever may read the repo, whether it is connected to GitHub and
+  to which repo, which jobs run there, main's last push there with its commit and time, since when
+  it is behind and why, and why a setting isn't used. What names the server's own paths or other
+  repos is left to the server's log. The first poll looks back a day. A fork's run says which
   repository it came from. Kept on `refs/notes/ci-github`, apart from mf's own results, **they are
   evidence only**: they never let a branch merge, hold main or the queue, change what mf said of a
   commit, quarantine a test or count in job times. A failure on main, or of a scheduled run, tells

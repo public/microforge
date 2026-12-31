@@ -607,7 +607,9 @@ pub fn recent(root: &Root, repo: &str, limit: usize) -> Result<Value> {
         m.insert("jobs".into(), jobs.into());
         runs.push(Value::Object(m));
     }
+    let connection = super::push_main::shown(root, &c, repo, github.as_deref())?;
     Ok(json!({
+        "connection": connection,
         "github": github.or_else(|| st.as_ref().map(|s| s.github.clone())),
         "last_ok": st.as_ref().and_then(|s| s.last_ok).and_then(|t| DateTime::from_timestamp(t, 0)).map(fmt),
         "error": st.as_ref().and_then(|s| s.error.clone()),

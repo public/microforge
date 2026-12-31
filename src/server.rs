@@ -1800,6 +1800,9 @@ mod tests {
         assert_eq!(get(&nogrant, stream), 403, "no grant on r: refused");
         assert_ne!(get(&granted, stream), 403, "a grant on r passes the check");
         assert_eq!(get(&nogrant, "/api/queue?repo=r"), 403, "the queue's repo filter reads by grants too");
+        // mf-uaa4.1: a repo's connection to GitHub is for its readers alone.
+        assert_eq!(get(&nogrant, "/api/repos/r/ci/github"), 403, "no grant on r: no GitHub facts");
+        assert_eq!(get(&granted, "/api/repos/r/ci/github"), 200);
         assert_eq!(get(&granted, "/api/queue?repo=r"), 200);
         // /api/watch, through its route (mf-uhqv review): refused without a grant; with one the
         // event stream opens (only its status line is read: it stays open).
