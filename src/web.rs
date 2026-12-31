@@ -40,10 +40,10 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
     }
     Some(match path {
         "mf.css" => (include_bytes!("../assets/mf.css"), CSS),
-        "log-view.css" => (include_bytes!("../assets/log-view.css"), CSS),
+        "run-output.css" => (include_bytes!("../assets/run-output.css"), CSS),
         "highlight.js" => (include_bytes!("../assets/highlight.js"), JS),
         "log-parser.js" => (include_bytes!("../packages/term-log/log-parser.js"), JS),
-        "log-view.js" => (include_bytes!("../assets/log-view.js"), JS),
+        "run-output.js" => (include_bytes!("../assets/run-output.js"), JS),
         "ma/ma.css" => (include_bytes!("../assets/ma/ma.css"), CSS),
         "ma/styles/fonts.css" => (include_bytes!("../assets/ma/styles/fonts.css"), CSS),
         "ma/styles/tokens.css" => (include_bytes!("../assets/ma/styles/tokens.css"), CSS),
@@ -61,9 +61,9 @@ pub fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
 pub fn ci_page() -> String {
     format!(
         r#"{PAGE_HEAD}
-<link rel="stylesheet" href="/ui/static/log-view.css">
+<link rel="stylesheet" href="/ui/static/run-output.css">
 <nav id="nav">{NAV_LOGO}</nav><h1 id="h">CI</h1><p id="sub"></p><div id="body"></div><p id="logbar" hidden></p><div id="logtools" hidden></div><div id="log" class="ma-dark log" hidden></div><div id="out"></div>
-<script src="/ui/static/log-parser.js"></script><script src="/ui/static/log-view.js"></script>
+<script src="/ui/static/log-parser.js"></script><script src="/ui/static/run-output.js"></script>
 <script>
 const parts = location.pathname.replace(/^\/ui\/ci\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
 const repo = parts[0], branch = parts.slice(1).join('/');
@@ -180,7 +180,7 @@ async function branches() {{
 }}
 let job = null, logTimer = null, runTimer = null, ci = null, imported = [], sha = '', es = null, esErrorTimer = null, logPollError = false;
 const stopStream = () => {{ clearTimeout(esErrorTimer); esErrorTimer = null; if (es) {{ es.close(); es = null; }} }};
-// The log (mf-ypd7) is log-view.js over log-parser.js: it appends what is new and leaves the rest.
+// The log (mf-ypd7) is run-output.js over log-parser.js: it appends what is new and leaves the rest.
 // A line's link names its run and job, so it says the same line after a newer run.
 const query = new URLSearchParams(location.search);
 let pinned = Number(query.get('run')) || null;
@@ -1390,11 +1390,18 @@ const rowNamed = n => document.getElementById('body').all().filter(e => e.tag ==
         // step and opens a failed one (mf-7n5), which the browser test above tries.
         let page = super::ci_page();
         let at = |s: &str| page.find(s).unwrap_or_else(|| panic!("the page has no {s}"));
-        assert!(at("<script src=\"/ui/static/log-parser.js\">") < at("<script src=\"/ui/static/log-view.js\">"));
-        assert!(at("<script src=\"/ui/static/log-view.js\">") < at("new MfLogView("));
-        for name in ["log-parser.js", "log-view.js"] {
+        assert!(at("<script src=\"/ui/static/log-parser.js\">") < at("<script src=\"/ui/static/run-output.js\">"));
+        assert!(at("<script src=\"/ui/static/run-output.js\">") < at("new MfLogView("));
+        for name in ["log-parser.js", "run-output.js", "run-output.css"] {
             assert!(super::asset(name).is_some(), "{name} is served");
         }
+        assert!(page.contains("/ui/static/run-output.css"));
+        // EasyPrivacy blocks both script names, breaking the run log in common ad blockers.
+        for name in ["log-view.js", "logview.js"] {
+            assert!(super::asset(name).is_none(), "blocked name {name} must not be served");
+            assert!(!page.contains(name), "blocked name {name} must not be loaded");
+        }
+        assert!(!page.contains("/ui/static/log-view.css"));
         assert!(!page.contains("400000"), "nothing of a log is cut");
     }
 
