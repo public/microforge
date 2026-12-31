@@ -287,7 +287,7 @@ impl Runner {
         let dir = stage.path();
         // The commit, cloned here: the token stays on this machine.
         let work = dir.join("work");
-        let mut git = Command::new("git");
+        let mut git = crate::ci::checkout_git();
         git.args(["clone", "--quiet", "--no-checkout"]).arg(format!("{}/git/{repo}.git", self.client.url.trim_end_matches('/'))).arg(&work).env("GIT_TERMINAL_PROMPT", "0");
         let mut cfg = vec![];
         if let Some(t) = &self.client.token {
@@ -305,7 +305,7 @@ impl Runner {
             bail!("cloning {repo}: {}", String::from_utf8_lossy(&o.stderr).trim());
         }
         for args in [vec!["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", sha], vec!["remote", "remove", "origin"]] {
-            let o = Command::new("git").arg("-C").arg(&work).args(&args).output()?;
+            let o = crate::ci::checkout_git().arg("-C").arg(&work).args(&args).output()?;
             if !o.status.success() {
                 bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
             }

@@ -4075,8 +4075,16 @@ fn set_queue_candidate_env(env: &mut BTreeMap<String, String>, candidate: bool) 
 /// names the committer; with none configured git looks the machine's name up, and in a box with no
 /// network of its own that lookup waits out its 5 s timeout, once per git command that writes a
 /// ref (mf-8sr.7: 5 s of every CI run in the e2e tests, 12 s of a branch run's 6 s to its box).
-fn checkout_git() -> Command {
+///
+/// It runs no LFS filters, whatever the machine's system or global config says (mf-xhkq):
+/// `git lfs install --system` makes a checkout fetch each LFS file from an origin that can't
+/// serve it, and fail. The checkout holds the pointers; `lfs: true` fills them from mf's store.
+/// `-c` wins over every config file, and the rest of the machine's config still counts.
+pub(crate) fn checkout_git() -> Command {
     let mut c = Command::new("git");
+    for kv in ["filter.lfs.process=", "filter.lfs.smudge=", "filter.lfs.clean=", "filter.lfs.required=false"] {
+        c.args(["-c", kv]);
+    }
     c.env("GIT_COMMITTER_NAME", "microforge").env("GIT_COMMITTER_EMAIL", "mf@localhost").env("GIT_AUTHOR_NAME", "microforge").env("GIT_AUTHOR_EMAIL", "mf@localhost");
     c
 }
@@ -4424,6 +4432,44 @@ mod tests {
             String::from_utf8_lossy(&o.stdout).trim().to_string()
         };
         assert!(ident(checkout_git()).starts_with("microforge <mf@localhost> "), "{}", ident(checkout_git()));
+    }
+
+    /// A machine with `git lfs install --system` (or --global) doesn't run the filters on a job's
+    /// checkout (mf-xhkq): it holds the pointer as committed. The filters here always fail, as
+    /// git-lfs does when the clone's origin can't serve it.
+    #[test]
+    fn a_jobs_checkout_runs_no_lfs_filters() {
+        let t = tempfile::tempdir().unwrap();
+        let config = t.path().join("gitconfig");
+        std::fs::write(&config, "[filter \"lfs\"]\n\tprocess = false\n\tsmudge = false\n\tclean = false\n\trequired = true\n").unwrap();
+        let (src, work) = (t.path().join("src"), t.path().join("work"));
+        let git = |mut c: std::process::Command, dir: &Path, args: &[&str]| {
+            let o = c.arg("-C").arg(dir).args(args).env_remove("GIT_CONFIG_NOSYSTEM").env("HOME", t.path()).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let plain = || {
+            let mut c = std::process::Command::new("git");
+            c.env("GIT_CONFIG_SYSTEM", "/dev/null").env("GIT_CONFIG_GLOBAL", "/dev/null");
+            c
+        };
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 1\n";
+        std::fs::create_dir(&src).unwrap();
+        git(plain(), &src, &["init", "--quiet"]);
+        std::fs::write(src.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        std::fs::write(src.join("a.bin"), pointer).unwrap();
+        git(plain(), &src, &["add", "."]);
+        git(plain(), &src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "c"]);
+        for (var, other) in [("GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL"), ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")] {
+            let ci = || {
+                let mut c = checkout_git();
+                c.env(var, &config).env(other, "/dev/null");
+                c
+            };
+            let _ = std::fs::remove_dir_all(&work);
+            git(ci(), t.path(), &["clone", "--quiet", "--no-local", "--no-checkout", src.to_str().unwrap(), work.to_str().unwrap()]);
+            git(ci(), &work, &["checkout", "--quiet", "--detach", "HEAD"]);
+            assert_eq!(std::fs::read_to_string(work.join("a.bin")).unwrap(), pointer, "{var}");
+        }
     }
 
     #[test]

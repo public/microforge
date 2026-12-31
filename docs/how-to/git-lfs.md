@@ -55,10 +55,8 @@ jobs:
       - run: cargo test
 ```
 
-mf's own machine checks out every job except a runner's, box jobs too. It must not have
-git-lfs's filters set system-wide, as Debian's `git-lfs` package sets them. With them, mf's
-checkout of a repo with LFS files fails with `could not check out ... smudge filter lfs failed`.
-Take them out with `sudo git lfs uninstall --system`.
+A job's checkout, mf's or a runner's, runs no git-lfs filters, even where git-lfs is installed
+system-wide or for the user. So git-lfs on the machine doesn't change what a job sees.
 
 ## Run the store
 
