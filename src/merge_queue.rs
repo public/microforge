@@ -45,7 +45,7 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
     pub added: String,
-    /// queued | rebased | merged | dropped
+    /// queued | rebased | merged | dropped | archived | unqueued
     pub state: String,
     /// What happened last, for people.
     #[serde(default)]
@@ -464,7 +464,7 @@ fn in_stack_order(v: Vec<Entry>) -> Vec<Entry> {
             if let Some(k) = rebased.iter().position(|o| on(o, e, &base)) {
                 return Some(k);
             }
-            base = rest.iter().find(|o| matches!(o.state.as_str(), "dropped" | "archived") && on(o, e, &base))?.base.clone();
+            base = rest.iter().find(|o| matches!(o.state.as_str(), "dropped" | "archived" | "unqueued") && on(o, e, &base))?.base.clone();
         }
         None
     };
@@ -1198,12 +1198,16 @@ pub fn when_green_for(forge: &Forge, repo: &str, git_ref: &str) -> Result<Option
 /// The pending `--when-green` request for one branch, from a root (for callers with no Forge).
 pub fn when_green_for_root(root: &Root, repo: &str, git_ref: &str) -> Result<Option<WhenGreen>> {
     let c = db_root(root)?;
-    Ok(c.query_row(
+    Ok(pending_for(&c, repo, git_ref)?)
+}
+
+fn pending_for(c: &rusqlite::Connection, repo: &str, git_ref: &str) -> rusqlite::Result<Option<WhenGreen>> {
+    c.query_row(
         "SELECT repo, git_ref, sha, by, on_behalf_of, at, seen, seen_sha FROM when_green WHERE repo = ?1 AND git_ref = ?2",
         rusqlite::params![repo, git_ref],
         when_green_row,
     )
-    .optional()?)
+    .optional()
 }
 
 /// Whether the queue's latest entry for `git_ref` was dropped on exactly `sha`, the head it had
@@ -2714,6 +2718,83 @@ pub fn own(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) ->
     save_changed(forge, &[&e])?;
     crate::base::mark_queue_dirty(&forge.root.dir, repo);
     Ok(e)
+}
+
+/// Withdraw a queue intent, not a failure. Keep the retired candidate's base in the row so
+/// the worker keeps the later candidates in stack order as it rebuilds them without this one.
+pub(crate) fn unqueue(forge: &Forge, p: &Principal, repo: &str, branch: &str, why: &str) -> crate::base::Result<Value> {
+    use crate::base::Error;
+    let why = why.trim();
+    if why.is_empty() {
+        return Err(Error::BadRequest("unqueue needs a reason (-m)".into()));
+    }
+    if branch.starts_with("refs/") && !branch.starts_with("refs/heads/") {
+        return Err(Error::BadRequest("ref must name a branch".into()));
+    }
+    let full = git::branch_ref(branch).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let _queue = FILE.lock().unwrap();
+    // A direct merge takes Forge.write, while the queue worker takes FILE first.
+    let _write = forge.write.lock().unwrap();
+    let dir = forge.repo(repo)?;
+    let refs = crate::refs::BareRefs::new(&dir);
+    let q = load(forge)?;
+    let latest = q.iter().filter(|e| e.repo == repo && e.git_ref == full).max_by_key(|e| e.id);
+    let entry = latest.filter(|e| e.open());
+    let c = db(forge)?;
+    let tx = crate::store::write_tx(&c).map_err(anyhow::Error::from)?;
+    let pending = pending_for(&tx, repo, &full).map_err(anyhow::Error::from)?;
+    let too_late = |why: &str| Error::Refused(json!({ "error": format!("cannot unqueue {branch}: {why}"), "ref": full }));
+    if entry.is_none() && pending.is_none() {
+        let why = if latest.is_some_and(|e| e.state == "merged") { "the queue entry already merged" } else { "no active queue entry or pending request remains" };
+        return Err(too_late(why));
+    }
+    // Main can have moved before a finished queue row was saved (e.g. a restart after landing).
+    // Check the recorded head too, including a squash merged directly and archived by a merge.
+    let main = refs.resolve(MAIN)?;
+    let head = entry.and_then(|e| e.approved.as_deref().or(e.head.as_deref()).or(e.sha.as_deref())).or_else(|| pending.as_ref().map(|w| w.sha.as_str()));
+    let candidate = entry.filter(|e| e.state == "rebased").and_then(|e| e.sha.as_deref());
+    for sha in [head, candidate].into_iter().flatten() {
+        if let Some(main) = &main
+            && refs.resolve(sha)?.is_some()
+            && git::is_ancestor(&dir, sha, main)?
+        {
+            return Err(too_late("the queued change already landed"));
+        }
+        if let Some(archived) = crate::archive::archive_ref(&full, sha)
+            && refs.resolve(&archived)?.as_deref() == Some(sha)
+        {
+            return Err(too_late("the queued change already merged"));
+        }
+    }
+    let remove = || -> rusqlite::Result<()> {
+        if let Some(e) = entry {
+            tx.execute("UPDATE merge_queue SET state = 'unqueued', why = ?1 WHERE id = ?2", rusqlite::params![format!("unqueued by {}: {why}", p.actor()), e.id])?;
+            // The worker skips empty queues. Release the frozen size here without recording a
+            // verdict or changing what the next batch learned from earlier verdicts.
+            tx.execute(
+                "UPDATE queue_batch_size SET current = NULL WHERE repo = ?1 AND current IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM merge_queue WHERE repo = ?1 AND state IN ('queued', 'rebased'))",
+                [repo],
+            )?;
+        }
+        tx.execute("DELETE FROM when_green WHERE repo = ?1 AND git_ref = ?2", rusqlite::params![repo, full])?;
+        clear_when_green_unreadable(&tx, repo, &full)
+    };
+    remove().map_err(anyhow::Error::from)?;
+    // Approved, green and unqueued is what the merge-ready sweep announces with "queue it": a head
+    // someone just held back counts as already told. A new head is announced as usual.
+    if let Some(tip) = refs.resolve(&full)? {
+        crate::store::mark_merge_ready_seen(&tx, repo, &full, &tip, chrono::Utc::now().timestamp())?;
+    }
+    tx.commit().map_err(anyhow::Error::from)?;
+    if let Some(e) = entry {
+        set_ref(&refs, &cand_ref(e), None);
+    }
+    let mut details = json!({ "ref": full, "why": why, "removed_entry": entry.is_some(), "cancelled_when_green": pending.is_some(), "sha": head, "candidate": candidate });
+    forge.audit(&dir, p, "merge_queue_unqueue", details.clone());
+    details["by"] = json!(p.actor());
+    crate::base::mark_queue_dirty(&forge.root.dir, repo);
+    Ok(details)
 }
 
 /// One candidate a repo's queue dropped in its current streak, as the stuck alert names it.

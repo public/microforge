@@ -993,6 +993,11 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             let e = crate::merge_queue::own(forge, p, r, branch, why).map_err(|e| Error::BadRequest(format!("{e:#}")))?;
             json_resp(200, &json!({ "dropped": e }))
         }
+        (Route::MergeQueueUnqueue, [r]) => {
+            let branch = body.get("ref").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("ref: the branch to unqueue".into()))?;
+            let why = body.get("why").and_then(Value::as_str).unwrap_or_default();
+            json_resp(200, &crate::merge_queue::unqueue(forge, p, r, branch, why)?)
+        }
         // An owner pauses and resumes a repo's queue (mf-zy1d). The table's RepoOwner need checks
         // the same; the arm keeps its own.
         (Route::MergeQueuePause | Route::MergeQueueResume | Route::MergeQueueRelease, [r]) if p.role != crate::config::Role::Owner => {
@@ -2309,6 +2314,35 @@ mod tests {
         says(&o, "--no-merge");
         says(&o, "review threads");
         says(&o, "owns its own branch's queue failure");
+    }
+
+    #[test]
+    fn unqueue_requires_queue_authority_and_a_reason_over_http() {
+        use crate::config::{NewToken, Role};
+        let f = crate::testfx::fx();
+        let root = f.forge.root.clone();
+        let dev = root.add_token("alex", Role::Agent, &NewToken { agent: Some("dev1".into()), repos: Some(vec!["r".into()]), no_merge: true, ..Default::default() }).unwrap();
+        let reviewer = root.add_token("alex", Role::Agent, &NewToken { agent: Some("rev1".into()), repos: Some(vec!["r".into()]), ..Default::default() }).unwrap();
+        f.commit("agent/a", Some("main"), "a.txt");
+        crate::merge_queue::add(&f.forge, &f.owner, "r", &["agent/a".into()], true).unwrap();
+        let url = serve_here(Forge::new(root));
+        let request = |token: &str, why: &str| {
+            match ureq::post(&format!("{url}/api/repos/r/merge-queue/unqueue"))
+                .set("Authorization", &format!("Bearer {token}"))
+                .send_json(json!({ "ref": "agent/a", "why": why }))
+            {
+                Ok(r) | Err(ureq::Error::Status(_, r)) => (r.status(), r.into_string().unwrap()),
+                Err(e) => panic!("unqueue request: {e}"),
+            }
+        };
+        assert_eq!(request(&dev, "not yet").0, 403);
+        assert_eq!(request(&reviewer, "  ").0, 400);
+        let (status, body) = request(&reviewer, "not yet");
+        assert_eq!(status, 200, "{body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["by"], "rev1");
+        assert_eq!(body["removed_entry"], true);
+        assert_eq!(request(&reviewer, "again").0, 409);
     }
 
     #[test]

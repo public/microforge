@@ -3070,6 +3070,89 @@
     }
 
     #[test]
+    fn unqueue_rebuilds_the_rest_of_a_batch_without_counting_a_drop() {
+        let f = fx();
+        let main = git::resolve(&f.bare, MAIN).unwrap().unwrap();
+        let a = f.commit("agent/a", Some("main"), "only-a");
+        let b = f.commit("agent/b", Some("main"), "only-b");
+        f.queue("agent/a");
+        f.queue("agent/b");
+        step(&f.forge).unwrap();
+        let removed = f.entry("agent/a");
+        let old_b = f.entry("agent/b");
+        assert_eq!(old_b.base, removed.sha);
+        let before = load_batch_size(&f.forge, "r").unwrap();
+        let old_candidate = old_b.sha.as_deref().unwrap();
+        f.note_on(old_candidate, &cand_ref(&old_b), "pass", 21, "2999-01-01T00:00:00Z");
+
+        let result = unqueue(&f.forge, &f.owner, "r", "agent/a", "wait for the release").unwrap();
+        assert_eq!(result["by"], "alex");
+        assert_eq!(result["why"], "wait for the release");
+        assert_eq!(f.entry("agent/a").state, "unqueued");
+        assert_eq!(f.entry("agent/a").why, "unqueued by alex: wait for the release");
+        let db = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::merge_ready_told(&db, "r", "refs/heads/agent/a", &a).unwrap(), "no \"ready to merge\" notice for it");
+        assert!(git::resolve(&f.bare, &cand_ref(&removed)).unwrap().is_none());
+        assert!(drops(&f.forge).is_empty());
+        let audit = f.forge.audit_show("r").unwrap().to_string();
+        assert!(audit.contains("merge_queue_unqueue") && audit.contains("wait for the release"), "{audit}");
+
+        step(&f.forge).unwrap();
+        assert_eq!(git::resolve(&f.bare, MAIN).unwrap().as_deref(), Some(main.as_str()), "a pass for the old stack cannot land either branch");
+        let rebuilt = f.entry("agent/b");
+        assert_eq!(rebuilt.base.as_deref(), Some(main.as_str()));
+        assert_ne!(rebuilt.sha.as_deref(), Some(old_candidate));
+        assert_eq!(git::resolve(&f.bare, "refs/heads/agent/a").unwrap().as_deref(), Some(a.as_str()));
+        assert_eq!(git::resolve(&f.bare, "refs/heads/agent/b").unwrap().as_deref(), Some(b.as_str()));
+        let after = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!((before.seen, before.bad), (after.seen, after.bad));
+
+        f.note_on(rebuilt.sha.as_deref().unwrap(), &cand_ref(&rebuilt), "pass", 22, "2999-01-01T00:00:00Z");
+        step(&f.forge).unwrap();
+        let err = unqueue(&f.forge, &f.owner, "r", "agent/b", "too late").unwrap_err();
+        assert!(err.to_string().contains("already merged"), "{err}");
+    }
+
+    #[test]
+    fn unqueue_the_last_entry_releases_the_batch_cap_without_changing_its_accounting() {
+        let f = fx();
+        f.commit("agent/a", Some("main"), "a");
+        f.queue("agent/a");
+        step(&f.forge).unwrap();
+        assert_eq!(f.entry("agent/a").state, "rebased");
+        let before = load_batch_size(&f.forge, "r").unwrap();
+        assert!(before.current.is_some(), "the batch has started");
+
+        unqueue(&f.forge, &f.owner, "r", "agent/a", "wait for the release").unwrap();
+        let after = load_batch_size(&f.forge, "r").unwrap();
+        assert_eq!(after.current, None);
+        assert_eq!((after.size, after.seen, after.bad), (before.size, before.seen, before.bad));
+    }
+
+    #[test]
+    fn unqueue_cancels_a_pending_request_but_a_new_ask_can_queue_the_same_head() {
+        let f = fx();
+        let branch = "refs/heads/agent/wg";
+        let sha = f.commit("agent/wg", Some("main"), "wg");
+        let (_, pending) = add_when_green(&f.forge, &f.owner, "r", &[branch.into()]).unwrap();
+        assert_eq!(pending.len(), 1);
+        let result = unqueue(&f.forge, &f.owner, "r", branch, "wait for the release").unwrap();
+        assert_eq!(result["cancelled_when_green"], true);
+        assert_eq!(result["removed_entry"], false);
+        assert!(when_green_for(&f.forge, "r", branch).unwrap().is_none());
+        let db = crate::store::open(&f.forge.root.dir).unwrap();
+        assert!(crate::store::merge_ready_told(&db, "r", branch, &sha).unwrap(), "no \"ready to merge\" notice for it");
+
+        f.note_on(&sha, branch, "pass", 21, "2999-01-01T00:00:00Z");
+        assert!(when_green_ci(&f.forge, "r", branch, &sha, "pass").unwrap().is_none());
+        sweep_when_green_all(&f.forge).unwrap();
+        assert!(load(&f.forge).unwrap().is_empty());
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().status, "pass");
+        let (added, _) = add_when_green(&f.forge, &f.owner, "r", &[branch.into()]).unwrap();
+        assert_eq!(added.len(), 1);
+    }
+
+    #[test]
     fn a_when_green_request_queues_the_head_once_its_own_ci_passes() {
         // mf-6ub: a reviewer who approves a branch whose CI is still running records the request;
         // the branch joins the queue when that head passes, without their asking again.

@@ -714,6 +714,16 @@ impl Client {
         Ok(())
     }
 
+    /// Withdraws a branch from the queue or cancels its pending request, without judging it.
+    pub fn unqueue(&self, repo: &str, branch: &str, why: &str) -> Result<()> {
+        let v = self.post(&format!("/api/repos/{}/merge-queue/unqueue", enc(repo)), json!({ "ref": branch, "why": why }))?;
+        self.print(&v, |v| {
+            let what = if v["removed_entry"].as_bool() == Some(true) { "removed from the merge queue" } else { "pending queue request cancelled" };
+            format!("{}: {what}: {}", branch.trim_start_matches("refs/heads/"), v["why"].as_str().unwrap_or(""))
+        });
+        Ok(())
+    }
+
     /// Pauses the repo's merge queue (mf-zy1d, owner only), saying why.
     pub fn queue_pause(&self, repo: &str, why: &str) -> Result<()> {
         let v = self.post(&format!("/api/repos/{}/merge-queue/pause", enc(repo)), json!({ "why": why }))?;

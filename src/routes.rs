@@ -94,6 +94,7 @@ routes! {
     RunnerBeat: Post "/api/ci/runner/jobs/{id}/beat" => Runner,
     RunnerDone: Post "/api/ci/runner/jobs/{id}/done" => Runner,
     MergeQueueOwn: Post "/api/repos/{r}/merge-queue/own" => RepoDev,
+    MergeQueueUnqueue: Post "/api/repos/{r}/merge-queue/unqueue" => RepoWrite,
     // An owner pauses and resumes a repo's queue (mf-zy1d).
     MergeQueuePause: Post "/api/repos/{r}/merge-queue/pause" => RepoOwner,
     MergeQueueResume: Post "/api/repos/{r}/merge-queue/resume" => RepoOwner,

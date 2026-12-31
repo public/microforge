@@ -656,6 +656,15 @@ enum Cmd {
         #[arg(short = 'm', long)]
         message: String,
     },
+    /// Withdraw one branch from the merge queue or cancel its pending --when-green request
+    ///
+    /// Example: mf unqueue agent/demo-1 -m "not ready to land"
+    Unqueue {
+        branch: String,
+        /// Why the branch should not land now.
+        #[arg(short = 'm', long)]
+        message: String,
+    },
     /// Show the person and role your token acts as
     ///
     /// Shows the token's user, agent name, role, grants and limits.
@@ -1554,7 +1563,7 @@ enum HookCmd {
 const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Start here", &["serve", "token", "repo", "setup", "whoami", "passkey", "git-credential", "help"]),
     ("Daily work", &["status", "commit", "outcome", "prime", "ci", "queue", "wait", "watch"]),
-    ("Review and merge", &["review", "approve", "merge", "own", "archive"]),
+    ("Review and merge", &["review", "approve", "merge", "unqueue", "own", "archive"]),
     ("Server", &["identity", "grant", "runner", "tag", "package"]),
     ("On the server's machine", &["config", "backup", "mirror", "lfs", "db", "person"]),
     ("Upkeep", &["update", "audit"]),
@@ -2441,6 +2450,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             let r = repo()?;
             c.own(&r, branch, message)?
         }
+        Cmd::Unqueue { branch, message } => client()?.unqueue(&repo()?, branch, message)?,
         Cmd::Whoami => client()?.whoami()?,
         Cmd::Wait { branch, timeout } => {
             let happened = client()?.wait(&repo()?, branch, Duration::from_secs(*timeout))?;

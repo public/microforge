@@ -12,6 +12,7 @@ mf merge --queue --force agent/a          # queue it although its own CI hasn't 
 mf queue                                  # the queue and your own branches (--all: every repository)
 mf queue --by-state                       # grouped by what each branch waits on
 mf own agent/a -m "the test failure is mine"
+mf unqueue agent/a -m "not ready to land"  # take one branch out, or end its --when-green request
 mf queue pause -m "maintenance"           # owners only
 mf queue resume                           # owners only
 mf queue release -m "why"                 # owners only: end a hold (main fails, or its run alone did)
@@ -24,6 +25,11 @@ mf queue release --rerun -m "why"         # run main alone once more instead
 - In a repository that names `reviewers`, `mf review approve` also records a `--when-green` request
   for the approved head (and queues it at once when its CI already passed). `--no-queue` opts out.
 - `mf own` is for the branch's queuer, its author or an owner.
+- `mf unqueue` is for whoever may queue the branch, and needs a reason. It judges nothing: approval
+  and CI results stay, it doesn't count as a drop, and `mf merge --queue` puts the branch back. The
+  branches behind it are rebuilt without it. mf sends no "ready to merge" notice for that head.
+  After the merge has happened it refuses. In the API it is `POST /api/repos/{repo}/merge-queue/unqueue`
+  with `ref` and `why`.
 - `mf queue pause` stops new candidates, runs, drops and merges until `mf queue resume`. A run already
   going finishes and is acted on after the resume, and `mf merge --queue` still takes branches. Both
   are audited. `mf queue` and the queue page say `paused by <who>: <why>`.
