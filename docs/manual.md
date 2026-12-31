@@ -6,7 +6,8 @@ HTTP, gates `main`, and runs CI. What it is and a first try are in the
 agents, a reviewer and the merge queue is in the [tutorial](tutorial.md); turning on web pages,
 passkeys and protecting a path is in [Web pages and passkeys](how-to/web-pages.md). Archiving old branches and
 getting them back is in [Archive and restore branches](how-to/archive-branches.md). Big files are in
-[Git LFS](how-to/git-lfs.md). How the queue batches and drops branches is in
+[Git LFS](how-to/git-lfs.md). Backups are in [Back up and restore](how-to/back-up-and-restore.md), and
+git gc in [Repo upkeep](how-to/repo-upkeep.md). How the queue batches and drops branches is in
 [The merge queue](explanation/merge-queue.md), with its commands and settings in
 [the reference](reference/merge-queue.md).
 
@@ -138,7 +139,8 @@ so an object store or a replica can serve the same files later. With `[retention
 (`log_days`, `versions`), mf serve removes CI logs older than `log_days` and every version of a
 package but the newest `versions` and the pinned ones, auditing each (`package_expire`); the
 next backup removes their package files' copies from the store; the copies of CI logs stay there
-(see Backup). Without it nothing is removed.
+(see [Back up and restore](how-to/back-up-and-restore.md#ci-logs)).
+Without it nothing is removed.
 
 ## CI run history
 
@@ -852,145 +854,6 @@ no room, and off however it ends).
 
 To run mf as a wicket program instead (a box, its data on a kept volume), see
 [deploy/wicket/README.md](../deploy/wicket/README.md).
-
-## Backups
-
-`deploy/backup.sh` writes one tarball per run to `~/.microforge-backups`
-(newest 14 kept): a git bundle per repo with every ref (branches, CI and
-review notes, Beads' `refs/dolt`) and `repos/<repo>.refs` listing every ref exactly, plus a
-consistent copy of `mf.db` (tokens; `mf db snapshot`, so `MF` must name the mf binary, which mf
-serve sets for its own backups; it refuses to run outside a live mf serve's box, since nothing on
-the host may open mf.db while mf runs: docs/incidents/2026-12-23-host-reader-sigbus.md, mf-axpi), `mf.toml` and the CI logs. With `MF_BACKUP_DEST=user@host:dir`
-it also rsyncs each one off the
-box, and packages (whose files never change) to `MF_BACKUP_DEST/packages/`
-incrementally rather than in every tarball. LFS objects are not in a tarball either: the LFS
-store is canonical and its cache refills on demand ([Git LFS](how-to/git-lfs.md)). `deploy/mf-backup.timer` runs it
-nightly; `deploy/restore.sh <tarball> <new-root> [<packages-dir>]` rebuilds a
-data root you can point `mf serve` at. The tarball is zstd where it's installed, else gzip;
-restore.sh takes either, and unpacks zstd with mf itself (`mf backup unpack`) so no zstd(1) is
-needed. It is made in one pass over what it holds: the CI logs and the small files
-are read where they are (tar follows links to them), so nothing is copied beside it but each repo's
-bundle and mf.db's consistent copy, which go when it does (mf-2xh: the logs were copied too, 426 MB
-a day). Without mf's env it makes full bundles; mf serve makes a weekly full backup and daily
-incremental ones relative to the previous successful backup (`repos/<repo>.inc.bundle`, with the
-previous refs as negatives when their commits still exist, and `repos/<repo>.refs` for deletions
-and moved refs). The base only advances after the tarball and its signed manifest are uploaded.
-A bundle is made before its refs listing, and an entry is written only when its object is in the
-bundle or the base chain (a ref moved or created while the backup ran is left out with a warning
-rather than naming an object the chain lacks); restore skips with a warning a `refs/mf/queue/*`
-entry whose object is absent (an ephemeral queue candidate) while any other missing ref fails.
-
-Where mf can't reach another machine by ssh (mf in a wicket box), mf.toml's `[backup]` has mf
-serve make one every `every_hours` itself, or at a fixed time of day in UTC with `at = "22:00"` (then `every_hours` must be 24; a backup is due once none has succeeded since that time, so its own length never moves the next one): it runs backup.sh, uploads the tarball and any package
-files the store lacks to an S3 store (`[backup.s3]`: endpoint, bucket, region, prefix, key id,
-and the file holding the secret; signed with SigV4), and keeps the newest `keep` tarballs there.
-`mf backup now` makes one at once. It makes a full backup every seven days and an incremental
-daily on the previous successful backup; each manifest names its `base` (none for a full).
-Retention keeps the newest `keep` tarballs plus every ancestor in a kept backup's chain, so it
-never drops the full a kept daily needs; if a kept backup's manifest cannot be read or verified,
-pruning deletes nothing and fails loudly. A backup that was killed leaves its working files in
-the backup directory (`.backup-XXXXXX/`, `.next-refs-*`, `.backup-log-<pid>.zst`,
-`.manifest-pkg-*`, `.upload-*`, `mf-backup-*.part`, and `<pid>` copies of `.backup-state`,
-`.backup-logs` and `.backup-logs-status`); each backup mf runs first removes those older than a day. mf also compresses the tarballs it makes with zstd
-in-process (`...tar.zst`, since a box has no zstd(1)) and keeps CI logs out of them: each finished
-log (settled for half an hour) goes up once as a zstd object,
-`logs/<repo>/<log>.~<sha256>.zst` (the object's own sha256, so a name used again with other
-content, as run numbers are after a restore, never overwrites; an older mf wrote
-`logs/<repo>/<log>.zst`, and those stay). The backup never deletes an object under `logs/`: the
-store keeps CI logs and test reports without limit. A manifest lists the size and sha256 of the
-logs the host still has (without the `.~<sha256>`, `fetch` writes them under their own names),
-not of those gone from it; a log gone, or replaced, moves from `.backup-logs` in the backup
-directory to `.backup-logs-gone` there, one JSON line with its name, key, size and sha256, only
-ever appended to. While `logs/` is missing or empty, the manifest lists what `.backup-logs` knows
-and the store still holds; a restored host with neither lists no log. The first backup uploads any
-existing finished logs (up to 5000 per run, so a large backlog spreads over later
-backups). Unsafe/unreadable logs are skipped with a warning, and an S3 error stops the log pass
-without failing the backup or its manifest (warnings are in the run summary and `mf backup
-status`). `mf backup fetch` downloads the chain's manifests and signatures, then its tarballs, then the
-restore kit and package files, and only with `--logs` the CI log objects last; without it the
-summary gives how many logs and bytes were left out and the `mf backup fetch --logs` command
-that adds them later into the same directory, naming the backup just fetched with `--name` so a
-newer backup appearing later does not change what the command brings. An interrupted fetch
-resumes, keeping files already there with the right size and sha256 (a mismatched file is refused,
-naming it and saying to delete it and run the command again); packages and logs download four at
-a time, every size and sha256 is checked, and it prints one progress line per stage. With
-`--logs` it brings the zstd log objects and a decompressed copy beside them; `restore.sh` copies
-the plain logs into `<new-root>/logs/` and prints the verification result. `verify_files` and
-`verify_restore` check any fetched log that is present against the manifest and its decompressed
-copy; missing logs are counted as missing (naming at most the first ten when some logs are
-present, and only the count when none are), not an error, so a verify or restore works without
-logs or with only some of them. For a backup with a manifest `restore.sh` copies only plain logs
-whose signed `F.zst` object is beside them, so leftovers of an interrupted fetch (`.part`,
-`.unzst.part`, an object with no plain copy) are not copied, and a real artifact named `foo.zst`
-(whose object is `foo.zst.zst`) is kept; `--unverified` copies logs as before. Each backup also puts what a
-restore from scratch needs at the
-top of the store, beside the tarballs rather than inside them: `RESTORE.md` (deploy/RESTORE.md,
-filled in with the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but
-the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its
-`tools/mf.sha256` (uploaded when it changes). Each backup also uploads `<name>.manifest`, signed with the dedicated backup signing key
-(`[backup] signing_key_file`, the vault secret mounted into mf's box; its public half is committed
-as `deploy/backup-signing.pub`, an Ed25519 PEM, key id `226381f7ea9af3d5`, and named in `RESTORE.md`): it lists
-the sha256 and size of the tarball, every package file in the store and the restore kit. Package
-files never change, so their size and sha256 are kept in mf.db by store key when uploaded or
-first hashed: a later backup neither re-hashes local package copies nor downloads packages from
-the store. `[backup] signing_key_file` is optional and checked by `mf config check`; if it is
-unset, missing, unreadable or not the pinned key, the backup still uploads the tarball, packages
-and restore kit, without a manifest, and the run fails loudly (status, notify) rather than
-losing the data. `mf backup fetch` checks that signature against the pinned key built into mf (or
-a `--key-fingerprint` given on the command line: the full 64-hex sha256 of the key's raw 32 bytes,
-never just the key the bucket's manifest names), then checks the size and sha256 of every file it
-downloads (keeping already verified files on a rerun) and follows the manifest's `base` chain,
-downloading the full and each daily it needs, plus every package file and, with `--logs`, every
-CI log object (with the decompressed logs for restore);
-`mf backup verify --manifest <file> --dir <dir>` checks the manifest, its chain and files again,
-with fetched logs optional and checked like `verify_restore` while the tarball, package and kit
-files stay required; and `restore.sh` checks the manifest beside the tarball before extracting
-and prints that result: its signature, the tarball's size and sha256, its chain's manifests and
-tarballs, every present log's signed zstd object and decompressed copy (missing fetched logs
-are counted, and named up to ten when some are present, not refused), and - when given
-`<packages-dir>` - every package file under it,
-then applies the chain oldest first and sets every ref from each
-backup's `repos/<repo>.refs` (a single tarball with no manifest is refused unless `--unverified`
-is given, for a local full copy in `MF_BACKUP_DIR` which has no manifest). `RESTORE.md`'s first step likewise verifies the manifest with
-the pinned key and checks `tools/mf` and `restore.sh` before running either, and its commands are
-run as a test against the fake S3 store.
-Once a week `mf serve` runs `mf backup scrub` (also runnable by hand): it picks the newest
-tarball that has a signed manifest, re-checks the manifest's signature, every file it lists
-(its tarball, every package file in the store, every CI log object and the restore kit) and its
-chain's manifests and tarballs, streaming each from S3 into
-sha256 with nothing written to disk, and rebuilds a random sample of 8 LFS objects from their
-manifests and chunks, checking each chunk and the whole object against its oid. The report's
-`backup_bytes` is the size of every manifest-listed file downloaded (the LFS sample's manifests
-and chunks are extra), and a signed backup older than `every_hours` plus 24 hours fails the scrub.
-A failure alerts the owner through `notify.toml` (`MF_EVENT=scrub_failed`, the report on stdin)
-and `[wake] owners`, and is kept in mf.db: `mf backup status` and `mf lfs status` show the last
-scrub's report (and `mf backup status` the backup schedule and last upload stamp).
-
-A backup that fails is told, not just logged (mf-5y9; 2026-12-09: every retry failed for four days
-with only a line on mf's stderr). mf tells its owner on the first failure of a streak, and once a
-day while none succeeds, naming the error and when a backup last worked; the backup that ends such a
-streak tells them it works again. The owner is mf.toml's `[wake] owners`, each an actor at its
-linked wicket identity (`mf identity add alex wicket spiffe://…/a/alex`), as a branch's owner is
-reached. With no `[wake] owners` (or no gateway) nobody is told and mf only logs.
-
-## Repo upkeep
-
-`[maintenance]` in mf.toml has mf serve gc every repo (ten minutes after it starts, then every
-`every_hours`), pruning objects unreachable for `prune_hours` (default 3, at least 1) or, the older
-form, `prune_days` (at least 1); give at most one of the two. Each pass also sets the repo's
-`gc.pruneExpire` to the same age (so git's auto gc between passes prunes at it), clears `gc.log`,
-and writes a `maintenance` event to the repo's audit log with the loose object count before and
-after (`mf audit`). The same pass runs [LFS's GC](how-to/git-lfs.md#remove-unreferenced-objects). Objects a running step still uses are
-kept: candidates and in-flight merges hold refs, and what a step writes before a ref names it is
-younger than the expiry, which is why neither age may be 0. Without the table mf prunes nothing
-itself, and git keeps unreachable objects two weeks: mf serve started without it unsets the
-`gc.pruneExpire` a pass set (one changed by hand since stays).
-
-```toml
-[maintenance]
-every_hours = 3
-prune_hours = 2
-```
 
 ## The bubblewrap sandbox
 

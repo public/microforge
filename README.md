@@ -188,7 +188,8 @@ mf is young. Commands, config and stored data will still change. Missing:
 - [Turn on web pages, enrol a passkey, protect a path](docs/how-to/web-pages.md)
 - [Archive and restore branches](docs/how-to/archive-branches.md)
 - [Git LFS](docs/how-to/git-lfs.md): big files, for authors, CI and whoever runs the store.
-- [The manual](docs/manual.md): all commands, backups, and running mf in wicket.
+- [Back up and restore](docs/how-to/back-up-and-restore.md), and [repo upkeep](docs/how-to/repo-upkeep.md).
+- [The manual](docs/manual.md): all commands, and running mf in wicket.
 - Reference pages: [Issues (Beads)](docs/reference/issues.md), [Branch notices, events and notifications](docs/reference/notices-and-events.md), [Credentials](docs/reference/credentials.md), [Push checks and external mirrors](docs/reference/pushes-and-mirrors.md).
 
 ## Contributing
