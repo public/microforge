@@ -551,6 +551,49 @@ function stopped(q, block, live, runEntry) {
   }
   return null;
 }
+// Compare rendered content, not responses: elapsed times can change without a different
+// response, and a reader opening a fold must not make the next poll look different.
+let queueMarkup = null;
+function renderQueue(nodes) {
+  const body = document.getElementById('body'), draft = el('div');
+  draft.append(...nodes);
+  const markup = draft.innerHTML;
+  if (markup === queueMarkup) return;
+  const active = body.contains(document.activeElement) ? document.activeElement : null;
+  const oldRows = [...body.querySelectorAll('[data-key]')];
+  const row = active && active.closest('[data-key]');
+  const key = row && row.dataset.key, index = oldRows.indexOf(row);
+  const href = active && active.tagName === 'A' ? active.getAttribute('href') : null;
+  const detail = active && active.closest('details');
+  const detailIndex = detail && row ? [...row.querySelectorAll('details')].indexOf(detail) : -1;
+  const rect = active && active.getBoundingClientRect();
+  // A focused link can be offscreen while the reader looks elsewhere: only anchor a visible one.
+  const top = rect && rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth ? rect.top : null;
+  const scrollX = window.scrollX, scrollY = window.scrollY;
+  // Fold state belongs to the row, not its former position in a section.
+  const folds = oldRows.flatMap(r => [...r.querySelectorAll('details')].map((d, i) => [r.dataset.key, i, d.open]));
+  body.replaceChildren(...draft.childNodes);
+  queueMarkup = markup;
+  const rows = [...body.querySelectorAll('[data-key]')];
+  for (const [k, i, open] of folds) {
+    const r = rows.find(x => x.dataset.key === k), d = r && r.querySelectorAll('details')[i];
+    if (d) d.open = open;
+  }
+  if (active) {
+    const same = rows.find(r => r.dataset.key === key);
+    let target = null;
+    if (href !== null && (same || !row)) target = [...(same || body).querySelectorAll('a')].find(a => a.getAttribute('href') === href);
+    if (same && detailIndex >= 0 && active.tagName === 'SUMMARY') target = same.querySelectorAll('details')[detailIndex]?.querySelector('summary');
+    const kept = !!target;
+    // If a link or its row disappeared, put focus on a nearby row or the page heading.
+    if (!target) target = (same || rows[Math.min(Math.max(index, 0), rows.length - 1)])?.querySelector('a, summary, button') || document.getElementById('h');
+    if (target === document.getElementById('h')) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    // Replacing the list may already clamp scrollY when rows above the target disappear.
+    window.scrollTo(scrollX, kept && top !== null ? window.scrollY + target.getBoundingClientRect().top - top : scrollY);
+  }
+  settle(body);
+}
 const nav = document.getElementById('nav');
 const here = link('/ui/queue', 'Queue'); here.setAttribute('aria-current', 'page');
 nav.append(link('/ui/needs', 'What needs you'), here, link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/ci', 'CI'), link('/ui/packages', 'Packages'));
@@ -560,20 +603,22 @@ async function drawRepos() {
   const byRepo = new Map(queues.map(q => [q.repo, q]));
   const rows = repos.map(r => {
     const n = ((byRepo.get(r)?.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).length;
-    return { name: link('/ui/queue/' + encodeURIComponent(r), r), end: n + (n === 1 ? ' branch' : ' branches') };
+    return { key: [r, String(n)], name: link('/ui/queue/' + encodeURIComponent(r), r), end: n + (n === 1 ? ' branch' : ' branches') };
   });
-  const sub = document.getElementById('sub');
-  sub.textContent = repos.length + (repos.length === 1 ? ' repo.' : ' repos.'); sub.hidden = false;
-  document.getElementById('body').replaceChildren(mfSection('Repos', rows));
+  const sub = document.getElementById('sub'), text = repos.length + (repos.length === 1 ? ' repo.' : ' repos.');
+  if (sub.textContent !== text) sub.textContent = text;
+  if (sub.hidden) sub.hidden = false;
+  renderQueue([mfSection('Repos', rows)]);
 }
 async function drawQueue() {
-  document.getElementById('h').textContent = 'Queue: ' + repo;
+  const heading = document.getElementById('h'), title = 'Queue: ' + repo;
+  if (heading.textContent !== title) heading.textContent = title;
   const q = await get('/api/repos/' + encodeURIComponent(repo) + '/merge-queue');
   const live = ((q.places) || []).filter(p => !/^refs\/heads\/__dolt_/.test(p.ref)).sort((a, b) => a.merge_queue.place - b.merge_queue.place);
   const out = [];
   if (!live.length) {
     out.push(el('p', 'Nothing in the queue.', 'none'));
-    document.getElementById('body').replaceChildren(...out);
+    renderQueue(out);
     return;
   }
   const block = q.batch && q.batch.batch ? q.batch : null;
@@ -622,13 +667,13 @@ async function drawQueue() {
     box.append(mfHead('Stopped'), line);
     out.unshift(box);
   }
-  document.getElementById('body').replaceChildren(...out);
-  settle(document.getElementById('body'));
+  renderQueue(out);
 }
 // Live while it's looked at; a hidden tab doesn't poll, and catches up when shown again.
 let timer = null;
 const draw = () => repo ? drawQueue() : drawRepos();
-const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => say('')).catch(e => say('Couldn\'t load the queue: ' + e.message + '. This page tries again every 10 seconds.')).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
+const queueSay = text => { if (document.getElementById('out').textContent !== text) say(text); };
+const tick = () => { clearTimeout(timer); timer = null; if (document.visibilityState !== 'visible') return; draw().then(() => queueSay('')).catch(e => queueSay('Couldn\'t load the queue: ' + e.message + '. This page tries again every 10 seconds.')).finally(() => { clearTimeout(timer); timer = setTimeout(tick, 10000); }); };
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') tick(); });
 tick();
 </script>"#;
@@ -1286,6 +1331,23 @@ const rowNamed = n => document.getElementById('body').all().filter(e => e.tag ==
         assert!(!page.contains("'every job', '', ''") && !page.contains("all.className = 'job'"), "no row pretending to be a job");
     }
 
+    /// mf-84n3: queue polls in a real browser, with only synthetic local data.
+    #[test]
+    fn the_queue_in_a_browser_keeps_focus_and_scroll_through_refresh() {
+        use std::process::Command;
+        let chrome = std::env::var("CHROME_PATH").ok().filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| ["chromium", "chromium-browser", "google-chrome"].iter().find(|b| Command::new(b).arg("--version").output().is_ok_and(|o| o.status.success())).map(|b| b.to_string()));
+        let Some(chrome) = chrome else { eprintln!("SKIP: no Chromium here"); return };
+        if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) { eprintln!("SKIP: no node here"); return; }
+        let tmp = tempfile::tempdir().unwrap();
+        let page = tmp.path().join("queue.html");
+        std::fs::write(&page, super::queue_page()).unwrap();
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = Command::new("node").arg(repo.join("tests/queue_focus_probe.js")).arg(&page).arg(repo.join("assets")).arg(chrome).arg(tmp.path().join("profile")).output().unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+
     /// mf-ypd7: a running job's log in Chromium (tests/log_viewer_probe.js): opened steps,
     /// selection and scroll stay through new output and a dropped stream; search, line links, a
     /// 50,000-line log and a phone's width. Runs where Chromium and Node are.
@@ -1382,6 +1444,9 @@ class El extends Node {
   get classList() { const e = this; return { add: c => { e.className = (e.className + ' ' + c).trim(); }, contains: c => e.className.split(' ').includes(c) }; }
   set textContent(t) { this.kids = []; this.text = String(t); }
   get textContent() { return (this.text || '') + this.kids.map((k, i) => (i && k.tag !== 'wbr' && this.kids[i - 1].tag !== 'wbr' ? ' ' : '') + k.textContent).join(''); }
+  get innerHTML() { return this.inner(); }
+  get childNodes() { return this.kids; }
+  contains(n) { return this === n || this.all().includes(n); }
   append(...xs) { for (const x of xs) { const n = typeof x === 'string' ? new Text(x) : x; n.parent = this; this.kids.push(n); } }
   replaceChildren(...xs) { this.kids = []; this.text = null; this.append(...xs); }
   after(x) { const k = this.parent.kids; x.parent = this.parent; k.splice(k.indexOf(this) + 1, 0, x); }
@@ -1391,6 +1456,7 @@ class El extends Node {
   querySelector(q) { return this.querySelectorAll(q)[0] || null; }
   querySelectorAll(q) {
     if (q === '[data-key]') return this.all().filter(e => e.dataset.key !== undefined);
+    if (q === 'details') return this.all().filter(e => e.tag === 'details');
     if (q.startsWith('.')) return this.all().filter(e => e.className.split(' ').includes(q.slice(1)));
     throw new Error('the fake DOM has no query ' + q);
   }
