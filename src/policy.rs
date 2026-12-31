@@ -163,30 +163,115 @@ pub fn human_only_changes(repo: &Path, main: Option<&str>, sha: &str) -> Result<
     Ok(paths)
 }
 
-/// A digest of what a merge of `sha` changes in `paths`: each path with its blob at
-/// `protected_base` (the same base `human_only_changes` found them from) and in `sha`. mf computes
-/// it from the repo itself, never from what a page or a caller says, and it goes into the action a
-/// person signs (mf-sxdi.2), so the signature covers the protected change, not only the commit's
-/// name: a protected blob that changes on either side makes another action.
+/// A digest of what a merge of `sha` changes in `paths`, computed from the repo, never from
+/// what a page or a caller says. It goes into the action a person signs (mf-sxdi.2).
 pub fn protected_digest(repo: &Path, main: Option<&str>, sha: &str, paths: &[String]) -> Result<String, Error> {
-    use sha2::{Digest, Sha256};
     let base = protected_base(repo, main, sha)?;
-    // The whole tree entry (mode, type and oid), not only the blob: a protected file that turns
-    // into a symlink or gains its executable bit with the same contents is another change.
-    let blob = |c: &str, p: &str| -> Result<String, Error> { Ok(crate::git::tree_entry(repo, c, p)?.unwrap_or_else(|| "none".into())) };
+    Ok(protected_change(repo, &base, sha, paths)?.digest)
+}
+
+pub(crate) struct ExactMove {
+    pub from: String,
+    pub to: String,
+    pub mode: String,
+    pub blob: String,
+    /// A boundary move still shows both patches; only protected-to-protected moves are short.
+    pub compact: bool,
+}
+
+#[derive(Default)]
+struct MoveCandidates {
+    deleted: Vec<Vec<u8>>,
+    added: Vec<Vec<u8>>,
+    crosses: bool,
+}
+
+pub(crate) struct ProtectedChange {
+    pub digest: String,
+    pub moves: Vec<ExactMove>,
+}
+
+/// The signed tree entries and the exact moves the page can show in place of delete/add pairs.
+/// One source for both: the page never infers moves from the patch or from Git's rename heuristics.
+pub(crate) fn protected_change(repo: &Path, base: &str, sha: &str, paths: &[String]) -> Result<ProtectedChange, Error> {
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, HashSet};
     let mut h = Sha256::new();
-    let mut sorted: Vec<&String> = paths.iter().collect();
-    sorted.sort();
+    let mut sorted: Vec<_> = paths.iter().collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let protected: HashSet<_> = sorted.iter().map(|p| p.as_bytes()).collect();
+    let mut candidates: BTreeMap<String, MoveCandidates> = BTreeMap::new();
+    let regular = |e: &str| e.starts_with("100644 blob ") || e.starts_with("100755 blob ");
     for p in sorted {
-        let (old, new) = (blob(&base, p)?, blob(sha, p)?);
-        // Each path came from the change, so it is on one side at least: an entry found on
-        // neither means it wasn't looked up as it is, and is never hashed as "none, none".
-        if old == "none" && new == "none" {
-            return Err(Error::Refused(serde_json::json!({ "error": format!("merge refused: the human-only path {p:?} it changes can't be found on either side of the change"), "sha": sha })));
+        // The whole tree entry (mode, type and oid), not only the blob. A path must be absent
+        // on the opposite side to pair: never a copy, mode/type change, or replacement.
+        let old = crate::git::tree_entry(repo, base, p)?;
+        let new = crate::git::tree_entry(repo, sha, p)?;
+        match (old.as_deref(), new.as_deref()) {
+            (None, None) => return Err(Error::Refused(serde_json::json!({ "error": format!("merge refused: the human-only path {p:?} it changes can't be found on either side of the change"), "sha": sha }))),
+            (Some(e), None) if regular(e) => candidates.entry(e.to_string()).or_default().deleted.push(p.as_bytes().to_vec()),
+            (None, Some(e)) if regular(e) => candidates.entry(e.to_string()).or_default().added.push(p.as_bytes().to_vec()),
+            _ => {}
         }
+        let (old, new) = (old.as_deref().unwrap_or("none"), new.as_deref().unwrap_or("none"));
         h.update(format!("{p}\0{old}\0{new}\n"));
     }
-    Ok(hex::encode(h.finalize()))
+    let moves = exact_moves(repo, base, sha, &protected, candidates)?;
+    for m in &moves {
+        // Also bind the pairing and what can be shown in its place. Only asks whose display
+        // changed get a new digest: an open ask with the old digest has to be made anew.
+        let tag = if m.compact { "exact-move" } else { "exact-boundary-move" };
+        h.update(format!("\0{tag}\0{}\0{}\0{} blob {}\n", m.from, m.to, m.mode, m.blob));
+    }
+    Ok(ProtectedChange { digest: hex::encode(h.finalize()), moves })
+}
+
+fn exact_moves(
+    repo: &Path,
+    base: &str,
+    sha: &str,
+    protected: &std::collections::HashSet<&[u8]>,
+    mut candidates: std::collections::BTreeMap<String, MoveCandidates>,
+) -> Result<Vec<ExactMove>, Error> {
+    if candidates.is_empty() {
+        return Ok(vec![]);
+    }
+    for change in crate::git::regular_path_changes(repo, base, sha)? {
+        if !protected.contains(change.path.as_slice())
+            && let Some(group) = candidates.get_mut(&change.entry)
+        {
+            // A raw add/delete at a file/directory replacement is not an absent path. Check
+            // before counting it or decoding its name, including for non-UTF-8 unprotected paths.
+            let opposite = if change.deleted { sha } else { base };
+            if crate::git::tree_entry_bytes(repo, opposite, &change.path)?.is_some() {
+                continue;
+            }
+            group.crosses = true;
+            let side = if change.deleted { &mut group.deleted } else { &mut group.added };
+            side.push(change.path);
+        }
+    }
+    let mut moves = vec![];
+    let name = |path: Vec<u8>| String::from_utf8(path).map_err(|e| Error::Refused(serde_json::json!({
+        "error": format!("merge refused: an exact move across human-only paths has a name that isn't UTF-8: {}", e.into_bytes().escape_ascii()), "sha": sha,
+    })));
+    for (entry, mut group) in candidates {
+        // Don't guess a boundary crossing when an equal blob could have come from, or gone to,
+        // either side of protection. Leave the full protected patch in that case.
+        if group.crosses && (group.deleted.len() != 1 || group.added.len() != 1) {
+            continue;
+        }
+        group.deleted.sort_unstable();
+        group.added.sort_unstable();
+        let (mode, blob) = entry.split_once(" blob ").expect("regular tree entry");
+        for (from, to) in group.deleted.into_iter().zip(group.added) {
+            let (from, to) = (name(from)?, name(to)?);
+            moves.push(ExactMove { from, to, mode: mode.to_string(), blob: blob.to_string(), compact: !group.crosses });
+        }
+    }
+    moves.sort_unstable_by(|a, b| a.to.cmp(&b.to));
+    Ok(moves)
 }
 
 /// The exact action a person approves to let such a merge through: it names the commit, the

@@ -779,14 +779,27 @@ pub fn blob_id(repo: &Path, commit: &str, path: &str) -> Result<Option<String>> 
 /// submodule is part of it, not just the blob), or None when `commit` has no such path. A git that
 /// fails (a commit that isn't there) is an error, never "no entry" (mf-o17n).
 pub fn tree_entry(repo: &Path, commit: &str, path: &str) -> Result<Option<String>> {
+    tree_entry_bytes(repo, commit, path.as_bytes())
+}
+
+/// Look up a literal Git path by its bytes; only the entry metadata is text.
+pub(crate) fn tree_entry_bytes(repo: &Path, commit: &str, path: &[u8]) -> Result<Option<String>> {
+    use std::os::unix::ffi::OsStrExt;
     // Literally (mf-o17n review): a name like ":foo" or ":(glob)x" is a pathspec with magic to
     // git, and found nothing or failed.
-    let out = git(repo).args(["ls-tree", "-z", "--full-tree", commit, "--"]).arg(format!(":(literal){path}")).stderr(Stdio::piped()).output().context("running git ls-tree")?;
+    let literal = [b":(literal)", path].concat();
+    let out = git(repo).args(["ls-tree", "-z", "--full-tree", commit, "--"]).arg(std::ffi::OsStr::from_bytes(&literal)).stderr(Stdio::piped()).output().context("running git ls-tree")?;
     if !out.status.success() {
-        bail!("git ls-tree {commit} -- {path} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git ls-tree {commit} -- {} failed: {}", path.escape_ascii(), String::from_utf8_lossy(&out.stderr).trim());
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    Ok(s.split('\0').find_map(|e| e.split_once('\t').filter(|(_, p)| *p == path).map(|(meta, _)| meta.to_string())))
+    for line in out.stdout.split(|&b| b == 0) {
+        if let Some(tab) = line.iter().position(|&b| b == b'\t')
+            && &line[tab + 1..] == path
+        {
+            return Ok(Some(std::str::from_utf8(&line[..tab])?.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// The best common ancestor of two commits, or None (unrelated, or one isn't there).
@@ -1005,6 +1018,41 @@ pub fn changed_path_bytes(repo: &Path, from: &str, to: &str) -> Result<Vec<Vec<u
     Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
+pub(crate) struct RegularPathChange {
+    pub path: Vec<u8>,
+    pub entry: String,
+    pub deleted: bool,
+}
+
+/// Literal adds/deletes of regular files, with complete modes and object ids. Used to check for
+/// exact moves across the protected-path boundary, without inspecting every unprotected blob.
+pub(crate) fn regular_path_changes(repo: &Path, from: &str, to: &str) -> Result<Vec<RegularPathChange>> {
+    let out = git(repo).args(["diff-tree", "-r", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "-z", from, to, "--"]).output().context("running git diff-tree")?;
+    if !out.status.success() {
+        bail!("git diff-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let mut fields = out.stdout.split(|b| *b == 0).peekable();
+    let mut changes = vec![];
+    while let Some(header) = fields.next() {
+        if header.is_empty() && fields.peek().is_none() {
+            break;
+        }
+        let path = fields.next().filter(|p| !p.is_empty()).context("git diff-tree did not give a path for an entry")?;
+        let header = std::str::from_utf8(header)?.strip_prefix(':').context("git diff-tree did not give a raw entry")?;
+        let parts: Vec<_> = header.split(' ').collect();
+        let [old_mode, new_mode, old_oid, new_oid, status] = parts.as_slice() else { bail!("git diff-tree gave an invalid raw entry") };
+        let (mode, oid, deleted) = match *status {
+            "D" => (*old_mode, *old_oid, true),
+            "A" => (*new_mode, *new_oid, false),
+            _ => continue,
+        };
+        if matches!(mode, "100644" | "100755") {
+            changes.push(RegularPathChange { path: path.to_vec(), entry: format!("{mode} blob {oid}"), deleted });
+        }
+    }
+    Ok(changes)
+}
+
 #[cfg(test)]
 thread_local! {
     static FAIL_DIFF_WITH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1017,10 +1065,11 @@ pub(crate) fn fail_diff_with_for_test(msg: Option<&str>) -> Option<String> {
     FAIL_DIFF_WITH.with(|f| f.replace(msg.map(str::to_string)))
 }
 
-/// The exact bytes of the diff from `from` to `to` limited to `paths` (taken literally).
-/// `--text --no-textconv` and an empty attributes file keep attributes from hiding or rewriting
-/// a protected change; the caller decides whether the bytes can be shown as text.
-pub fn diff_of_paths_bytes(repo: &Path, from: &str, to: &str, paths: &[String]) -> Result<Vec<u8>> {
+/// The exact bytes of the diff from `from` to `to` limited to `paths` (taken literally), minus
+/// any `summarized` leaf paths. Excluding these explicitly also works when a positive path is
+/// their ancestor. `--text --no-textconv` and an empty attributes file keep attributes from
+/// hiding or rewriting a protected change; the caller decides whether the bytes are showable.
+pub fn diff_of_paths_bytes(repo: &Path, from: &str, to: &str, paths: &[String], summarized: &[&str]) -> Result<Vec<u8>> {
     #[cfg(test)]
     if let Some(why) = FAIL_DIFF_WITH.with(|f| f.borrow_mut().take()) {
         bail!("{why}");
@@ -1031,6 +1080,9 @@ pub fn diff_of_paths_bytes(repo: &Path, from: &str, to: &str, paths: &[String]) 
     c.args(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--ignore-submodules=none", from, to, "--"]);
     for p in paths {
         c.arg(format!(":(literal){p}"));
+    }
+    for p in summarized {
+        c.arg(format!(":(exclude,literal){p}"));
     }
     let out = c.stderr(Stdio::piped()).output().context("running git diff")?;
     if !out.status.success() {

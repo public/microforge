@@ -1527,11 +1527,19 @@ later(() => {
         assert!(!inner.contains("<pre"), "no diff box holds the error text: {inner}");
         assert_eq!(got["html"]["go"]["disabled"].as_bool(), Some(true), "the button is off: {got}");
 
-        let whole = options(review(serde_json::json!("diff --git a/x b/x\n+whole line\n"), false, serde_json::Value::Null, true, serde_json::Value::Null));
+        let mut whole = options(review(serde_json::json!("diff --git a/x b/x\n+whole line"), false, serde_json::Value::Null, true, serde_json::Value::Null));
+        let old = format!(".mf/workflows/{}/<b>build.yml", "a-long-directory/".repeat(15));
+        let new = ".mf/workflows/retired/build.yml";
+        let oid = "f".repeat(40);
+        whole["review"]["moves"] = serde_json::json!(format!("From: {old:?}\nTo:   {new:?}\nBlob: {oid}  Mode: 100644\n\n"));
         let got = run_page(&page, "/ui/approve/abc", serde_json::json!({ "/api/approvals/abc/options": whole }));
         let inner = got["html"]["review"]["inner"].as_str().unwrap();
-        assert!(inner.contains("+whole line"), "the whole diff is shown: {inner}");
-        assert_eq!(got["html"]["go"]["disabled"].as_bool(), Some(false), "a whole diff can be signed: {got}");
+        let moved_from = inner.find(&old.replace("<b>", "&lt;b&gt;")).expect("the whole old path is literal text");
+        let moved_to = inner.find(new).expect("the whole new path is shown");
+        let blob = inner.find(&oid).expect("the whole blob id is shown");
+        let patch = inner.find("+whole line</span>").expect("the patch is shown without an extra newline");
+        assert!(moved_from < moved_to && moved_to < blob && blob < patch, "moves precede the patch: {inner}");
+        assert_eq!(got["html"]["go"]["disabled"].as_bool(), Some(false), "a whole change can be signed: {got}");
     }
 
     /// The finished page as one self-contained HTML file (mf-vkss), for someone with a browser to

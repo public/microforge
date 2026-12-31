@@ -458,10 +458,15 @@ fn plain_line(s: &str) -> String {
     }
 }
 
-/// What the approval page can show of a protected diff, and whether it is whole and safe to sign.
+struct ReviewText {
+    moves: String,
+    diff: Marked,
+}
+
+/// What the approval page can show of a protected change, and whether it is whole and safe to sign.
 enum ProtectedDiff {
-    Whole(Marked),
-    Cut { first: Marked, marked: usize, hidden_bytes: usize },
+    Whole(ReviewText),
+    Cut { first: ReviewText, marked: usize, hidden_bytes: usize },
     Unshowable(String),
     /// git couldn't say now: nothing is signed, and nothing is concluded about the change.
     Unread(String),
@@ -472,7 +477,7 @@ impl ProtectedDiff {
         matches!(self, ProtectedDiff::Whole(_))
     }
 
-    fn shown(&self) -> Option<&Marked> {
+    fn shown(&self) -> Option<&ReviewText> {
         match self {
             ProtectedDiff::Whole(d) => Some(d),
             ProtectedDiff::Cut { first, .. } => Some(first),
@@ -483,7 +488,7 @@ impl ProtectedDiff {
     /// How many characters of the whole diff are written out.
     fn marked(&self) -> usize {
         match self {
-            ProtectedDiff::Whole(d) => d.marks.len(),
+            ProtectedDiff::Whole(d) => d.diff.marks.len(),
             ProtectedDiff::Cut { marked, .. } => *marked,
             _ => 0,
         }
@@ -513,7 +518,7 @@ impl ProtectedDiff {
             ProtectedDiff::Whole(_) => None,
             ProtectedDiff::Cut { first, hidden_bytes, .. } => Some(format!(
                 "Only the first {} bytes of this protected diff are shown; {} bytes are not shown. This change has to be split to be approved.",
-                first.text.len(),
+                first.moves.len() + first.diff.text.len(),
                 hidden_bytes
             )),
             ProtectedDiff::Unshowable(why) | ProtectedDiff::Unread(why) => Some(why.clone()),
@@ -521,13 +526,21 @@ impl ProtectedDiff {
     }
 }
 
-fn protected_diff(dir: &std::path::Path, base: &str, sha: &str, paths: &[String]) -> ProtectedDiff {
-    for p in paths {
+fn protected_diff(dir: &std::path::Path, base: &str, sha: &str, paths: &[String], moves: &[crate::policy::ExactMove]) -> ProtectedDiff {
+    for p in paths.iter().chain(moves.iter().flat_map(|m| [&m.from, &m.to])) {
         if let Some(what) = unsafe_text_reason(p) {
-            return ProtectedDiff::Unshowable(format!("mf can't show the protected change, so it can't be signed: a protected path contains {what}. Rename it."));
+            return ProtectedDiff::Unshowable(format!("mf can't show the protected change, so it can't be signed: a path in it contains {what}. Rename it."));
         }
     }
-    let bytes = match crate::git::diff_of_paths_bytes(dir, base, sha, paths) {
+    let summarized: Vec<&str> = moves.iter().filter(|m| m.compact).flat_map(|m| [m.from.as_str(), m.to.as_str()]).collect();
+    let compact: std::collections::HashSet<_> = summarized.iter().copied().collect();
+    let mut patch_paths: Vec<_> = paths.iter().filter(|p| !compact.contains(p.as_str())).cloned().collect();
+    patch_paths.extend(moves.iter().filter(|m| !m.compact).flat_map(|m| [m.from.clone(), m.to.clone()]));
+    patch_paths.sort_unstable();
+    patch_paths.dedup();
+    // No pathspec would mean a diff of the whole repo. Here it means there is no patch to show.
+    let patch = if patch_paths.is_empty() { Ok(vec![]) } else { crate::git::diff_of_paths_bytes(dir, base, sha, &patch_paths, &summarized) };
+    let bytes = match patch {
         Ok(b) => b,
         Err(e) => {
             let why = plain_line(&format!("{e:#}"));
@@ -542,33 +555,51 @@ fn protected_diff(dir: &std::path::Path, base: &str, sha: &str, paths: &[String]
         Ok(t) => t,
         Err(_) => return ProtectedDiff::Unshowable("mf can't show the protected change, so it can't be signed: it contains binary data or bytes that aren't text. Split that out of the change.".into()),
     };
-    if text.is_empty() && !paths.is_empty() {
+    if text.is_empty() && !patch_paths.is_empty() {
         return ProtectedDiff::Unshowable("mf can't show the protected change, so it can't be signed: git returned no diff.".into());
     }
-    let mut shown = mark_hidden(&text);
-    if shown.text.len() > SHOWN {
-        let mut n = SHOWN;
-        while n > 0 && !shown.text.is_char_boundary(n) {
-            n -= 1;
-        }
-        // A written-out character is shown whole or not at all.
-        if let Some(&(at, ..)) = shown.marks.iter().find(|&&(at, _, len)| at < n && n < at + len) {
-            n = at;
-        }
-        let hidden_bytes = shown.text.len() - n;
-        let marked = shown.marks.len();
-        shown.text.truncate(n);
-        shown.marks.retain(|&(at, ..)| at < n);
-        return ProtectedDiff::Cut { first: shown, marked, hidden_bytes };
-    }
-    ProtectedDiff::Whole(shown)
+    limit_review(moves.iter().map(|m| {
+        let boundary = if m.compact { "" } else { " (crosses the protected-path boundary)" };
+        format!("From: {:?}\nTo:   {:?}\nBlob: {}  Mode: {}{boundary}\n\n", m.from, m.to, m.blob, m.mode)
+    }), &text)
 }
 
-/// What the approval page shows of a merge action (mf-sxdi.2): the protected files' diff against
-/// main, first and in full, then the branch's title, author, reviewer and links. mf works the diff
+/// The summary and the patch share the same byte budget, measured as shown. A move entry is
+/// indivisible: never cut off a path or show patch text after an omitted move.
+fn limit_review(entries: impl Iterator<Item = String>, patch: &str) -> ProtectedDiff {
+    let mut moves = String::new();
+    let mut move_bytes = 0;
+    for entry in entries {
+        move_bytes += entry.len();
+        if move_bytes <= SHOWN {
+            moves.push_str(&entry);
+        }
+    }
+    let mut diff = mark_hidden(patch);
+    let total = move_bytes + diff.text.len();
+    if total <= SHOWN {
+        return ProtectedDiff::Whole(ReviewText { moves, diff });
+    }
+    let mut n = SHOWN.saturating_sub(move_bytes);
+    while !diff.text.is_char_boundary(n) {
+        n -= 1;
+    }
+    // A written-out character is shown whole or not at all.
+    if let Some(&(at, ..)) = diff.marks.iter().find(|&&(at, _, len)| at < n && n < at + len) {
+        n = at;
+    }
+    let hidden_bytes = total - moves.len() - n;
+    let marked = diff.marks.len();
+    diff.text.truncate(n);
+    diff.marks.retain(|&(at, ..)| at < n);
+    ProtectedDiff::Cut { first: ReviewText { moves, diff }, marked, hidden_bytes }
+}
+
+/// What the approval page shows of a merge action (mf-sxdi.2): exact moves, then the rest of the
+/// protected change, then the branch's title, author, reviewer and links. mf works the change
 /// and its digest out from the repo itself, never from the page, and says whether the digest is the
-/// one the action (so the signature) names and whether the whole protected diff can be shown: if
-/// not, the person is told and it isn't approvable. Null for an action that is no merge.
+/// one the action (so the signature) names and whether the whole change can be shown: if not, the
+/// person is told and it isn't approvable. Null for an action that is no merge.
 fn merge_review(root: &Root, action: &str) -> Value {
     let Some((git_ref, sha, repo, digest)) = crate::policy::parse_merge_action(action) else { return Value::Null };
     let Ok(dir) = crate::base::repo(root, &repo) else { return json!({ "repo": repo, "ref": git_ref, "sha": sha, "diff_ok": false, "problem": "that repo is gone" }) };
@@ -591,14 +622,15 @@ fn merge_review(root: &Root, action: &str) -> Value {
     };
     // The diff shown, the paths and the digest all from one base (mf-o17n): what the branch
     // itself changes in its protected files, the change the signature covers.
-    let (base, now) = match crate::policy::protected_base(&dir, main.as_deref(), &sha).and_then(|b| crate::policy::protected_digest(&dir, main.as_deref(), &sha, &paths).map(|d| (b, d))) {
+    let (base, change) = match crate::policy::protected_base(&dir, main.as_deref(), &sha).and_then(|b| crate::policy::protected_change(&dir, &b, &sha, &paths).map(|d| (b, d))) {
         Ok(x) => x,
         Err(e) => return failed("change", e),
     };
-    let shown = protected_diff(&dir, &base, &sha, &paths);
+    let now = change.digest;
+    let shown = protected_diff(&dir, &base, &sha, &paths, &change.moves);
     let mut problems = vec![];
     if now != digest {
-        problems.push("main or the branch has changed since this was asked: the protected change is no longer the one this approval names. Ask again.".to_string());
+        problems.push("The protected change no longer matches what this approval names. Ask again.".to_string());
     }
     if paths.is_empty() {
         problems.push("this request no longer names a protected change: ask again.".to_string());
@@ -624,9 +656,12 @@ fn merge_review(root: &Root, action: &str) -> Value {
     let pushed_by = c.as_ref().and_then(|c| crate::store::branch_caller(c, &repo, &git_ref, "pusher").ok().flatten()).map(|(p, _)| p.rsplit('/').next().unwrap_or(&p).to_string()).or_else(|| c.as_ref().and_then(|c| crate::store::branch_owner(c, &repo, &git_ref).ok().flatten()));
     let co_authors = branch_credits(&dir, main.as_deref(), &sha);
     let origin = web(root).map(|w| w.origin.trim_end_matches('/').to_string()).unwrap_or_default();
+    let summarized: std::collections::HashSet<_> = change.moves.iter().filter(|m| m.compact).flat_map(|m| [&m.from, &m.to]).collect();
+    let display_paths = paths.iter().filter(|p| shown.shown().is_none() || !summarized.contains(p)).map(|p| spelled(p)).collect::<Vec<_>>();
     json!({
-        "repo": repo, "ref": git_ref, "branch": spelled(branch), "sha": sha, "paths": paths.iter().map(|p| spelled(p)).collect::<Vec<_>>(), "diff": shown.shown().map(|d| &d.text), "diff_cut": shown.cut(),
-        "diff_marks": shown.shown().map(|d| d.marks.iter().map(|&(_, at, len)| [at, len]).collect::<Vec<_>>()), "diff_note": shown.note(), "unread": unread,
+        "repo": repo, "ref": git_ref, "branch": spelled(branch), "sha": sha, "paths": display_paths,
+        "moves": shown.shown().map(|d| &d.moves), "diff": shown.shown().map(|d| &d.diff.text), "diff_cut": shown.cut(),
+        "diff_marks": shown.shown().map(|d| d.diff.marks.iter().map(|&(_, at, len)| [at, len]).collect::<Vec<_>>()), "diff_note": shown.note(), "unread": unread,
         "diff_hidden_bytes": shown.hidden_bytes(),
         "digest": now, "diff_ok": diff_ok, "problem": problem,
         "title": spelled(&title), "author": spelled(&author), "commit_author": spelled(&commit_author), "pushed_by": pushed_by.map(|p| spelled(&p)), "co_authors": co_authors.iter().map(|c| spelled(c)).collect::<Vec<_>>(), "reviewer": reviewer.map(|r| spelled(&r)),
@@ -687,7 +722,7 @@ fn said(s: &crate::merge_asks::Standing) -> (String, Option<String>) {
         Standing::Expired => ("expired", "This request has expired: one in free text stays open for an hour. Ask again."),
         Standing::Parked => ("parked", "The branch has moved on; this page shows the new version as soon as its merge is asked for."),
         Standing::Idle => ("idle", "Nothing is waiting for this right now: reload in a moment."),
-        Standing::Stale => ("stale", "main or the branch has changed since this was asked, so it can't be signed. Ask again."),
+        Standing::Stale => ("stale", "The protected change no longer matches what this approval names, so it can't be signed. Ask again."),
         Standing::Unreadable => ("unreadable", "mf can't check this request right now, so it can't be signed. Try again."),
         Standing::Ended(kind, why) => {
             let message = match kind.as_str() {
@@ -1033,9 +1068,9 @@ document.getElementById('go').onclick = async () => {{ try {{
 }
 
 /// `GET /ui/approve/<id>`: shows the action and signs it. For a merge it shows the protected
-/// files' diff first and in full (mf-sxdi.2), then the branch's title, author and reviewer and
-/// links; it reads on a phone: the diff wraps in the page's columns, and the page never scrolls
-/// sideways. A failed load hides the action and button and says what happened.
+/// change first (exact moves, then any patch), then its branch's title, author, reviewer and
+/// links. The paths and patch wrap in the page's columns. A failed load hides the action and
+/// button and says what happened.
 pub fn approve_page() -> String {
     format!(
         r#"{PAGE_HEAD}
@@ -1048,9 +1083,10 @@ function callout(text, tone) {{ const c = el('div', 'ma-callout', text); if (ton
 function showReview(r) {{
   const box = document.getElementById('review'); if (!r) return true;
   if (r.problem) box.append(callout(r.problem, 'problem'));
+  if (r.moves) box.append(el('h2', null, 'Exact moves (same content and mode)'), el('pre', 'mf-bytes', r.moves));
   if ((r.paths || []).length) box.append(el('h2', null, 'Protected files: ' + r.paths.join(', ')));
   if (r.diff_note) box.append(callout(r.diff_note));
-  if (r.diff != null) {{
+  if (r.diff) {{
     const d = el('pre'); d.id = 'diff';
     const marks = r.diff_marks || []; let at = 0, m = 0;
     for (const line of r.diff.split('\n')) {{
@@ -1060,7 +1096,10 @@ function showReview(r) {{
         const i = marks[m][0] - at, end = i + marks[m][1];
         s.append(line.slice(from, i), el('span', 'mark', line.slice(i, end))); from = end; m++;
       }}
-      s.append(line.slice(from) + '\n'); d.append(s); at += line.length + 1;
+      // Keep the patch's exact line endings, including a cut ending mid-line.
+      const newline = at + line.length < r.diff.length ? '\n' : '';
+      if (line || newline) {{ s.append(line.slice(from) + newline); d.append(s); }}
+      at += line.length + newline.length;
     }}
     box.append(d);
   }}
@@ -1244,6 +1283,372 @@ mod review_tests {
         crate::policy::merge_action("r", "refs/heads/agent/x", sha, &paths, &crate::policy::protected_digest(&f.bare, main.as_deref(), sha, &paths).unwrap())
     }
 
+    const OLD: &str = ".mf/workflows/from/source.yml";
+    const NEW: &str = ".mf/workflows/to/target.yml";
+
+    fn move_main_entry(f: &crate::testfx::Fx, from: &str, to: &str, mode: &str, oid: &str) -> String {
+        f.git(&["checkout", "-q", "-f", "-B", "agent/x", "main"]);
+        f.git(&["update-index", "--force-remove", "--", from]);
+        f.git(&["update-index", "--add", "--cacheinfo", &format!("{mode},{oid},{to}")]);
+        f.git(&["commit", "-q", "-m", "move"]);
+        f.git(&["reset", "-q", "--hard"]);
+        f.git(&["clean", "-fd", "--", from]);
+        f.publish("agent/x")
+    }
+
+    #[test]
+    fn the_exact_move_precedes_the_patch_uses_full_literal_paths_and_counts_once() {
+        let (f, _) = protected();
+        let from = ".mf/workflows/old/[all] file.yml";
+        let to = ".mf/workflows/   :new/changed name.yml";
+        let kept = "the exact moved file\n".repeat(14_000);
+        let main = f.commit_file("main", Some("main"), from, &kept);
+        let oid = f.git(&["rev-parse", &format!("{main}:{from}")]);
+        f.commit_entry("main", None, "100755", from, &oid);
+        let head = move_main_entry(&f, from, to, "100755", &oid);
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        let exact = format!("From: {from:?}\nTo:   {to:?}\nBlob: {oid}  Mode: 100755\n\n");
+        assert_eq!(r["moves"], exact);
+        assert_eq!(r["diff"], "");
+        assert_eq!(r["paths"], json!([]));
+        assert_eq!(r["diff_ok"], true, "{r}");
+        assert_eq!(r["diff_cut"], false);
+        assert!(action.contains(from) && action.contains(to));
+        assert_eq!(crate::policy::parse_merge_action(&action).unwrap().3, r["digest"]);
+        let page = approve_page();
+        assert!(page.find("'mf-bytes', r.moves").unwrap() < page.find("d.id = 'diff'").unwrap());
+        assert!(matches!(merge_signable(&f.forge.root, &action), Signable::Yes));
+    }
+
+    #[test]
+    fn the_exact_move_is_bound_to_both_paths_the_blob_and_the_mode() {
+        let (f, _) = protected();
+        let digest = |from: &str, to: &str, content: &str, mode: &str| {
+            let main = f.commit_file("main", Some("main"), from, content);
+            let oid = f.git(&["rev-parse", &format!("{main}:{from}")]);
+            if mode == "100755" {
+                f.commit_entry("main", None, mode, from, &oid);
+            }
+            let head = move_main_entry(&f, from, to, mode, &oid);
+            let action = action_for(&f, &head);
+            let r = merge_review(&f.forge.root, &action);
+            assert_eq!(r["diff_ok"], true, "{r}");
+            let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap().unwrap();
+            let mut paths = crate::policy::human_only_changes(&f.bare, Some(&main), &head).unwrap();
+            assert_eq!(paths.len(), 2);
+            paths.reverse();
+            assert_eq!(crate::policy::protected_digest(&f.bare, Some(&main), &head, &paths).unwrap(), r["digest"]);
+            f.git(&["checkout", "-q", "-f", "main"]);
+            f.git(&["reset", "-q", "--hard", &format!("{main}~{}", if mode == "100755" { 2 } else { 1 })]);
+            f.publish("main");
+            r["digest"].as_str().unwrap().to_string()
+        };
+        let before = digest(OLD, NEW, "same\n", "100644");
+        assert_eq!(before, digest(OLD, NEW, "same\n", "100644"));
+        assert_ne!(before, digest(".mf/workflows/other-source", NEW, "same\n", "100644"));
+        assert_ne!(before, digest(OLD, ".mf/workflows/other-target", "same\n", "100644"));
+        assert_ne!(before, digest(OLD, NEW, "different blob\n", "100644"));
+        assert_ne!(before, digest(OLD, NEW, "same\n", "100755"));
+    }
+
+    #[test]
+    fn equal_blobs_pair_once_in_byte_order_and_leave_unpaired_additions_in_full() {
+        let (f, _) = protected();
+        let names = [".mf/workflows/a", ".mf/workflows/b", ".mf/workflows/c", ".mf/workflows/d", ".mf/workflows/e"];
+        let [a, b, c, d, e] = names;
+        f.commit_file("main", Some("main"), b, "repeated\n");
+        let main = f.commit_file("main", None, a, "repeated\n");
+        f.git(&["checkout", "-q", "-B", "agent/x", "main"]);
+        f.git(&["mv", b, e]);
+        f.git(&["mv", a, d]);
+        let head = f.commit_file("agent/x", None, c, "repeated\n");
+        let r = merge_review(&f.forge.root, &action_for(&f, &head));
+        let moves = r["moves"].as_str().unwrap();
+        assert_eq!(moves.matches("From:").count(), 2, "{r}");
+        assert!(moves.starts_with(&format!("From: {a:?}\nTo:   {c:?}\n")));
+        assert!(moves.contains(&format!("From: {b:?}\nTo:   {d:?}\n")));
+        assert!(!moves.contains(e));
+        assert_eq!(r["paths"], json!([e]));
+        let diff = r["diff"].as_str().unwrap();
+        assert!(diff.contains(e) && diff.contains("+repeated") && !diff.contains("-repeated"));
+        let mut paths = crate::policy::human_only_changes(&f.bare, Some(&main), &head).unwrap();
+        paths.reverse();
+        assert_eq!(crate::policy::protected_digest(&f.bare, Some(&main), &head, &paths).unwrap(), r["digest"]);
+    }
+
+    #[test]
+    fn crossing_protection_names_both_paths_but_shows_both_sides_in_full() {
+        for (from, to) in [("old workflow.yml", NEW), (OLD, "archive workflow.yml")] {
+            let (f, _) = protected();
+            let main = f.commit_file("main", Some("main"), from, "content not hidden by a boundary move\n");
+            let oid = f.git(&["rev-parse", &format!("{main}:{from}")]);
+            let head = move_main_entry(&f, from, to, "100644", &oid);
+            let action = action_for(&f, &head);
+            let r = merge_review(&f.forge.root, &action);
+            assert_eq!(r["diff_ok"], true, "{r}");
+            assert_eq!(r["moves"], format!("From: {from:?}\nTo:   {to:?}\nBlob: {oid}  Mode: 100644 (crosses the protected-path boundary)\n\n"));
+            let diff = r["diff"].as_str().unwrap();
+            assert!(diff.contains(from) && diff.contains(to));
+            assert!(diff.contains("-content not hidden") && diff.contains("+content not hidden"), "{diff}");
+            let (side, file) = if from == OLD { (head, "archive workflow.yml") } else { (main, "old workflow.yml") };
+            // The counterpart in the signed digest is the one from the exact pair, not just the
+            // protected entry (which remains the same in a second comparison).
+            let parent = if from == OLD { "agent/x" } else { "main" };
+            f.git(&["checkout", "-q", "-f", parent]);
+            f.git(&["reset", "-q", "--hard", &side]);
+            f.git(&["update-index", "--force-remove", "--", file]);
+            f.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{oid},elsewhere.yml")]);
+            f.git(&["commit", "-q", "--amend", "--no-edit"]);
+            let moved = f.publish(parent);
+            if from == OLD {
+                assert_ne!(r["digest"], merge_review(&f.forge.root, &action_for(&f, &moved))["digest"]);
+            } else {
+                // Compare against the other possible base directly: the branch head and the
+                // protected endpoints are identical; only the unprotected source name changed.
+                let (_, sha, _, _) = crate::policy::parse_merge_action(&action).unwrap();
+                assert_ne!(r["digest"], crate::policy::protected_change(&f.bare, &moved, &sha, &[NEW.into()]).unwrap().digest);
+            }
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_boundary_move_stays_a_full_protected_diff() {
+        let (f, _) = protected();
+        let main = f.commit_file("main", Some("main"), OLD, "ambiguous\n");
+        let oid = f.git(&["rev-parse", &format!("{main}:{OLD}")]);
+        move_main_entry(&f, OLD, NEW, "100644", &oid);
+        let head = f.commit_file("agent/x", None, "unprotected", "ambiguous\n");
+        let r = merge_review(&f.forge.root, &action_for(&f, &head));
+        assert_eq!(r["diff_ok"], true, "{r}");
+        assert_eq!(r["moves"], "");
+        let diff = r["diff"].as_str().unwrap();
+        assert!(diff.contains("+ambiguous") && diff.contains("-ambiguous") && !diff.contains("unprotected"), "{diff}");
+    }
+
+    #[test]
+    fn a_file_directory_replacement_does_not_make_a_different_exact_move_ambiguous() {
+        use std::os::unix::ffi::OsStrExt;
+        for to in [NEW, "archive/target.yml"] {
+            for directory_on_main in [false, true] {
+                let (f, _) = protected();
+                let text = "identical text\n";
+                f.commit_file("main", Some("main"), OLD, text);
+                let w = f.d.path().join("w");
+                // The replacement is unprotected and has a byte name distinct from the UTF-8
+                // spelling of a different, unchanged file. Only the real Git path counts.
+                let replacement = w.join(std::ffi::OsStr::from_bytes(b"elsewhere-\xff"));
+                f.commit_file("main", None, "elsewhere-\u{fffd}", "unrelated\n");
+                let put_replacement = |directory: bool| {
+                    if directory {
+                        std::fs::create_dir(&replacement).unwrap();
+                        std::fs::write(replacement.join("child"), "not part of the move\n").unwrap();
+                    } else {
+                        std::fs::write(&replacement, text).unwrap();
+                    }
+                };
+                put_replacement(directory_on_main);
+                f.git(&["add", "-A"]);
+                f.git(&["commit", "-q", "-m", "initial entry"]);
+                let main = f.publish("main");
+                let oid = f.git(&["rev-parse", &format!("{main}:{OLD}")]);
+                f.git(&["checkout", "-q", "-B", "agent/x", "main"]);
+                std::fs::create_dir_all(w.join(to).parent().unwrap()).unwrap();
+                f.git(&["mv", OLD, to]);
+                f.git(&["commit", "-q", "-m", "the exact move"]);
+                let plain = f.publish("agent/x");
+                let plain_action = action_for(&f, &plain);
+                if directory_on_main {
+                    std::fs::remove_dir_all(&replacement).unwrap();
+                } else {
+                    std::fs::remove_file(&replacement).unwrap();
+                }
+                put_replacement(!directory_on_main);
+                f.git(&["add", "-A"]);
+                f.git(&["commit", "-q", "-m", "a separate replacement"]);
+                let head = f.publish("agent/x");
+                let action = action_for(&f, &head);
+                assert_eq!(crate::policy::approved_sha(&plain_action, &action, "refs/heads/agent/x", &head), Some(plain.as_str()), "the unrelated replacement does not change the signed action tail");
+                let r = merge_review(&f.forge.root, &action);
+                let boundary = if to == NEW { "" } else { " (crosses the protected-path boundary)" };
+                assert_eq!(r["moves"], format!("From: {OLD:?}\nTo:   {to:?}\nBlob: {oid}  Mode: 100644{boundary}\n\n"));
+                assert_eq!(r["diff_ok"], true, "{r}");
+                let patch = r["diff"].as_str().unwrap();
+                if to == NEW {
+                    assert!(patch.is_empty(), "{patch}");
+                } else {
+                    assert!(patch.contains(to) && patch.contains("+identical text") && patch.contains("-identical text"), "{patch}");
+                    assert!(!patch.contains("not part of the move"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_exact_move_to_an_unreadable_unprotected_name_is_not_signable() {
+        use std::os::unix::ffi::OsStrExt;
+        let (f, _) = protected();
+        f.commit_file("main", Some("main"), OLD, "identical text\n");
+        f.commit_file("main", None, "archive-\u{fffd}", "another file\n");
+        f.git(&["checkout", "-q", "-B", "agent/x", "main"]);
+        let w = f.d.path().join("w");
+        std::fs::rename(w.join(OLD), w.join(std::ffi::OsStr::from_bytes(b"archive-\xff"))).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "move"]);
+        let head = f.publish("agent/x");
+        let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap();
+        let paths = crate::policy::human_only_changes(&f.bare, main.as_deref(), &head).unwrap();
+        assert_eq!(paths, [OLD]);
+        let digest = crate::policy::protected_digest(&f.bare, main.as_deref(), &head, &paths);
+        assert!(matches!(digest, Err(Error::Refused(v)) if v["error"].as_str().unwrap().contains(r"archive-\xff")));
+        let action = crate::policy::merge_action("r", "refs/heads/agent/x", &head, &paths, &"0".repeat(64));
+        assert!(matches!(merge_signable(&f.forge.root, &action), Signable::No(_)));
+    }
+
+    #[test]
+    fn near_matches_mode_changes_symlinks_gitlinks_and_copies_are_not_shortened() {
+        for case in ["content", "mode", "symlink", "gitlink", "copy"] {
+            let (f, initial) = protected();
+            let content = "near-identical text\n".repeat(100);
+            let main = f.commit_file("main", Some("main"), OLD, &content);
+            let oid = f.git(&["rev-parse", &format!("{main}:{OLD}")]);
+            let head = match case {
+                "content" => {
+                    move_main_entry(&f, OLD, NEW, "100644", &oid);
+                    f.commit_file("agent/x", None, NEW, &format!("{content}one extra line\n"))
+                }
+                "mode" => move_main_entry(&f, OLD, NEW, "100755", &oid),
+                "symlink" => {
+                    f.commit_entry("main", None, "120000", OLD, &oid);
+                    move_main_entry(&f, OLD, NEW, "120000", &oid)
+                }
+                "gitlink" => {
+                    f.commit_entry("main", None, "160000", OLD, &initial);
+                    move_main_entry(&f, OLD, NEW, "160000", &initial)
+                }
+                "copy" => f.commit_file("agent/x", Some("main"), NEW, &content),
+                _ => unreachable!(),
+            };
+            f.git(&["--git-dir", f.bare.to_str().unwrap(), "config", "diff.renames", "copies"]);
+            let r = merge_review(&f.forge.root, &action_for(&f, &head));
+            assert_eq!(r["diff_ok"], true, "{case}: {r}");
+            assert_eq!(r["moves"], "", "{case}: {r}");
+            let diff = r["diff"].as_str().unwrap();
+            let line = if case == "gitlink" { "Subproject commit" } else { "near-identical text" };
+            assert!(diff.contains(NEW) && diff.contains(&format!("+{line}")), "{case}: {diff}");
+            if case == "copy" {
+                assert!(!diff.contains(OLD) && !diff.contains(&format!("-{line}")), "{case}: {diff}");
+            } else {
+                assert!(diff.contains(OLD) && diff.contains(&format!("-{line}")), "{case}: {diff}");
+            }
+            if case == "mode" {
+                assert!(diff.contains("deleted file mode 100644") && diff.contains("new file mode 100755"), "{diff}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_does_not_hide_an_unsafe_path() {
+        let (f, _) = protected();
+        let main = f.commit_file("main", Some("main"), OLD, "unchanged\n");
+        let oid = f.git(&["rev-parse", &format!("{main}:{OLD}")]);
+        for to in [".mf/workflows/hidden\u{202E}path", "elsewhere\tpath"] {
+            let head = move_main_entry(&f, OLD, to, "100644", &oid);
+            let r = merge_review(&f.forge.root, &action_for(&f, &head));
+            assert_eq!(r["diff_ok"], false, "{r}");
+            assert!(r["moves"].is_null() && r["problem"].as_str().unwrap().contains("path"), "{r}");
+        }
+    }
+
+    #[test]
+    fn a_compact_leaf_stays_out_of_the_patch_even_when_its_parent_is_in_the_patch() {
+        let (f, _) = protected();
+        let parent = ".mf/workflows/from";
+        let main = f.commit_file("main", Some("main"), OLD, "only shown as a move\n");
+        let oid = f.git(&["rev-parse", &format!("{main}:{OLD}")]);
+        move_main_entry(&f, OLD, NEW, "100644", &oid);
+        std::fs::remove_dir(f.d.path().join("w").join(parent)).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).unwrap();
+        let head = f.commit_file("agent/x", None, parent, "now a new file at the old directory\n");
+        let r = merge_review(&f.forge.root, &action_for(&f, &head));
+        assert_eq!(r["diff_ok"], true, "{r}");
+        assert!(r["moves"].as_str().unwrap().contains(OLD));
+        assert_eq!(r["paths"], json!([parent]));
+        let patch = r["diff"].as_str().unwrap();
+        assert!(patch.contains("+now a new file") && !patch.contains("only shown as a move"), "{patch}");
+    }
+
+    #[test]
+    fn an_endpoint_that_is_a_directory_on_the_other_side_does_not_hide_descendants() {
+        for directory_was_source in [true, false] {
+            let (f, _) = protected();
+            let child = format!("{}/child.yml", if directory_was_source { OLD } else { NEW });
+            f.commit_file("main", Some("main"), OLD, "moved content\n");
+            if !directory_was_source {
+                f.commit_file("main", None, &child, "old child still in the patch\n");
+            }
+            f.git(&["checkout", "-q", "-B", "agent/x", "main"]);
+            let w = f.d.path().join("w");
+            if !directory_was_source {
+                f.git(&["rm", "-r", "--", NEW]);
+            }
+            std::fs::create_dir_all(w.join(".mf/workflows/to")).unwrap();
+            f.git(&["mv", OLD, NEW]);
+            let head = if directory_was_source {
+                f.commit_file("agent/x", None, &child, "new child still in the patch\n")
+            } else {
+                f.git(&["commit", "-q", "-m", "file replaces a directory"]);
+                f.publish("agent/x")
+            };
+            let r = merge_review(&f.forge.root, &action_for(&f, &head));
+            assert_eq!(r["diff_ok"], true, "{r}");
+            assert_eq!(r["moves"], "", "{r}");
+            let patch = r["diff"].as_str().unwrap();
+            assert!(patch.contains("-moved content") && patch.contains("+moved content"), "{patch}");
+            assert!(patch.contains(if directory_was_source { "+new child still in the patch" } else { "-old child still in the patch" }), "{patch}");
+        }
+    }
+
+    #[test]
+    fn a_boundary_move_with_too_much_content_is_still_refused() {
+        let (f, _) = protected();
+        let from = "outside.yml";
+        let content = "must be read for a crossing\n".repeat(14_000);
+        let main = f.commit_file("main", Some("main"), from, &content);
+        let oid = f.git(&["rev-parse", &format!("{main}:{from}")]);
+        let head = move_main_entry(&f, from, NEW, "100644", &oid);
+        let action = action_for(&f, &head);
+        let r = merge_review(&f.forge.root, &action);
+        let summary = r["moves"].as_str().unwrap();
+        let shown = r["diff"].as_str().unwrap();
+        assert!(summary.contains(from) && summary.contains(NEW));
+        assert_eq!(summary.len() + shown.len(), SHOWN);
+        let total = crate::git::diff_of_paths_bytes(&f.bare, &main, &head, &[from.into(), NEW.into()], &[]).unwrap().len();
+        assert_eq!(r["diff_hidden_bytes"], total + summary.len() - SHOWN);
+        assert!(matches!(merge_signable(&f.forge.root, &action), Signable::No(_)));
+    }
+
+    #[test]
+    fn summary_and_marked_patch_share_an_exact_byte_limit_and_moves_are_indivisible() {
+        let entry = "From: \"wide-💡\"\nTo:   \"new-δ\"\nBlob: 1111111111111111111111111111111111111111  Mode: 100644\n\n";
+        let patch = "p".repeat(SHOWN - entry.len() - "<U+202E>".len()) + "\u{202E}";
+        let review = limit_review([entry.to_string()].into_iter(), &patch);
+        assert!(review.signable());
+        let shown = review.shown().unwrap();
+        assert_eq!(shown.moves, entry);
+        assert_eq!(shown.moves.len() + shown.diff.text.len(), SHOWN);
+        assert_eq!(shown.diff.marks.len(), 1);
+        let review = limit_review([entry.to_string()].into_iter(), &(patch + "!"));
+        assert!(!review.signable());
+        assert_eq!(review.hidden_bytes(), Some(1));
+        assert_eq!(review.shown().unwrap().moves, entry);
+        let n = SHOWN / entry.len();
+        let review = limit_review(std::iter::repeat_n(entry.to_string(), n + 1), "patch not allowed past a cut entry");
+        let shown = review.shown().unwrap();
+        assert_eq!(shown.moves, entry.repeat(n));
+        assert!(shown.diff.text.is_empty());
+        assert_eq!(review.hidden_bytes(), Some(entry.len() + "patch not allowed past a cut entry".len()));
+    }
+
     #[test]
     fn the_signed_action_covers_the_protected_blobs_so_a_changed_one_is_another_action() {
         let (f, head) = protected();
@@ -1340,7 +1745,7 @@ mod review_tests {
         let main = crate::git::resolve(&f.bare, crate::base::MAIN).unwrap();
         let paths = crate::policy::human_only_changes(&f.bare, main.as_deref(), &head).unwrap();
         let base = crate::policy::protected_base(&f.bare, main.as_deref(), &head).unwrap();
-        let total = crate::git::diff_of_paths_bytes(&f.bare, &base, &head, &paths).unwrap().len();
+        let total = crate::git::diff_of_paths_bytes(&f.bare, &base, &head, &paths, &[]).unwrap().len();
         assert!(total > SHOWN, "the fixture is longer than a page shows: {total}");
         let r = merge_review(&f.forge.root, &action);
         assert_eq!((r["diff_ok"].as_bool(), r["diff_cut"].as_bool()), (Some(false), Some(true)), "{r}");
@@ -1471,7 +1876,7 @@ mod review_tests {
                     assert!(matches!(merge_signable(&f.forge.root, &action), Signable::No(why) if why.contains("Rename it")), "{action:?}");
                 }
             }
-            let shown = protected_diff(&f.bare, crate::git::EMPTY_TREE, &head, &[format!("{WF}{ch}")]);
+            let shown = protected_diff(&f.bare, crate::git::EMPTY_TREE, &head, &[format!("{WF}{ch}")], &[]);
             assert!(matches!(shown, ProtectedDiff::Unshowable(why) if why.contains("path")));
         }
         let head = f.commit_file("agent/x", None, WF, "name: build\nrun: true\u{A0}# harmless ; echo more\n");
@@ -1496,7 +1901,7 @@ mod review_tests {
     #[test]
     fn a_path_that_reorders_text_has_no_diff_shown() {
         let (f, head) = protected();
-        let shown = protected_diff(&f.bare, crate::git::EMPTY_TREE, &head, &[format!("{WF}\u{202E}")]);
+        let shown = protected_diff(&f.bare, crate::git::EMPTY_TREE, &head, &[format!("{WF}\u{202E}")], &[]);
         assert!(matches!(shown, ProtectedDiff::Unshowable(why) if why.contains("path")));
     }
 
@@ -1583,7 +1988,7 @@ mod review_tests {
         assert!(js.contains("callout(r.problem, 'problem')"), "a problem uses ma's callout");
         assert!(js.find("r.problem").unwrap() < js.find("r.paths").unwrap(), "a problem callout is drawn above the protected diff");
         assert!(!js.contains("The diff is cut here"), "no muted line is put after the diff");
-        assert!(js.contains("if (r.diff != null)"), "no diff box is drawn when there is no diff to show");
+        assert!(js.contains("if (r.diff)"), "no diff box is drawn when there is no diff to show");
         assert!(!js.contains("d.tabIndex"), "the diff does not scroll inside itself, so it is not a focus stop");
         assert!(js.contains("say('Waiting for your passkey…')"), "the person sees that the passkey prompt is awaited");
         assert!(js.contains("say('Waiting for your passkey…'); revealAnswer();"), "the waiting answer keeps the button in view");

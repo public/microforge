@@ -114,6 +114,133 @@ fn refusal(r: Result<Value, Error>) -> String {
 }
 
 #[test]
+fn an_exact_protected_folder_move_of_600_kb_and_a_small_edit_can_be_signed() {
+    let (t, _) = setup();
+    let chunk = (0..834).map(|i| format!("# unchanged content {i:05}: a complete line for the old file\n")).collect::<String>();
+    let pairs: Vec<_> = (0..12).map(|i| (format!(".mf/workflows/old/file-{i:02}.yml"), format!(".mf/workflows/new/file-{i:02}.yml"))).collect();
+    assert!((590_000..=620_000).contains(&(chunk.len() * pairs.len())));
+    t.f.git(&["checkout", "-q", "main"]);
+    let w = t.f.d.path().join("w");
+    std::fs::create_dir_all(w.join(".mf/workflows/old")).unwrap();
+    for (old, _) in &pairs {
+        std::fs::write(w.join(old), &chunk).unwrap();
+    }
+    t.f.git(&["add", "-A"]);
+    t.f.git(&["commit", "-q", "-m", "populate the folder"]);
+    let main = t.f.publish("main");
+    t.f.git(&["checkout", "-q", "-B", BRANCH, "main"]);
+    t.f.git(&["mv", ".mf/workflows/old", ".mf/workflows/new"]);
+    let head = t.f.commit_file(BRANCH, None, WF, &body("changed"));
+    let paths = crate::policy::human_only_changes(&t.f.bare, Some(&main), &head).unwrap();
+    let old_bytes = crate::git::diff_of_paths_bytes(&t.f.bare, &main, &head, &paths, &[]).unwrap().len();
+    assert!(old_bytes > 1_200_000, "full delete/add patches: {old_bytes}");
+    t.green(&head);
+    t.ask();
+    let id = t.need().expect("the full protected change fits and can be asked");
+    let v = t.view(&id);
+    let r = &v["review"];
+    let oid = crate::git::blob_id(&t.f.bare, &main, &pairs[0].0).unwrap().unwrap();
+    let summary: String = pairs.iter().map(|(old, new)| format!("From: {old:?}\nTo:   {new:?}\nBlob: {oid}  Mode: 100644\n\n")).collect();
+    assert!(v["action"].as_str().unwrap().contains("and 5 more"), "the page still shows all 24 endpoints");
+    assert_eq!(r["moves"], summary);
+    let patch = r["diff"].as_str().unwrap();
+    assert!(patch.contains("-run: main") && patch.contains("+run: changed") && !patch.contains("unchanged content"), "{patch}");
+    assert_eq!(r["paths"], json!([WF]));
+    assert!(summary.len() + patch.len() < 3000);
+    assert_eq!((r["diff_ok"].as_bool(), r["diff_cut"].as_bool()), (Some(true), Some(false)), "{r}");
+    t.sign(&id).unwrap();
+    assert_eq!(t.row(&id).state, "approved");
+    assert!(crate::merge_queue::passkey_needed(&t.f.forge, &t.f.bare, "r", FULL, &head, "alex").unwrap().is_none());
+}
+
+#[test]
+fn an_exact_move_open_before_its_digest_changed_needs_one_new_ask_and_signature() {
+    let (t, _) = setup();
+    t.f.git(&["checkout", "-q", "-B", BRANCH, "main"]);
+    t.f.git(&["mv", WF, ".mf/workflows/renamed.yml"]);
+    t.f.git(&["commit", "-q", "-m", "exact move"]);
+    let head = t.f.publish(BRANCH);
+    t.green(&head);
+    let main = crate::git::resolve(&t.f.bare, MAIN).unwrap().unwrap();
+    let mut paths = crate::policy::human_only_changes(&t.f.bare, Some(&main), &head).unwrap();
+    paths.sort();
+    // The exact pre-deploy digest: individual tree entries, without the named move pair.
+    let mut legacy = sha2::Sha256::new();
+    for path in &paths {
+        let entry = |rev| crate::git::tree_entry(&t.f.bare, rev, path).unwrap().unwrap_or_else(|| "none".into());
+        legacy.update(format!("{path}\0{}\0{}\n", entry(&main), entry(&head)));
+    }
+    let old_digest = hex::encode(legacy.finalize());
+    let old_action = crate::policy::merge_action("r", FULL, &head, &paths, &old_digest);
+    let recorded = crate::passkeys::approval_for(&t.f.forge.root, "alex", "mf-queue", &old_action).unwrap().unwrap_err();
+    let old = recorded["id"].as_str().unwrap();
+    let c = t.sql();
+    crate::store::set_passkey_asked(&c, "r", FULL, "alex", &old_digest, old, &old_action).unwrap();
+    // A real synthetic authenticator answer, to a challenge already open before upgrade.
+    let nonce = [7u8; 32];
+    c.execute(
+        "INSERT INTO approval_challenges (id, approval, action, nonce, expires) VALUES ('before-deploy', ?1, ?2, ?3, ?4)",
+        rusqlite::params![old, old_action, nonce.as_slice(), now() + 3600],
+    ).unwrap();
+    let answer = t.answer(&json!({ "challenge_id": "before-deploy", "challenge": b64u(&decision_challenge(&nonce, &old_action)) }));
+    assert_eq!(t.state(old), "stale");
+    assert!(refusal(t.challenge(old)).contains("Ask again"));
+    assert!(refusal(t.finish(old, &answer)).contains("Ask again"));
+    assert_eq!(t.row(old).state, "waiting");
+    // Even a legacy row that had already been signed cannot authorize the current change.
+    c.execute("UPDATE approvals SET state = 'approved' WHERE id = ?1", [old]).unwrap();
+    assert!(crate::merge_queue::passkey_needed(&t.f.forge, &t.f.bare, "r", FULL, &head, "alex").unwrap().is_some());
+    c.execute("UPDATE approvals SET state = 'waiting' WHERE id = ?1", [old]).unwrap();
+    t.ask();
+    let fresh = t.need().expect("the current digest is asked again");
+    assert_ne!(old, fresh);
+    assert_ne!(crate::policy::parse_merge_action(&t.row(&fresh).action).unwrap().3, old_digest);
+    assert_eq!(t.view(old)["current"], format!("/ui/approve/{fresh}"));
+    t.ask();
+    assert_eq!(t.need(), Some(fresh.clone()), "retries find the same ask");
+    assert!(refusal(t.finish(&fresh, &answer)).contains("lapsed"));
+    t.sign(&fresh).unwrap();
+    assert_eq!(t.row(&fresh).state, "approved");
+    assert_eq!(t.row(old).state, "waiting");
+}
+
+#[test]
+fn reclassifying_a_move_at_the_same_head_refuses_the_open_challenge() {
+    let (t, _) = setup();
+    let to = "archive/build.yml";
+    t.f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\", \"archive/**\"]\n");
+    t.f.git(&["checkout", "-q", "-B", BRANCH, "main"]);
+    std::fs::create_dir_all(t.f.d.path().join("w/archive")).unwrap();
+    t.f.git(&["mv", WF, to]);
+    t.f.git(&["commit", "-q", "-m", "archive the workflow"]);
+    let head = t.f.publish(BRANCH);
+    t.green(&head);
+    t.ask();
+    let id = t.need().unwrap();
+    let original = t.view(&id);
+    let review = &original["review"];
+    assert_eq!(review["diff"], "");
+    assert!(review["moves"].as_str().unwrap().contains(to));
+    let challenge = t.challenge(&id).unwrap();
+    t.f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\"]\n");
+    assert_eq!(t.state(&id), "stale");
+    assert!(refusal(t.finish(&id, &t.answer(&challenge))).contains("Ask again"));
+    assert_eq!(t.row(&id).state, "waiting");
+    t.ask();
+    let next = t.need().unwrap();
+    assert_ne!(id, next);
+    let refreshed = t.view(&next);
+    let after = &refreshed["review"];
+    assert_eq!(review["sha"], head);
+    assert_eq!(after["sha"], head);
+    assert_ne!(after["digest"], review["digest"]);
+    let patch = after["diff"].as_str().unwrap();
+    assert!(patch.contains("-run: main") && patch.contains("+run: main"), "{patch}");
+    t.sign(&next).unwrap();
+    assert_eq!(t.row(&next).state, "approved");
+}
+
+#[test]
 fn a_protected_diff_too_long_to_show_waits_to_be_split() {
     let (t, _) = setup();
     let mut big = String::from("name: build\nrun: |\n");
@@ -601,7 +728,7 @@ fn signing_is_refused_once_the_protected_files_read_otherwise_at_the_same_head()
     let asked = t.challenge(&id).unwrap();
     // main now protects NOTES too: what the person was shown is no longer the protected change.
     t.f.commit_file("main", Some("main"), crate::policy::PATH, "human_only = [\".mf/workflows/**\", \"NOTES\"]\n");
-    assert!(refusal(t.finish(&id, &t.answer(&asked))).contains("has changed since"));
+    assert!(refusal(t.finish(&id, &t.answer(&asked))).contains("Ask again"));
     assert_eq!((t.state(&id), t.need()), ("stale".into(), None));
     assert!(t.row(&id).live(), "not ended: a new ask replaces it");
 }
