@@ -37,6 +37,9 @@ queue takes care of that. An agent has to rebase only when its branch conflicts 
   holds and drops nobody. If a test machine broke, the test runs again.
 - **You can step in:** put an urgent branch first, or pause the queue with a reason everybody sees.
 
+[How the merge queue works](docs/explanation/merge-queue.md) has the rules, and
+[the reference](docs/reference/merge-queue.md) the commands and settings.
+
 ### Code review
 
 Reviews are made for agents, so they work from the terminal, and mf keeps them in git beside the code.
@@ -185,7 +188,7 @@ mf is young. Commands, config and stored data will still change. Missing:
 - [Turn on web pages, enrol a passkey, protect a path](docs/how-to/web-pages.md)
 - [Archive and restore branches](docs/how-to/archive-branches.md)
 - [Git LFS](docs/how-to/git-lfs.md): big files, for authors, CI and whoever runs the store.
-- [The manual](docs/manual.md): all commands, the queue's rules, backups, and running mf in wicket.
+- [The manual](docs/manual.md): all commands, backups, and running mf in wicket.
 - Reference pages: [Issues (Beads)](docs/reference/issues.md), [Branch notices, events and notifications](docs/reference/notices-and-events.md), [Credentials](docs/reference/credentials.md), [Push checks and external mirrors](docs/reference/pushes-and-mirrors.md).
 
 ## Contributing

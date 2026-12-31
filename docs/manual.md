@@ -6,7 +6,9 @@ HTTP, gates `main`, and runs CI. What it is and a first try are in the
 agents, a reviewer and the merge queue is in the [tutorial](tutorial.md); turning on web pages,
 passkeys and protecting a path is in [Web pages and passkeys](how-to/web-pages.md). Archiving old branches and
 getting them back is in [Archive and restore branches](how-to/archive-branches.md). Big files are in
-[Git LFS](how-to/git-lfs.md).
+[Git LFS](how-to/git-lfs.md). How the queue batches and drops branches is in
+[The merge queue](explanation/merge-queue.md), with its commands and settings in
+[the reference](reference/merge-queue.md).
 
 More reference pages: [Issues (Beads)](reference/issues.md), [Branch notices, events and notifications](reference/notices-and-events.md), [Credentials](reference/credentials.md), and [Push checks and external mirrors](reference/pushes-and-mirrors.md).
 
@@ -76,7 +78,7 @@ mf outcome mf-7b2 --since 2026-12-01       # every bead branch merged since then
 mf review changes agent/mf-1-fix-thing -m "1. src/x.rs:42 — handle the empty case"   # a note, not a lock
 mf merge agent/mf-1-fix-thing              # fast-forwards main once CI is green
 mf merge mf-7b2                            # every open branch of an issue or epic, a stack ancestors first
-mf merge --queue agent/a agent/b           # the merge queue: each tested on main and the branches ahead of it, up to 4 at once, then fast-forwarded in order
+mf merge --queue agent/a agent/b           # the merge queue: tested together on main in one CI run, then fast-forwarded in order
                                           # a branch joins only once its own CI passed on its head (--force queues it anyway)
 mf merge --queue --when-green agent/a     # record it now: mf queues it the moment its own CI passes on that head,
                                           # and tells you if that CI fails or the head moves (then the request lapses)
@@ -149,150 +151,6 @@ branch deleted after its run, an expired log or a restored backup does not erase
 mf keeps this history in its own database for good, filled as runs happen and from the CI notes'
 git history for older runs. Merging, the queue and `mf ci status` do not use it: they still judge
 only the notes.
-
-## The merge queue
-
-`mf merge --queue` works as GitHub's merge queue does (mf-grr.6). Each queued branch is tested as
-a stacked candidate: main, every branch ahead of it in the queue, and it, squashed on the server
-into one commit (its net change, so merges of main into the branch are fine; every commit's title
-and body in order, merges left out; its first author, others as Co-authored-by; microforge the
-committer) and kept under `refs/mf/queue/<id>`. `mf queue` says why a branch was dropped. A branch
-behind main with nothing conflicting is not the agent's to rebase: the queue squashes it onto main
-itself, and the queue row classes it by its CI and review as a fast-forward's would be; only a real
-conflict says "rebase onto main", and while its entry is open the row waits on the queue, with its
-place (`waiting_on` "queue"). A review request that no verdict has answered puts a branch in
-`waiting_on` "review" (the by-state "Needs your review"), whatever its CI and whatever commit the
-request or the verdict was on; `requested_at` is when it was asked for, and the by-state group
-lists the oldest first. The entry carries what the reviewer needs (mf-nqs): the request's `note`
-(the by-state view shows its first line), `pushed_since_request` when the head moved since, and
-`last_verdict` (`sha`, `kind`, `at`) with `since` (`commits`, `merges` of main) — the verdict on
-this branch, or on the predecessor a request named with `--replaces`, so the reviewer diffs from
-the last reviewed sha. `stacked_on` names the nearest open branch whose head this one holds.
-`mf queue` without `--all` shows the merge queue's open branches plus the branches the asker's
-token owns, checking merge state only for those; `--all` serves the whole-repo board from its
-stale-while-revalidate copy (rebuilt in the background), while `/api/queue?known=1` is accepted as
-that copy's cached form; the queue page reads only the merge queue's own view (mf-cv9).
-Up to four candidates per repo run CI at once, so a branch doesn't wait for
-the one ahead to merge and then run again. With `batch_linger_s` set, a new batch's first run waits
-that long after its newest branch joined (mf-49m); if a `--when-green` branch's own CI is running
-and due within min(10 min, a quarter of the repo's typical branch run), the linger stretches until
-its expected finish plus 60 s, once per branch head (mf-wbi.5), and `mf queue` and the page say
-`waiting up to N min for <branch>, whose CI is due`. The page's batch line lists the runs in flight, each with the places it tests and, below the top, that its pass merges them if it comes first (mf-49m); the rows say "run of N branches". A batch's size is per repo and adaptive (mf-olrp): it stores exponentially weighted seen and bad branch verdicts (decaying by 29/30 per verdict by default), merges add one to seen, drops for the branch's own CI failure add one to seen and bad, and conflicts, owned failures, a reviewer's later changes and infrastructure change neither; p = 1 - bad/seen, and the next batch's size is round(ln(pass_chance)/ln p) within [min_batch, max_batch] (32 when bad is near 0), frozen per batch. A new repo starts at seen 20, bad 2; existing repos seed from their audit log. `[merge_queue]` in the repo's `.mf/config.toml` on main sets pass_chance=0.5, remember=30, min_batch=1 and max_batch=32; a bad value uses its default, tells main_watchers once, and fails CI's config check. `mf queue --json` carries n, p, seen, bad and the settings in force on each row. When the front candidate passes, its branch moves to it and main fast-forwards; the
-next candidate stood on it already, so it needs no rebuild. A conflict or a failed run drops that
-branch, saying why; a failure counts against a branch only when everything ahead of it passed
-(otherwise the failure may be the one ahead's, which is dropped first), and the candidates
-behind a dropped branch are rebuilt without it. A run that failed only on mf's own setup (never on
-any job of the branch: its jobs' results say so) is no verdict on the branch: the queue tests the
-candidate once more before dropping it (mf-cgr); so is a job that errored rather than failed (its
-box couldn't start or get room), and the retest sends a `queue_requeued` notice saying so (mf-wbi.1).
-A drop sends `queue_dropped` through wicket to the agent that queued the branch and to its owner
-(the agent in its latest review request, else the issue's assignee in Beads, else its last pusher),
-not to the token's user; the message says who both are and which the receiver is. A push to a queued branch rebuilds its candidate.
-Once a branch is queued, a `changes` verdict from one of the repo's `reviewers` (or an owner) on its
-queued head, given after it was queued, stops it before its merge (mf-bi3l). In a repo that names no
-`reviewers`, anybody's who may give verdicts there does (mf-u7z0); that makes no approval count that
-did not before. `mf review changes` on a branch that is queued, or waiting on `--when-green`, says
-whether the verdict stops it and, if not, who can. When it stops it, the entry drops with
-that reason, the queuer, owner and reviewer hear once, and the candidates behind it are rebuilt
-without it (a middle drop does not count as a bad batch verdict or a drop weight); before a
-covering pass merges anything, every entry it would cover is checked, so if one is blocked only
-entries below it whose own candidate passed merge this step. A later approval of the same head that
-`base::approved` accepts makes it mergeable again. A same-patch rebase moved while queued carries
-the old head's verdicts to the new head until that reviewer approves the new one; a different
-patch pushed by a token that may merge is a new state where only the new head's verdicts count. A
-verdict from someone who doesn't count changes nothing, and unreadable reviews make it wait for
-the next step rather than merge or drop on a guess. A `--when-green` request is checked the same
-way before it queues its head (including while it waits for a passkey): a counting `changes`
-given after the request was recorded lapses the request, telling its requester why and naming the
-reviewer and the first line of the comment, instead of queueing the branch; unreadable reviews
-leave the request for the next try, and the queued entry's mark comes from that same check's read
-so a verdict landing just after it still stops the merge later. The same reviewer's later
-approval before CI is green clears its changes and the request continues; a `changes` already
-standing before a plain `mf merge --queue` stays accepted as queued knowingly. A refusal's
-automatic request for a rebuilt candidate counts every review already on that candidate as after
-it (the candidate was never accepted into the queue), so a standing `changes` stops it once its
-passkey is given and the same reviewer's later approval clears it. If a branch moves between the
-commit an approval or a green-head check named and the head the queue resolves, nothing is
-recorded or queued for the new head: the answer says the branch moved to the new head and needs
-its own review, while the approval of the old commit stays recorded.
-Once the queue knows whose a failure is (a candidate's own run failed, alone or once the search
-named it; a drop for conflicts; or its author ran `mf own`), every other open branch that changes
-one of the same files hears `queue_failed_nearby`, wherever it is (queued, in review, or not queued):
-the `failed_branch`, `how` (`tests` with the failed `tests` and `run`, `conflicts` with the `files`,
-or `owned` with the author's `reason`), the `shared` files and a command to `read` more, never the
-log. A batch whose culprit is still searched for, and a run that died of infrastructure (an errored
-job, mf's own setup, a box out of memory or past its timeout), tell no one this way (mf-gey1).
-In a repo that names `reviewers`, `mf review approve` also records a `--when-green` request for
-the approved head (and immediately queues it when its CI already passed); `--no-queue` opts out.
-A branch whose merge changes human-only paths enters the queue only with its passkey approval
-(mf-sxdi.1): once it is approved and its own CI is green, mf asks the approver (once per version of
-the protected files), tells the repo's `main_watchers` and `[wake] owners` the files and the link,
-and keeps the request. The queue refuses the branch (also with `--force`) until the approval
-exists, then queues it by itself. The approval carries through the queue's rebases while the
-branch's patch and the protected files are unchanged; a head whose protected files changed drops
-and mf asks again. The merge-time check stays as the last guard.
-On the queue read's reconcile tick, an approved head that has been green and neither queued nor
-waiting on `--when-green` for 15 minutes tells the repo's reviewers once per head (`approved and
-green, not queued: <branch>`); if its merge changes human-only paths, it instead tells the repo's
-`main_watchers` and mf.toml's `[wake] owners` once per head (`needs your passkey to merge: <branch>
-<link>`). The queue's latest entry for the branch being dropped on exactly that head (which already
-sent `queue_dropped` to its owner and queuer) suppresses that reviewer notice for the dropped head;
-a new head, or a drop that can't be read, is told as before. The queue row and branches page say
-`queues when green` and `needs a passkey` while those are why the branch waits; a branch whose
-passkey approval is given reads `green: ready to merge`.
-When a repo's queue drops three candidates in a row on the same failure line (no merge between,
-with runs, shas, times and ids in paths ignored), the cause is more likely mf's or main's than
-each candidate's own: mf tells the repo's `main_watchers` (kind `queue_stuck`) and the owner
-(notify.toml), once per streak, naming the line, the runs and the candidates. A merge or a drop
-with another line ends the streak; mf.db keeps it across a restart.
-Before a failed batch is searched (its top failed, or a single candidate on main), the queue asks
-whether main fails the same way (mf-zy1d): the same failing jobs, with the same first failure line
-read as above. Main's own run counts only where it ran those jobs itself (a merge's run of main
-keeps its candidate's passes); otherwise the queue runs main alone once per main (a commit with
-main's tree, `refs/mf/hold/main`), beside the search's first step, and drops nobody until its
-verdict is in. If main fails the same way the queue holds: the search is called off, no drop, no new run;
-each entry says `held: main fails the same way (run N on <main>)`, and the owner (notify.toml) and
-each held branch's agent hear once (`queue_held`). It goes on when main moves (the batch is rebuilt
-and runs again) or when main's own head passes (the held top runs again). While it holds, a branch
-queued `--first` is tested alone on main and merges by itself: that is how a fix gets in.
-When main fails the same way as a batch, the queue holds (mf-zy1d); the held text says what releases it:
-main passing the failed jobs on its commit (kept from an earlier run or not), or an owner's
-`mf queue release -m "<why>"` (`--rerun` runs main alone once more instead). A run of main alone that
-failed only as infrastructure (a box that never started, no status) is run again, never a verdict.
-Who released it and why is in the audit and on the held branches (mf-pmqn).
-An owner may pause a repo's queue, saying why: `mf queue pause -m "<why>"`, then `mf queue resume`
-(audited). While paused nothing moves (no new candidates, runs, drops or merges); a run already
-going finishes and is acted on after the resume, and `mf merge --queue` still takes branches.
-`mf queue` and the queue page say `paused by <who>: <why>`.
-
-**Why isn't this moving? (mf-pg06.8, mf-28z3).** The queue page answers one thing: what is
-being merged and what is next. It shows only Testing now (the current run, linking to its run's
-page for the jobs and boxes, with an honest "about ... left" from the jobs' usual times, or
-"longer than usual" past it, or no estimate when a usual time is unknown), Next in line in queue
-order, and — only when the queue itself is stuck — one Stopped sentence saying why, since when and
-who can fix it. Branches outside the queue are not on it; an empty queue says "Nothing in the
-queue." in one line. A waiting branch's own sentence is on the branches page and under its row in
-`mf queue`; branches on the branches page untouched for over 3 days (by a push, review request or
-verdict, thread message, queue entry or a person's CI run, never mf's own acts; queued branches,
-live passkey asks and unknown times stay current) are folded at the end under "Not touched for
-days, N". `mf queue` prints the same sentences under its rows, and they are in the API (`waits`
-on a row of `/api/queue`, the queue's own as `queue_waits`, and `waits` and `branches` in a repo's
-merge queue view): `kind`, `text`, `since`, `until`, `run`, `job`, `commit` (the run's, when it
-isn't the branch's own). The queue page turns clock times into durations and puts the full time
-with the reader's own zone in the title. A branch the queue dropped says so, with its run, until it is pushed to or queued
-again, since the time the audit log gives the drop; a refused merge is said in words, never as
-mf's own data, and a review asked for or changes requested since are said beside it. Where main's
-policy holds merges on unresolved threads, a branch on its way to main says how many are open, and
-is not called ready to merge. A branch waiting for its own agent, and a
-job running as usual, say it in their own rows only. A running job says its machine, the usual time
-(the median of its last 20 passes in mf's own boxes, from the third on) and when its time limit
-ends it, and "much slower than usual" past twice that and five minutes over. The sentences are made
-while the board is built in the background, so a mf just started shows the queue's own only. They
-name no other repository, though its boxes and the drain are shared. **What an owner writes in
-`mf ci drain --why`, and the names of machines, are read by everyone who can read any
-repository**: put nothing there that they may not see. mf can't say why a machine is
-slow, when a person will act or when room frees; a job can say what it waits for itself with the
-`waiting` mark (Marked lines, below).
 
 ## The rules
 
