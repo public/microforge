@@ -74,6 +74,8 @@
 use crate::config::{Principal, Role, Root};
 use std::time::Duration;
 
+pub(crate) mod coordinator;
+
 /// The provider whose identities mf can message.
 pub const WICKET: &str = "wicket";
 

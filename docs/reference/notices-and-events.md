@@ -15,8 +15,8 @@ mf identity list
 mf identity remove dev1 wicket
 ```
 
-There is one link per provider; adding a new one replaces it. Any token may list links, and only
-an owner with a person token may add or remove one.
+There is one link per provider. Through `mf identity`, any token may list links, but only an
+owner with a person token may add, replace, or remove them.
 
 One provider delivers today: `wicket`. When mf has a message gateway configured, it sends that
 principal a `wicket` message, which can wake a sleeping agent. The message body is JSON with
@@ -73,6 +73,43 @@ failed lookup's cause; a failed lookup is tried once more first). `behind_main` 
 `queue_dropped` and changes-requested verdicts always wake a hibernated owner. A missing,
 unreadable or invalid `.mf/notices.toml` means off, logged once; it is a separate file so an older
 mf on rollback still reads `.mf/config.toml`.
+
+### Project coordinator
+
+Set `coordinator = "project-coordinator"` in `.mf/coordinator-notices.toml` on
+`main` to opt in. Use an mf actor name (letters, digits, `-`, `_` or `.`), not a
+provider identity or session. mf reads this file from current main, never from the
+merging branch before it lands. It uses only that actor's existing `wicket` link,
+which must name a Wicket agent. It does not infer a route, pick a session or fall
+back to another provider.
+
+Before enabling notices, the forge owner should explicitly set the intended link
+with `mf identity add` and verify it with `mf identity list`. The lookup does not
+check who created the link: configured OIDC can establish an absent link for an
+eligible authenticated actor.
+
+An absent file means no coordinator notices. An invalid value or unknown key
+(including `principal`) disables only coordinator notices and is logged. Older mf
+versions without coordinator notices ignore this separate file without changing how
+they read repo or developer-notice settings.
+
+If the link is missing or invalid, mf skips the notice without claiming a send
+attempt. It checks the link again on each event. The diagnostic is logged at most
+once per forge root, repo and actor per process, for the first 256 such keys; this
+limit does not affect delivery.
+
+An `agent/*` landing can send one `merged` notice with `repo`, `sha` (the exact landed
+commit) and `branch`. This is independent of developer notices, including
+`quiet_merged_hibernated`. mf uses the existing Wicket gateway; Wicket still decides
+whether it may deliver to that principal. The merge does not wait for the send.
+
+mf records the send attempt in `mf.db` before contacting the gateway. This avoids repeat
+attempts across duplicate events or restart, but a crash, refused route or ambiguous reply
+can lose the notice. There is no replay or backfill.
+
+This opt-in sends merge notices only. It does not send workflow results.
+
+### Reviewers
 
 A repo's `.mf/config.toml` may name `reviewers` (actors). It says whose verdict counts: their
 approve or changes verdicts count as review (an owner's does too), an approval from one queues the

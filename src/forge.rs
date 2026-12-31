@@ -1282,6 +1282,7 @@ impl Forge {
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
+        crate::wake::coordinator::merged(&self.root, repo_name, &full, &sha);
         // Record the merge for its Beads comment and close now, directly after main moved and
         // before archiving or the audit (mf-vz3g): a restart right after this merge still posts
         // and closes once. A failure here is one log line and the merge still answers as merged.
