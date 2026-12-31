@@ -888,7 +888,10 @@ impl Forge {
     }
 
     fn write_ci_note_locked(&self, repo: &std::path::Path, note: &CiNote) -> Result<()> {
-        git::note_write(repo, CI_NOTES, &note.sha, &serde_json::to_string(note).unwrap())?;
+        // Every run says who ran it (mf-wtcx): imported ones are "github", on their own ref.
+        let mut body = serde_json::to_value(note).unwrap();
+        body["source"] = "mf".into();
+        git::note_write(repo, CI_NOTES, &note.sha, &body.to_string())?;
         if let Some(name) = repo.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")) {
             mark_queue_dirty(&self.root.dir, name);
             crate::ci_evidence::note_written(&self.root.dir, name, repo, note);
@@ -2420,6 +2423,7 @@ impl Forge {
         Ok(json!(
             rows.into_iter()
                 .map(|(r, sha, ci, first)| json!({
+                    "source": "mf",
                     "ref": r,
                     "sha": sha,
                     "status": if first { Some("queued".to_string()) } else { ci.as_ref().map(|n| n.status.clone()) },

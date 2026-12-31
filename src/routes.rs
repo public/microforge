@@ -137,6 +137,7 @@ routes! {
     CiRun: Post "/api/repos/{r}/ci/run" => RepoRun,
     CiArtifact: Get "/api/repos/{r}/ci/artifact/{run}" => RepoRead,
     CiBranches: Get "/api/repos/{r}/ci/branches" => RepoRead,
+    CiGithub: Get "/api/repos/{r}/ci/github" => RepoRead,
     // Why runs didn't pass, per day (mf-pg06.7): one repo's, or every repo the caller may read.
     CiCauses: Get "/api/repos/{r}/ci/causes" => RepoRead,
     CiCausesAll: Get "/api/ci/causes" => Token,

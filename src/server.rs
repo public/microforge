@@ -870,6 +870,22 @@ fn only_readable_drain(forge: &Forge, p: &Principal, view: &mut Value) {
     view["warm_sizes"] = json!(crate::ci_prune::sizes_text_of(&forge.root.dir, readable));
 }
 
+/// How many imported GitHub runs `GET /api/repos/{r}/ci/github` lists.
+const GITHUB_RUNS_SHOWN: usize = 30;
+
+/// A commit's CI answer with the GitHub Actions runs imported for it, beside mf's own run and
+/// never in its place (mf-wtcx). Absent when there are none.
+fn with_github_runs(forge: &Forge, repo: &str, mut v: Value) -> Value {
+    if v["ci"].is_object() {
+        v["ci"]["source"] = json!("mf");
+    }
+    let runs = v["sha"].as_str().and_then(|sha| crate::ci_github::import::on_commit(&forge.repo(repo).ok()?, sha).ok());
+    if let Some(runs) = runs.filter(|r| !r.is_empty()) {
+        v["github_runs"] = json!(runs);
+    }
+    v
+}
+
 /// `GET /api/ci/drain`'s answer, and `mf ci drain --status --json`: the runs still going, the
 /// runner-only ones a restart wouldn't cut off apart (mf-7b2.27), the drain's turn and the nodes
 /// CI avoids (mf-30k). One read of each repo's notes for every running run, not one per run
@@ -1130,7 +1146,8 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
                 let typical = forge.run_typical(r, &git_ref, true);
                 let mut ci = json!(forge.ci_of(r, &sha)?);
                 crate::ci_attempts::with_starts(&forge.root.dir, local_node(forge).as_deref(), r, &mut ci);
-                return Ok(json_resp(200, &json!({ "sha": sha, "ref": git_ref, "ci": ci, "typical": typical_json(typical) })));
+                let v = json!({ "sha": sha, "ref": git_ref, "ci": ci, "typical": typical_json(typical) });
+                return Ok(json_resp(200, &with_github_runs(forge, r, v)));
             }
             // A long poll (mf-8sr.5): with wait=<s>, answer once the head's CI result is final, or
             // after up to CI_WAIT_MAX. Between looks it sleeps until the repo changes (mf-i3lj),
@@ -1160,7 +1177,8 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             // note as "waiting for a free CI worker": both are its spooled, unnumbered run.
             let unnumbered = ci.is_null() || ci["sha"].as_str() != Some(head) || ci["summary"].as_str().is_some_and(|s| s.starts_with("waiting for a free CI worker"));
             let waiting = unnumbered.then(|| crate::ci_attempts::spooled(&forge.root.dir, r, head)).flatten();
-            json_resp(200, &json!({ "sha": st["sha"], "ref": st["ref"], "ci": ci, "waiting": waiting, "typical": typical_json(typical) }))
+            let v = json!({ "sha": st["sha"], "ref": st["ref"], "ci": ci, "waiting": waiting, "typical": typical_json(typical) });
+            json_resp(200, &with_github_runs(forge, r, v))
         }
         (Route::DrainView, []) | (Route::DrainSet, []) => {
             if *method == Post && !p.is_person_owner() {
@@ -1209,6 +1227,10 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             }
         }
         (Route::CiBranches, [r]) => json_resp(200, &forge.ci_branches(r)?),
+        (Route::CiGithub, [r]) => {
+            forge.repo(r)?;
+            json_resp(200, &crate::ci_github::import::recent(&forge.root, r, GITHUB_RUNS_SHOWN)?)
+        }
         (Route::CiCauses, [r]) => {
             let (since, until) = cause_days(query)?;
             forge.repo(r)?;

@@ -9,6 +9,9 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub const CI_NOTES: &str = "refs/notes/ci";
+/// GitHub Actions runs mf did not start (mf-wtcx): a list per commit, evidence only, never
+/// `CI_NOTES`.
+pub const GITHUB_CI_NOTES: &str = "refs/notes/ci-github";
 pub const REVIEW_NOTES: &str = "refs/notes/review";
 pub const MAIN: &str = "refs/heads/main";
 

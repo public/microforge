@@ -48,6 +48,10 @@
 //! `push_main`), the `main_watchers` hear kind `github_main_behind` once, with `github`, `sha`,
 //! `pushed`, `since` and the last push's `error`; and `github_main_caught_up` once it is pushed.
 //!
+//! A GitHub Actions run mf did not start that failed on main, or of a schedule, tells the
+//! `main_watchers` once (mf-wtcx, `ci_github::import`): kind `github_import_failed`, with `repo`,
+//! `branch`, `sha`, `run`, `status`, the failed `jobs`, `scheduled` and the run's `link`.
+//!
 //! mf's own trouble (a backup that failed, mf-5y9) has no repo to say who hears of it: `[wake]
 //! owners` in mf.toml names the actors (`tell_owner`).
 //!

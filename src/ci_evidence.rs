@@ -216,6 +216,8 @@ pub fn setup(c: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS ci_files_rel ON ci_files (rel);",
     )?;
+    // An imported GitHub run of a fork's branch (mf-wtcx): NULL for every other row.
+    crate::store::add_column(c, "ci_runs", "head_repo", "TEXT")?;
     Ok(())
 }
 
@@ -1409,6 +1411,7 @@ pub struct HistoryRun {
     pub duration_s: Option<u64>,
     pub source: String,
     pub link: Option<String>,
+    pub imported_at: String,
     pub jobs: Vec<HistoryJob>,
 }
 
@@ -1436,7 +1439,7 @@ pub struct HistoryJob {
 /// Every branch ref the history table knows for this repo (including deleted branches).
 pub fn history_branches(root: &Path, repo: &str) -> Result<Vec<String>> {
     let c = crate::store::open(root)?;
-    let mut st = c.prepare("SELECT DISTINCT git_ref FROM ci_runs WHERE repo = ?1 AND git_ref IS NOT NULL ORDER BY git_ref")?;
+    let mut st = c.prepare("SELECT DISTINCT git_ref FROM ci_runs WHERE repo = ?1 AND git_ref IS NOT NULL AND head_repo IS NULL ORDER BY git_ref")?;
     let rows = st.query_map([repo], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -1455,8 +1458,8 @@ pub fn history_for_branches(root: &Path, repo: &str, refs: &[String]) -> Result<
     let runs_sql = format!(
         "SELECT id, run, commit_sha, git_ref, workflows, trigger, status, summary, log, warnings,
             cause, cause_kind, cause_resource, queued_at, started_at, ended_at, waited_s, ran_s,
-            duration_s, source, link
-         FROM ci_runs WHERE repo = ?1 AND git_ref IN ({marks})
+            duration_s, source, link, imported_at
+         FROM ci_runs WHERE repo = ?1 AND head_repo IS NULL AND git_ref IN ({marks})
          ORDER BY COALESCE(started_at, '') ASC, COALESCE(run, 0) ASC, id ASC"
     );
     let mut st = c.prepare(&runs_sql)?;
@@ -1486,6 +1489,7 @@ pub fn history_for_branches(root: &Path, repo: &str, refs: &[String]) -> Result<
             duration_s: u(18)?,
             source: r.get(19)?,
             link: r.get(20)?,
+            imported_at: r.get(21)?,
             jobs: vec![],
         }))
     })?;

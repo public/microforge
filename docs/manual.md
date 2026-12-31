@@ -522,6 +522,20 @@ slow, when a person will act or when room frees; a job can say what it waits for
   children while it waits for GitHub, so six of them leave job boxes ten of the manifest's 16
   `max_children`. An mf restart ends a GitHub box with its run, which is queued again; the next
   box deletes the branch it left.
+- **GitHub Actions runs mf did not start (mf-wtcx).** For each repo of the server's `github.toml`,
+  one small box reads GitHub every 15 minutes (GET only; three quarters of the hourly limit at
+  most) and mf keeps each finished run it did not start as a run of its own, numbered like any:
+  `mf ci log <run>` and `mf ci artifact <run>` read its logs and artifacts, `mf ci status <branch>`
+  and the branch's CI page show the runs on its head. On those pages they are listed with mf's own runs
+  and jobs, each marked as run on GitHub; the repo's CI page has the newest
+  (`GET /api/repos/<repo>/ci/github`). The first poll looks back a day. A fork's run says which
+  repository it came from. Kept on `refs/notes/ci-github`, apart from mf's own results, **they are
+  evidence only**: they never let a branch merge, hold main or the queue, change what mf said of a
+  commit, quarantine a test or count in job times. A failure on main, or of a scheduled run, tells
+  the repo's `main_watchers` once (not one that ended before the import began). A log, annotation
+  or artifact GitHub fails to give for now is tried again for six hours after the run ended. Left out, with a line in the job's log: GitHub Pages' artifact,
+  a zip over 8 MiB or holding anything but plain files with plain names, and what is over the
+  import's size limits.
 - `mf merge` moves `main` only to a commit with a `pass` CI note, as a fast-forward. Reviews
   (approve, changes, request) are notes for whoever reads them; they don't hold `main`.
 - CI comes from the repo: `.mf/workflows/*.yml` at the pushed commit, an

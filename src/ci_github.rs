@@ -110,6 +110,11 @@ impl GithubRepos {
     pub fn get(&self, repo_name: &str) -> Option<&str> {
         self.repos.get(repo_name).map(String::as_str)
     }
+
+    /// Each mf repo and its GitHub repo, by mf repo name.
+    pub fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.repos.iter().map(|(n, g)| (n.as_str(), g.as_str()))
+    }
 }
 
 /// The last denial logged per data root and repo, so mf's own log says it once per repo and reason.
@@ -2027,6 +2032,8 @@ pub const TEST_PATIENCE: Patience = Patience { find: Duration::from_secs(2), que
 mod artifact;
 use artifact::OutSaid;
 pub mod push_main;
+pub mod import;
+pub mod import_poll;
 
 #[cfg(test)]
 mod tests;

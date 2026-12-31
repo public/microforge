@@ -1215,6 +1215,14 @@ enum CiCmd {
         #[arg(long, conflicts_with_all = ["off", "status", "in_turn"])]
         why: Option<String>,
     },
+    /// Read finished GitHub Actions runs in a sandbox of their own (internal)
+    #[command(name = "github-import-box", hide = true)]
+    GithubImportBox {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Run a GitHub job in its own sandbox
     ///
     /// Pushes the request's commit to GitHub, waits for its run, prints its report, deletes the
@@ -1789,6 +1797,8 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             };
             // Main-to-GitHub jobs also read box endings, so start after the reviewer consumer.
             ci_github::push_main::spawn(forge.root.clone());
+            // GitHub Actions runs mf did not start, kept as evidence (mf-wtcx).
+            ci_github::import::spawn(forge.root.clone());
             ci_workers::spawn_worker(forge.clone(), ci.jobs);
             crate::ci_evidence::spawn_backfill(forge.clone());
             ci::spawn_scheduler(forge.clone());
@@ -2353,6 +2363,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
         Cmd::Ci { cmd: CiCmd::Quarantine { test, classname, file, line, message } } => client()?.ci_quarantine(&repo()?, classname.as_deref(), test, file.as_deref(), *line, message.as_deref())?,
         Cmd::Ci { cmd: CiCmd::Unquarantine { test, classname } } => client()?.ci_unquarantine(&repo()?, classname.as_deref(), test)?,
         Cmd::Ci { cmd: CiCmd::GithubBox { request, out } } => ci_github::github_box_main(request, out)?,
+        Cmd::Ci { cmd: CiCmd::GithubImportBox { request, out } } => ci_github::import_poll::import_box_main(request, out)?,
         Cmd::Ci { cmd: CiCmd::GithubRequest { git_dir, sha, branch, job, run, dir, config } } => {
             let mut root = ci_github::root_for_repo(git_dir)?;
             if let Some(c) = config {

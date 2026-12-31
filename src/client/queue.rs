@@ -208,6 +208,9 @@ impl Client {
                     }
                 }
             }
+            for l in github_lines(v) {
+                s.push_str(&format!("\n{l}"));
+            }
             s
         });
         Ok(())
@@ -794,6 +797,35 @@ fn span(s: u64) -> String {
 
 /// How long something waited and then ran, never as one total (mf-og6). An old note without the
 /// split still shows its one duration.
+/// The GitHub Actions runs imported for a commit (mf-wtcx), under mf's own verdict: they are
+/// shown, never counted.
+fn github_lines(v: &Value) -> Vec<String> {
+    let mut out = vec![];
+    for g in v["github_runs"].as_array().into_iter().flatten() {
+        let fork = g["head_repo"].as_str().map(|r| format!(", from {r}")).unwrap_or_default();
+        let timing = timed(g);
+        out.push(format!(
+            "GitHub run {}: {} ({}{}{fork}){} — not counted by mf\n  {}",
+            g["run"],
+            status_label(g),
+            g["workflow"].as_str().unwrap_or("?"),
+            g["event"].as_str().map(|e| format!(", {e}")).unwrap_or_default(),
+            if timing.is_empty() { String::new() } else { format!(" — {timing}") },
+            g["link"].as_str().unwrap_or("")
+        ));
+        for j in g["jobs"].as_array().into_iter().flatten() {
+            let timing = timed(j);
+            out.push(format!(
+                "  {:<9} {}{}",
+                status_label(j),
+                j["job"].as_str().unwrap_or("?"),
+                if timing.is_empty() { String::new() } else { format!(" — {timing}") }
+            ));
+        }
+    }
+    out
+}
+
 fn timed_parts(waited_s: Option<u64>, ran_s: Option<u64>, duration_s: Option<u64>) -> String {
     match (waited_s, ran_s) {
         (Some(w), Some(r)) => format!("ran {} after waiting {}", span(r), span(w)),
@@ -1357,6 +1389,14 @@ fn ci_run_said(v: &Value, branch: &str, first: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_github_runs_are_listed_apart_and_said_not_to_count() {
+        let v = serde_json::json!({ "github_runs": [{ "run": 12, "status": "fail", "workflow": "ci", "event": "push", "head_repo": "x/r", "waited_s": 5, "ran_s": 65, "link": "https://github.com/o/r/actions/runs/1/attempts/1", "jobs": [{ "job": "ci/test", "status": "fail" }] }] });
+        let got = super::github_lines(&v).join("\n");
+        assert!(got.contains("GitHub run 12:") && got.contains("(ci, push, from x/r)") && got.contains("not counted by mf") && got.contains("ci/test") && got.contains("actions/runs/1"), "{got}");
+        assert!(super::github_lines(&serde_json::json!({})).is_empty());
+    }
+
     use super::{attempt_lines, cause_said, ci_run_said, job_facts, outcome_text, queue_by_state, start_lines};
     use serde_json::json;
 

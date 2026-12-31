@@ -76,6 +76,13 @@ async function get(path, asText) {{ const r = await fetch(path); if (r.status ==
 const live = s => s === 'running' || s === 'queued';
 const short = r => r.replace(/^refs\/heads\//, '');
 const when = iso => {{ const w = el('span', ago(iso), 'when'); w.title = iso; return w; }};
+// Runs GitHub Actions did on its own (mf-wtcx) are listed among mf's, in the same rows, each
+// saying so. Every word of one is a stranger's, so it is only ever set as text.
+const logHref = run => '/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + run;
+const ghMark = g => el('span', 'ran on GitHub (' + [g.workflow, g.event].filter(x => x).join(', ') + '), doesn\'t count toward a merge', 'dim');
+// A link of its own inside a row that may itself be clicked.
+const apart = a => {{ a.onclick = e => e.stopPropagation(); return a; }};
+const ghFacts = g => [g.head_repo ? el('span', 'from fork ' + g.head_repo) : '', g.link ? apart(link(g.link, 'open on GitHub \u2197')) : ''];
 const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log'), logBar = document.getElementById('logbar');
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
 nav.append(link('/ui/needs', 'What needs you'), link('/ui/queue', 'Queue'), link(repo ? '/ui/branches/' + encodeURIComponent(repo) : '/ui/branches', 'Branches'), link('/ui/packages', 'Packages'), here);
@@ -132,20 +139,46 @@ async function repos() {{
   const rs = await get('/api/repos');
   body.replaceChildren(mfSection('Repos', rs.map(r => ({{ name: link('/ui/ci/' + encodeURIComponent(r), r) }}))));
 }}
+let ghSeen = null;
 async function branches() {{
   document.getElementById('h').textContent = repo;
   const bs = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/branches');
-  const rows = bs.map(b => ({{
-    key: [b.ref, (b.status || '') + ' ' + (b.sha || '')],
-    name: link('/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(b.ref)), short(b.ref)),
-    end: status(b.status, b.warning_count),
-    sub: [b.summary, b.started ? when(b.started) : ''],
+  const branchHref = ref => '/ui/ci/' + encodeURIComponent(repo) + '/' + enc(short(ref));
+  const mine = bs.map(b => ({{
+    main: b.ref === 'refs/heads/main', live: live(b.status), at: Date.parse(b.started) || 0,
+    row: {{
+      key: [b.ref, (b.status || '') + ' ' + (b.sha || '')],
+      name: link(branchHref(b.ref), short(b.ref)),
+      end: status(b.status, b.warning_count),
+      sub: [b.summary, b.started ? when(b.started) : ''],
+    }},
   }}));
-  body.replaceChildren(mfSection('Branches', rows));
-  settle(body);
+  // mf's own rows are drawn first: GitHub's never hold them back.
+  const draw = gh => {{
+    // A branch's page shows the runs on its head: a fork's run, or an older commit's, has no page.
+    const theirs = ((gh && gh.runs) || []).map(g => ({{
+      main: false, live: false, at: Date.parse(g.started) || 0,
+      row: {{
+        key: ['gh ' + g.run, g.status],
+        name: !g.head_repo && bs.some(b => b.ref === g.ref && b.sha === g.sha) ? link(branchHref(g.ref), short(g.ref)) : short(g.ref || ''),
+        end: status(g.status),
+        sub: [g.summary || '', g.started ? when(g.started) : '', ghMark(g), link(logHref(g.run), 'log of run ' + g.run), ...ghFacts(g)],
+      }},
+    }}));
+    // As the server orders mf's own: main, then what is live, then the newest.
+    const rows = [...mine, ...theirs].sort((a, b) => b.main - a.main || b.live - a.live || b.at - a.at).map(x => x.row);
+    const sections = [mfSection(theirs.length ? 'Runs' : 'Branches', rows)];
+    const trouble = gh && (gh.failed ? 'GitHub runs could not be read just now.' : gh.error && 'GitHub runs: ' + gh.error);
+    if (trouble) sections.push(el('p', trouble, 'mf-line'));
+    body.replaceChildren(...sections);
+    settle(body);
+  }};
+  draw(ghSeen);
+  ghSeen = await get('/api/repos/' + encodeURIComponent(repo) + '/ci/github').catch(() => ({{ failed: true }}));
+  draw(ghSeen);
   if (bs.some(b => live(b.status))) setTimeout(() => branches().catch(e => say(e.message)), 5000);
 }}
-let job = null, logTimer = null, runTimer = null, ci = null, sha = '', es = null, esErrorTimer = null, logPollError = false;
+let job = null, logTimer = null, runTimer = null, ci = null, imported = [], sha = '', es = null, esErrorTimer = null, logPollError = false;
 const stopStream = () => {{ clearTimeout(esErrorTimer); esErrorTimer = null; if (es) {{ es.close(); es = null; }} }};
 // The log (mf-ypd7) is log-view.js over log-parser.js: it appends what is new and leaves the rest.
 // A line's link names its run and job, so it says the same line after a newer run.
@@ -159,13 +192,16 @@ const view = new MfLogView(logEl, toolsEl, (j, n) => {{
   if (only) q.set('sha', only);
   return location.pathname + '?' + q + '#L' + n;
 }});
-const shownRun = () => pinned || ci.run;
+const shownRun = () => pinned || (ci && ci.run);
+// The imported run whose log is shown, when it is one of GitHub's.
+const theirs = () => imported.find(g => g.run === shownRun());
 view.onPin = () => {{ pinned = shownRun(); }};
 const logPath = () => '/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + shownRun();
-const jobOf = name => ((ci && ci.jobs) || []).find(x => x.job === name);
+const jobsShown = () => (theirs() || ci || {{}}).jobs || [];
+const jobOf = name => jobsShown().find(x => x.job === name);
 // Whether what is shown can still grow.
 const growing = () => {{
-  if (shownRun() !== ci.run) return false;
+  if (!ci || shownRun() !== ci.run) return false;
   const j = job && jobOf(job);
   return live(j ? j.status : ci.status);
 }};
@@ -173,7 +209,7 @@ const growing = () => {{
 // earlier job's new output moves nothing below it.
 function partsOf(text) {{
   if (job) return [[job, text]];
-  const names = ((ci && ci.jobs) || []).map(j => j.job).sort(), found = [];
+  const names = jobsShown().map(j => j.job).sort(), found = [];
   let from = 0;
   for (const name of names) {{
     const head = '===== ' + name + '\n', at = text.indexOf(head, from);
@@ -211,7 +247,8 @@ function showText(text) {{
 // by polling otherwise (the whole log, a finished job, or no stream to be had).
 async function showLog() {{
   clearTimeout(logTimer);
-  if (!ci || ci.run == null) return;
+  // With no run of mf's and none of GitHub's chosen, there is no log to show.
+  if (shownRun() == null) {{ logEl.hidden = toolsEl.hidden = true; shown = ''; return; }}
   const key = shownRun() + ' ' + (job || '');
   if (key !== shown) {{
     if (logPollError) {{ say(''); logPollError = false; }}
@@ -222,7 +259,7 @@ async function showLog() {{
   }}
   view.live = growing();
   logEl.hidden = toolsEl.hidden = false;
-  const sj = job && shownRun() === ci.run ? jobOf(job) : null;
+  const sj = job && ci && shownRun() === ci.run ? jobOf(job) : null;
   if (es) return;
   if (sj && live(sj.status) && window.EventSource && !view.section(job).raw) {{
     const s = view.section(job);
@@ -246,7 +283,7 @@ async function showLog() {{
   await pollLog();
 }}
 async function pollLog() {{
-  clearTimeout(logTimer); if (!ci || ci.run == null) return;
+  clearTimeout(logTimer); if (shownRun() == null) return;
   const key = shown;
   let text = null, failed = '';
   try {{ text = await get(logPath() + (job ? '?job=' + encodeURIComponent(job) : ''), true); }} catch (e) {{ failed = e.message; }}
@@ -263,8 +300,8 @@ async function pollLog() {{
   if (growing()) logTimer = setTimeout(pollLog, 2000);
 }}
 // Another job, or the whole log: the newest run's again.
-function choose(name) {{
-  job = name; pinned = null; linked = null; stopStream(); say('');
+function choose(name, run_no) {{
+  job = name; pinned = run_no || null; linked = null; stopStream(); say('');
   history.replaceState(history.state, '', location.pathname + (only ? '?sha=' + encodeURIComponent(only) : ''));
   run().catch(e => say(e.message));
 }}
@@ -275,7 +312,7 @@ async function run() {{
     get('/api/repos/' + encodeURIComponent(repo) + '/ci?ref=' + encodeURIComponent(branch) + (only ? '&sha=' + encodeURIComponent(only) : '')),
     get('/api/repos/' + encodeURIComponent(repo) + '/ci/annotations?ref=' + encodeURIComponent(only || branch))
   ]);
-  ci = st.ci; sha = st.sha || '';
+  ci = st.ci; sha = st.sha || ''; imported = st.github_runs || [];
   const parts = [st.sha ? mfId((st.sha || '').slice(0, 12), st.sha) : '', ' ', status(ci && ci.status, ci ? warnCount(ci) : 0), ' ', st.waiting ? 'queued, not started yet: ' + st.waiting.said : ci ? (ci.summary || '') + (ci.run != null ? ' (run ' + ci.run + ')' : '') : 'no CI on this commit'];
   if (ci && ci.status === 'running' && ci.started) {{
     const left = leftOf(ci.started, st.typical);
@@ -284,19 +321,52 @@ async function run() {{
   // On their own line: a dot before them would be left at a wrapped line's end (mf-4rbn).
   parts.push(mfSpan('mf-jumps', [link('/ui/review/' + encodeURIComponent(repo) + '/' + enc(branch), 'Review'), ' · ', link('/ui/packages/' + encodeURIComponent(repo), 'Packages')]));
   sub.replaceChildren(...parts);
-  const jobs = ((ci && ci.jobs) || []).map(j => ({{
-    cls: 'mf-job', on: job === j.job, click: () => choose(j.job),
-    key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
-    name: j.job, end: status(j.status, (j.warnings || []).length),
-    sub: [j.summary || '', el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
+  const own = !theirs();
+  const mine = ((ci && ci.jobs) || []).map(j => ({{
+    name: j.job,
+    row: {{
+      cls: 'mf-job', on: own && job === j.job, click: () => choose(j.job),
+      key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
+      name: j.job, end: status(j.status, (j.warnings || []).length),
+      sub: [j.summary || '', el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
+    }},
   }}));
+  // A row's click is the mouse's way to a job's log; this link is the keyboard's (mf's own jobs
+  // have "whole log" for that, which holds none of GitHub's).
+  const jobLog = (g, j) => {{
+    const a = link(logHref(g.run) + (j ? '?job=' + encodeURIComponent(j.job) : ''), 'log of run ' + g.run);
+    a.onclick = e => {{ e.preventDefault(); e.stopPropagation(); choose(j ? j.job : null, g.run); }};
+    return a;
+  }};
+  // GitHub's jobs on this commit, among mf's in name order. A run with none is a row of its own.
+  const others = imported.flatMap(g => ((g.jobs || []).length ? g.jobs : [null]).map(j => {{
+    const name = j ? j.job : g.workflow || 'run ' + g.run, x = j || g;
+    return {{
+      name,
+      row: {{
+        cls: 'mf-job', on: shownRun() === g.run && job === (j ? j.job : null), click: () => choose(j ? j.job : null, g.run),
+        key: ['gh ' + g.run + ' ' + name, x.status],
+        name, end: status(x.status),
+        sub: [x.summary || '', el('span', jobTiming(x), 'when'), ghMark(g), jobLog(g, j), ...ghFacts(g)],
+      }},
+    }};
+  }}));
+  const jobs = [...mine, ...others].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0).map(x => x.row);
   const t = mfSection('Jobs', jobs, {{ count: jobs.length, empty: 'No jobs.' }});
   // The whole log is a link by the log, not a list row pretending to be a job (mf-lhk).
-  if (ci && ci.run != null) {{
-    const whole = link('#', 'whole log'); whole.onclick = e => {{ e.preventDefault(); choose(null); }};
-    if (!job) whole.setAttribute('aria-current', 'page');
-    logBar.hidden = false; logBar.replaceChildren(whole, el('span', job ? ' · showing ' + job : ' · every job\'s log', 'dim'));
-    if (pinned && pinned !== ci.run) logBar.append(el('span', ' of run ' + pinned + ', not the newest (' + ci.run + ')', 'dim'));
+  if (shownRun() != null) {{
+    const g = theirs(), parts = [];
+    if (ci && ci.run != null) {{
+      const whole = link('#', 'whole log'); whole.onclick = e => {{ e.preventDefault(); choose(null); }};
+      if (!job && !g) whole.setAttribute('aria-current', 'page');
+      parts.push(whole, el('span', ' · ', 'dim'));
+    }}
+    if (g) parts.push(el('span', 'showing ' + (job || 'every job') + ' of run ' + g.run + ', which ran on GitHub', 'dim'));
+    else {{
+      parts.push(el('span', job ? 'showing ' + job : imported.length ? 'every mf job\'s log' : 'every job\'s log', 'dim'));
+      if (ci && pinned && pinned !== ci.run) parts.push(el('span', ' of run ' + pinned + ', not the newest (' + ci.run + ')', 'dim'));
+    }}
+    logBar.hidden = false; logBar.replaceChildren(...parts);
   }} else {{ logBar.hidden = true; logBar.replaceChildren(); }}
   const again = el('button', 'Run CI again'); again.disabled = !!(ci && live(ci.status));
   again.onclick = async () => {{ try {{ const r = await fetch('/api/repos/' + encodeURIComponent(repo) + '/ci/run', {{method: 'POST', headers: {{'content-type': 'application/json', 'X-MF-Page': '1'}}, body: JSON.stringify({{ref: branch}})}}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); say(j.queued ? 'Queued.' : 'It is already queued or running.'); runTimer = setTimeout(run, 1500); }} catch (e) {{ say('Not queued: ' + e.message); }} }};
@@ -1040,6 +1110,101 @@ mod tests {
         assert!(css.contains(".mf-jumps { display: block; }"), "the links are on their own line");
         assert!(css.contains("#logbar { overflow-wrap: anywhere; }"), "the line naming the job whose log shows wraps a long name");
         assert!(css.contains(".mf-job { --ma-list-name: 2 / 9; --ma-list-end: 9 / 13; }"), "the state is beside the name on a phone");
+    }
+
+    /// The drawn page's body, one string per row.
+    fn rows(got: &serde_json::Value) -> Vec<String> {
+        assert_eq!(got["out"], "", "no error: {got}");
+        got["html"]["body"]["inner"].as_str().unwrap().split("<li").skip(1).map(str::to_string).collect()
+    }
+
+    fn gh_run(run: u64, git_ref: &str, started: &str) -> serde_json::Value {
+        serde_json::json!({ "source": "github", "run": run, "ref": git_ref, "sha": "aaaa", "workflow": "ci", "event": "push", "status": "fail",
+            "summary": "1 job(s) failed", "started": started, "link": format!("https://github.com/o/r/actions/runs/{run}/attempts/1"),
+            "jobs": [{ "job": "ci/lint", "status": "fail", "duration_s": 5 }] })
+    }
+
+    #[test]
+    fn a_repos_page_lists_githubs_runs_among_mfs_marked_and_in_one_order() {
+        let branches = serde_json::json!([
+            { "ref": "refs/heads/main", "status": "pass", "started": "2026-12-01T00:00:00Z" },
+            { "ref": "refs/heads/agent/new", "sha": "bbbb", "status": "pass", "started": "2026-12-29T03:00:00Z" },
+            { "ref": "refs/heads/agent/old", "sha": "aaaa", "status": "pass", "started": "2026-12-29T01:00:00Z" },
+            { "ref": "refs/heads/agent/never" },
+        ]);
+        let mut fork = gh_run(8, "refs/heads/agent/old", "2026-12-29T04:00:00Z");
+        fork["head_repo"] = serde_json::json!("stranger/r");
+        let github = serde_json::json!({ "github": "o/r", "runs": [fork, gh_run(7, "refs/heads/agent/old", "2026-12-29T02:00:00Z")] });
+        let got = run_page(&super::ci_page(), "/ui/ci/demo", serde_json::json!({ "/api/repos/demo/ci/branches": branches, "/api/repos/demo/ci/github": github }));
+        let got = rows(&got);
+        // A run on an older commit than the branch's head is not on the branch's page.
+        let mut moved = branches.clone();
+        moved[2]["sha"] = serde_json::json!("cccc");
+        let older = rows(&run_page(&super::ci_page(), "/ui/ci/demo", serde_json::json!({ "/api/repos/demo/ci/branches": moved, "/api/repos/demo/ci/github": github })));
+        assert!(!older[3].contains("href=\"/ui/ci/demo/agent/old\""), "{}", older[3]);
+        let names: Vec<&str> = got.iter().map(|r| ["main", "agent/new", "agent/old", "agent/never"].into_iter().find(|n| r.contains(&format!(">{n}<"))).unwrap()).collect();
+        assert_eq!(names, ["main", "agent/old", "agent/new", "agent/old", "agent/old", "agent/never"], "{got:?}");
+        let theirs: Vec<bool> = got.iter().map(|r| r.contains("ran on GitHub (ci, push), doesn't count toward a merge")).collect();
+        assert_eq!(theirs, [false, true, false, true, false, false], "{got:?}");
+        // The fork's branch is no branch of ours to link to.
+        assert!(got[1].contains("from fork stranger/r") && !got[1].contains("href=\"/ui/ci/demo/agent/old\""), "{}", got[1]);
+        assert!(got[3].contains("href=\"/ui/ci/demo/agent/old\""), "{}", got[3]);
+        for needle in ["href=\"/api/repos/demo/ci/log/7\">log of run 7<", "href=\"https://github.com/o/r/actions/runs/7/attempts/1\">open on GitHub \u{2197}<"] {
+            assert!(got[3].contains(needle), "{needle}: {}", got[3]);
+        }
+    }
+
+    #[test]
+    fn a_repos_page_is_mfs_own_list_when_github_gives_nothing() {
+        let branches = serde_json::json!([{ "ref": "refs/heads/agent/x", "sha": "0123456789abcdef", "status": "pass" }]);
+        for (github, said) in [
+            (None, Some("GitHub runs could not be read just now.")),
+            (Some(serde_json::json!({ "github": null, "runs": [] })), None),
+            (Some(serde_json::json!({ "github": "o/r", "runs": [], "error": "Import failed; mf tries again." })), Some("GitHub runs: Import failed; mf tries again.")),
+        ] {
+            let mut answers = serde_json::json!({ "/api/repos/demo/ci/branches": branches });
+            if let Some(g) = github {
+                answers["/api/repos/demo/ci/github"] = g;
+            }
+            let got = run_page(&super::ci_page(), "/ui/ci/demo", answers);
+            let body = got["body"].as_str().unwrap();
+            assert!(body.contains("Branches") && body.contains("agent/x") && got["out"] == "", "{got}");
+            assert_eq!(body.contains("GitHub"), said.is_some(), "{got}");
+            assert!(said.is_none_or(|s| body.contains(s)), "{got}");
+        }
+    }
+
+    /// The log viewer's part of the page, as far as a test needs it: what was shown, in `shownText`.
+    const LOG_STUB: &str = r#"
+const __fetch = globalThis.fetch;
+globalThis.fetch = async path => path.includes('/ci/log/') ? { ok: true, status: 200, text: async () => 'log at ' + path } : __fetch(path);
+globalThis.history = { state: null, replaceState() {} };
+let shownText = '';
+Object.assign(MfLogView.prototype, { sections: [], clear() {}, note() {}, changed() {}, jumpToFailure() {}, mark() {}, section() { return { set(t) { shownText = t; }, finish() {} }; } });
+const rowNamed = n => document.getElementById('body').all().filter(e => e.tag === 'li').filter(li => li.all().some(e => e.className === 'ma-list-name' && e.textContent === n));
+"#;
+
+    #[test]
+    fn a_branchs_jobs_list_holds_githubs_jobs_too_and_a_click_shows_theirs() {
+        let native = serde_json::json!({ "status": "pass", "run": 9, "jobs": [{ "job": "ci/clippy", "status": "pass" }, { "job": "ci/test", "status": "pass" }] });
+        let bare = serde_json::json!({ "source": "github", "run": 12, "workflow": "nightly", "event": "schedule", "status": "error", "jobs": [] });
+        for ci in [native, serde_json::Value::Null] {
+            let has = !ci.is_null();
+            let st = serde_json::json!({ "sha": "0123456789abcdef", "ci": ci, "github_runs": [gh_run(11, "refs/heads/agent/x", "2026-12-29T02:00:00Z"), bare] });
+            let click = format!("{LOG_STUB}later(() => {{ rowNamed('ci/lint')[0].all().find(e => e.tag === 'a' && e.textContent === 'log of run 11').onclick({{ preventDefault() {{}}, stopPropagation() {{}} }}); later(() => {{ console.error = 0; document.getElementById('out').textContent = ''; document.getElementById('sub').textContent = shownText; }}, 50); }}, 50);");
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let got = run_page_at(&super::ci_page(), "/ui/ci/demo/agent/x", serde_json::json!({ "/api/repos/demo/ci": st, "/api/repos/demo/ci/annotations": {} }), &now, "UTC", &click);
+            let drawn = rows(&got);
+            let names: Vec<&str> = drawn.iter().map(|r| r.split("ma-list-name\">").nth(1).unwrap().split('<').next().unwrap()).collect();
+            let want: &[&str] = if has { &["ci/clippy", "ci/lint", "ci/test", "nightly"] } else { &["ci/lint", "nightly"] };
+            assert_eq!(names, want, "{got}");
+            let lint = &drawn[names.iter().position(|n| *n == "ci/lint").unwrap()];
+            assert!(lint.contains("ran on GitHub (ci, push), doesn't count toward a merge") && lint.contains("class=\"mf-job on\""), "{lint}");
+            assert_eq!(got["sub"], "log at /api/repos/demo/ci/log/11?job=ci%2Flint", "{got}");
+            assert!(lint.contains("href=\"/api/repos/demo/ci/log/11?job=ci%2Flint\">log of run 11<"), "{lint}");
+            let bar = got["html"]["logbar"]["inner"].as_str().unwrap();
+            assert!(bar.contains("showing ci/lint of run 11, which ran on GitHub") && bar.contains("whole log") == has, "{bar}");
+        }
     }
 
     #[test]

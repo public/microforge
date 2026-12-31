@@ -444,7 +444,7 @@ fn run_json(n: &CiNote) -> Value {
         "run": n.run, "status": n.status, "started": n.started, "duration_s": n.duration_s,
         "waited_s": n.waited_s, "ran_s": n.ran_s,
         "summary": n.summary, "log": n.log, "failed_jobs": failed, "jobs": jobs, "cause": n.cause,
-        "warning_count": n.warning_count(), "warnings": warnings,
+        "warning_count": n.warning_count(), "warnings": warnings, "source": "mf",
     })
 }
 
@@ -484,13 +484,18 @@ fn table_run_json(r: &crate::ci_evidence::HistoryRun) -> Value {
         }
         o
     });
-    json!({
+    let mut o = json!({
         "run": r.run, "status": r.status, "queued_at": r.queued_at, "started": r.started_at, "ended_at": r.ended_at,
         "duration_s": r.duration_s, "waited_s": r.waited_s, "ran_s": r.ran_s,
         "summary": r.summary, "log": r.log, "failed_jobs": failed, "jobs": jobs, "cause": cause,
         "warning_count": warnings.len(), "warnings": warnings,
         "workflows": workflows, "trigger": r.trigger, "source": r.source, "link": r.link,
-    })
+    });
+    // Beside `started`, which is GitHub's: when mf first saw an imported run (mf-wtcx).
+    if r.source == "github" {
+        o["imported_at"] = json!(r.imported_at);
+    }
+    o
 }
 
 fn norm_time(s: Option<&str>) -> Option<&str> {
@@ -554,7 +559,7 @@ fn attach_history(hists: &mut BTreeMap<String, Hist>, tr: crate::ci_evidence::Hi
         head.at = started;
     }
     let matched = tr.run.and_then(|run| {
-        head.runs.iter().position(|r| r["run"].as_u64() == Some(run) && same_started(r["started"].as_str(), tr.started_at.as_deref()))
+        head.runs.iter().position(|r| r["source"] == tr.source && r["run"].as_u64() == Some(run) && same_started(r["started"].as_str(), tr.started_at.as_deref()))
     });
     if let Some(i) = matched {
         let note_run = &mut head.runs[i];
