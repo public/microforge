@@ -150,8 +150,12 @@ mf ci log 1
 ::: step 1: step 1
 wanted: hello, world
 got:    hello world
+
 ::: step 1: exit 1 after 0s
 ```
+
+mf starts the line that ends a step on a line of its own. After output that ends in a newline,
+as here, that leaves one empty line.
 
 Add the comma, commit and push again:
 

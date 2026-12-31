@@ -437,7 +437,20 @@ const has = s => `${text}.includes(${JSON.stringify(s)})`;
       await open('/ui/ci/r/main?job=ci%2Ftest');
       await until('document.querySelectorAll("#log details.pass").length === 3', 'real workflow steps close');
       assert.equal(await run('document.querySelectorAll("#log details.fail").length'), 0, 'no-newline and CR exits do not invent failure');
+      // Only "echo done" ends in a newline, so only its marker follows an empty line, shown
+      // and numbered like any other line of the log.
+      await run('document.querySelectorAll("#log details").forEach(d => d.open = true)');
+      await until(has('done'), 'the steps draw');
+      assert.equal(await run('[...document.querySelectorAll("#log .ln")].filter(r => r.offsetParent && !r.querySelector(".tx").textContent).length'), 1, 'one separator line shows');
     }
+    // An older log's own empty line before a marker stays, on screen and in the numbering.
+    state.status = 'pass';
+    state.jobs = { 'ci/test': { status: 'pass', log: '::: step 1: old\nkept\n\n::: step 1: exit 0 after 1s\n' } };
+    await open('/ui/ci/r/main?job=ci%2Ftest');
+    await until('!!document.querySelector("#log details.pass")', 'the old log draws');
+    await run('document.querySelector("#log details").open = true');
+    await until(has('kept'), 'the old step draws');
+    assert.deepEqual(await run('[...document.querySelectorAll("#log .ln")].filter(r => r.offsetParent).map(r => r.querySelector("a.n").dataset.n + ":" + r.querySelector(".tx").textContent)'), ['2:kept', '3:', '4:::: step 1: exit 0 after 1s']);
     // Quoted marker-like output is not a runner exit or a retry notice.
     state.status = 'fail';
     state.jobs = { 'ci/test': { status: 'fail', log: '::: step 1: check\nassertion failed: log was "::: step 1: exit 0 after 3s" here\nchecking that the log says microforge: retried: its box ended\nmore output\n::: step 1: exit 101 after 4s\n' } };

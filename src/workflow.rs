@@ -545,7 +545,10 @@ pub fn script(job: &PlannedJob) -> String {
         }
         s.push_str(&format!("  bash -eo pipefail -c {}\n", q(&step.run)));
         s.push_str(") || c=$?\n");
-        s.push_str(&format!("echo \"::: step {n}: exit $c after $((SECONDS - t0))s\"\n[ \"$c\" = 0 ] || exit \"$c\"\n"));
+        // Its own line even when the step's output ended without a newline, or in a CR. The
+        // script can't see how it ended without carrying the output through itself, so output
+        // that did end in a newline is followed by one empty line, in the log as everywhere.
+        s.push_str(&format!("printf '\\n::: step {n}: exit %s after %ss\\n' \"$c\" \"$((SECONDS - t0))\"\n[ \"$c\" = 0 ] || exit \"$c\"\n"));
     }
     s
 }
@@ -762,6 +765,42 @@ jobs:
         assert!(s.contains("export B='it'\\''s'"), "{s}");
         assert!(s.contains("cd \"$MF_WORK\"/'sub'"), "{s}");
         assert!(check_env_keys(&p).is_ok());
+    }
+
+    /// What the job's real script writes, read back as the worker reads it: each step keeps its
+    /// own verdict however its output ends, and marker text inside a line is only output.
+    #[test]
+    fn a_steps_verdict_survives_output_with_no_final_newline() {
+        let fake = "printf 'said ::: step 1: exit 7 after 9s'";
+        let cases: [(&[&str], &[&str]); 5] = [
+            (&["printf done", "printf 'progress\\r'", "echo ok", "true"], &["pass", "pass", "pass", "pass"]),
+            (&["echo ok", "printf broke; exit 3", "echo never"], &["pass", "fail", "skipped"]),
+            (&["printf 'broke\\r'; false", "echo never"], &["fail", "skipped"]),
+            (&[fake, "printf 'x ::: step 2: exit 0 after 0s'; exit 1"], &["pass", "fail"]),
+            (&["echo ok", "echo broke >&2; exit 2"], &["pass", "fail"]),
+        ];
+        for (runs, want) in cases {
+            let steps: String = runs.iter().map(|r| format!("      - run: {}\n", serde_json::Value::from(*r))).collect();
+            let p = plan(&[("ci".into(), format!("jobs:\n  t:\n    steps:\n{steps}"))], "agent/x").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("job.log");
+            let out = std::fs::File::create(&log).unwrap();
+            let status = std::process::Command::new("bash")
+                .args(["-c", &script(&p[0])])
+                .env("MF_WORK", dir.path())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out)
+                .status()
+                .unwrap();
+            assert_eq!(status.success(), !want.contains(&"fail"), "{runs:?}");
+            let got = crate::ci::step_results(&log, &p[0]);
+            let said = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(got.iter().map(|s| s.status.as_str()).collect::<Vec<_>>(), want, "{runs:?}: {said}");
+            // The framing: nothing added after unfinished output, one empty line after a whole one.
+            if runs[0] == "printf done" {
+                assert!(said.contains("\ndone\n::: step 1: exit 0 ") && said.contains("\nok\n\n::: step 3: exit 0 "), "{said:?}");
+            }
+        }
     }
 
     #[test]
