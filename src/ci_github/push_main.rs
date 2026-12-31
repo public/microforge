@@ -252,6 +252,65 @@ pub fn spawn(root: Root) {
     });
 }
 
+/// A repo's [`SETTING`] on main, as read now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Configured {
+    /// No file.
+    No,
+    /// A file mf can't read: [`Facts::unused`] says why.
+    Unreadable,
+    /// The GitHub repo it names, and whether main goes there. Not yet checked against the
+    /// server's list ([`Facts::unused`]).
+    Yes { github: String, push_main: bool },
+}
+
+/// What mf knows of a repo's main on GitHub, from main and mf.db alone: reading it asks GitHub
+/// nothing, starts nothing and writes nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facts {
+    /// mf's repo.
+    pub repo: String,
+    pub setting: Configured,
+    /// The last push recorded, and since when and why it is behind.
+    pub main: State,
+}
+
+/// `repo`'s [`Facts`].
+pub fn facts(root: &Root, c: &Connection, repo: &str) -> Result<Facts> {
+    let setting = match root.repo_path(repo).ok().map(|d| Setting::load(&d)) {
+        None | Some(Ok(None)) => Configured::No,
+        Some(Ok(Some(s))) => Configured::Yes { github: s.repo, push_main: s.push_main },
+        Some(Err(_)) => Configured::Unreadable,
+    };
+    Ok(Facts { repo: repo.into(), setting, main: load(c, repo)? })
+}
+
+impl Facts {
+    /// Whether `mf mirror status` has a line for it: main goes to GitHub, or once did.
+    pub fn listed(&self) -> bool {
+        matches!(self.setting, Configured::Yes { push_main: true, .. }) || self.main.pushed.is_some()
+    }
+
+    /// Why mf may not use GitHub for this repo now ([`Allowed::check`]'s words, which it also
+    /// logs once): None when it may, or has no setting.
+    pub fn unused(&self, root: &Root) -> Option<String> {
+        let dir = root.repo_path(&self.repo).ok()?;
+        Allowed::check(root, &self.repo, &dir).err()
+    }
+
+    /// `mf mirror status`'s lines, `unused` being [`Facts::unused`].
+    pub fn text(&self, unused: Option<&str>) -> String {
+        let mut text = self.main.text(&self.repo);
+        // Not said again when the push's error already says it.
+        if let Some(why) = unused
+            && (self.main.error.as_deref() != Some(why) || self.main.behind_since.is_none())
+        {
+            text.push_str(&format!("  GitHub not used: {why}\n"));
+        }
+        text
+    }
+}
+
 /// `mf mirror status`'s lines: each repo whose main goes to GitHub.
 pub fn status(root: &Root, only: Option<&str>) -> Result<Vec<String>> {
     let c = crate::store::open(&root.dir)?;
@@ -260,18 +319,9 @@ pub fn status(root: &Root, only: Option<&str>) -> Result<Vec<String>> {
     names.sort();
     let mut out = vec![];
     for n in names {
-        let dir = root.repo_path(&n).ok();
-        let on = dir.as_ref().and_then(|d| Setting::load(d).ok().flatten()).is_some_and(|s| s.push_main);
-        let st = load(&c, &n)?;
-        if on || st.pushed.is_some() {
-            let mut text = st.text(&n);
-            if let Some(d) = &dir
-                && let Err(why) = Allowed::check(root, &n, d)
-                && (st.error.as_deref() != Some(why.as_str()) || st.behind_since.is_none())
-            {
-                text.push_str(&format!("  GitHub not used: {why}\n"));
-            }
-            out.push(text);
+        let f = facts(root, &c, &n)?;
+        if f.listed() {
+            out.push(f.text(f.unused(root).as_deref()));
         }
     }
     Ok(out)

@@ -319,3 +319,92 @@ fn main_goes_from_a_github_box_with_the_jobs_zone_and_token_never_from_mf() {
     assert!(push_in_box(&runner(gw), &work, &t.f.bare, &s, &t.main()).unwrap_err().contains("no result"));
     *BOX_COMMAND.lock().unwrap() = None;
 }
+
+// mf-0pb6: each state's facts, and `mf mirror status`'s whole text for it, byte for byte.
+
+fn read(root: &Root) -> Facts {
+    facts(root, &crate::store::open(&root.dir).unwrap(), "r").unwrap()
+}
+
+fn yes(push_main: bool) -> Configured {
+    Configured::Yes { github: "public/microforge".into(), push_main }
+}
+
+fn shown(root: &Root) -> String {
+    status(root, Some("r")).unwrap().concat()
+}
+
+fn keep(root: &Root, st: &State) {
+    save(&crate::store::open(&root.dir).unwrap(), "r", st).unwrap();
+}
+
+const HEAD: &str = "r -> GitHub public/microforge (main, after each move)\n";
+
+fn pushed_state() -> State {
+    State { github: "public/microforge".into(), pushed: Some("0123456789abcdef0123456789abcdef01234567".into()), pushed_at: Some(0), ..State::default() }
+}
+
+#[test]
+fn status_of_a_pushed_main_says_the_commit_and_time() {
+    let t = setup(ON);
+    keep(&t.f.forge.root, &pushed_state());
+    let f = read(&t.f.forge.root);
+    assert_eq!(f, Facts { repo: "r".into(), setting: yes(true), main: pushed_state() });
+    assert_eq!(f.unused(&t.f.forge.root), None);
+    assert_eq!(shown(&t.f.forge.root), format!("{HEAD}  main pushed 0123456789ab at 1970-01-01 00:00 UTC\n"));
+}
+
+#[test]
+fn status_without_push_main_says_nothing_until_main_has_been_pushed() {
+    let t = setup("repo = \"public/microforge\"\njobs = [\"ci/test\"]\n");
+    let f = read(&t.f.forge.root);
+    assert_eq!((&f.setting, &f.main, f.listed()), (&yes(false), &State::default(), false));
+    assert_eq!(f.unused(&t.f.forge.root), None);
+    assert_eq!(shown(&t.f.forge.root), "");
+    keep(&t.f.forge.root, &pushed_state());
+    assert_eq!(shown(&t.f.forge.root), format!("{HEAD}  main pushed 0123456789ab at 1970-01-01 00:00 UTC\n"));
+}
+
+#[test]
+fn status_of_a_failing_push_says_since_when_and_why() {
+    let t = setup(ON);
+    let st = State { behind_since: Some(60), failures: 2, error: Some("GitHub is off for this mf: no token".into()), ..pushed_state() };
+    keep(&t.f.forge.root, &st);
+    assert_eq!(read(&t.f.forge.root).main, st);
+    assert_eq!(shown(&t.f.forge.root), format!("{HEAD}  main pushed 0123456789ab at 1970-01-01 00:00 UTC\n  behind since 1970-01-01 00:01 UTC (2 failure(s) in a row): GitHub is off for this mf: no token\n"));
+}
+
+#[test]
+fn status_of_a_disallowed_repo_says_why_once() {
+    let t = setup(ON);
+    let root = &t.f.forge.root;
+    std::fs::write(root.config.with_file_name(REPOS_FILE), "[repos]\n").unwrap();
+    let why = format!("r is not listed in {REPOS_FILE}");
+    let f = read(root);
+    assert_eq!((&f.setting, f.unused(root).as_deref()), (&yes(true), Some(why.as_str())));
+    assert_eq!(shown(root), format!("r -> GitHub  (main, after each move)\n  main never pushed yet\n  GitHub not used: {why}\n"));
+    // Kept by the loop as the push's error: not said twice.
+    keep(root, &State { github: "public/microforge".into(), behind_since: Some(60), error: Some(why.clone()), ..State::default() });
+    assert_eq!(shown(root), format!("{HEAD}  main never pushed yet\n  behind since 1970-01-01 00:01 UTC: {why}\n"));
+}
+
+#[test]
+fn status_of_an_unreadable_setting_is_silent_until_main_has_been_pushed() {
+    let t = setup("repo = ");
+    let root = &t.f.forge.root;
+    let f = read(root);
+    assert_eq!((&f.setting, f.listed()), (&Configured::Unreadable, false));
+    assert!(f.unused(root).is_some_and(|w| w.starts_with("its GitHub setting is unreadable: ")));
+    assert_eq!(shown(root), "");
+    keep(root, &pushed_state());
+    let lines = shown(root);
+    assert!(lines.starts_with(&format!("{HEAD}  main pushed 0123456789ab at 1970-01-01 00:00 UTC\n  GitHub not used: its GitHub setting is unreadable: .mf/github.toml on main")) && lines.ends_with('\n'), "{lines}");
+}
+
+#[test]
+fn status_of_an_unconfigured_repo_is_silent() {
+    let f = fx();
+    let r = read(&f.forge.root);
+    assert_eq!((&r.setting, &r.main, r.listed(), r.unused(&f.forge.root)), (&Configured::No, &State::default(), false, None));
+    assert_eq!(shown(&f.forge.root), "");
+}
