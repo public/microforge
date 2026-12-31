@@ -4322,6 +4322,7 @@ fn land_held(forge: &Forge, name: &str, repo: &Path, refs: &dyn Refs, changes: &
         e.state = "merged".into();
         e.why = format!("landed with {} as {}", with.trim_start_matches("refs/heads/"), &cand[..12]);
         let how = json!({ "head": own, "landed_with": with });
+        crate::wake::coordinator::landed_with(forge, name, &e.git_ref, cand);
         forge.close_landed(repo, &entry_principal(e), name, &e.git_ref, cand, before, how, changes, refs);
     }
 }

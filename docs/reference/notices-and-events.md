@@ -107,7 +107,28 @@ mf records the send attempt in `mf.db` before contacting the gateway. This avoid
 attempts across duplicate events or restart, but a crash, refused route or ambiguous reply
 can lose the notice. There is no replay or backfill.
 
-This opt-in sends merge notices only. It does not send workflow results.
+The merge notice may also include `checks.state`: `none` (no mf checks planned for a
+push to main), `settled`, `outstanding`, or `unknown`. `carried_jobs` lists kept passes,
+with `carry_source` of `queue` for queue carry-over or `prior` for other kept results.
+A kept pass is not a new execution on the landed SHA. `outstanding_workflows` lists
+workflows with checks still planned on main; it does not promise an execution or choose
+where it runs. If mf cannot establish what is left, it says `unknown`. The merge notice
+does not wait for CI or publication. A branch the queue closes because another one held it
+lands at that one's `sha`, and its own notice says `unknown`: the other's has the checks.
+
+Only a notice that announced `outstanding` can get a `checks_settled` follow-up. It
+names the same `repo`, `sha`, and `branch`, and gives the exact main CI `checks.run`,
+`checks.status`, and verdicts of that run's own jobs in `checks.jobs` (`job`, `status`).
+This includes mf jobs dispatched to GitHub; externally imported GitHub runs are not
+required checks. Job verdicts do not establish that a deployment or publication happened.
+An eligible run concluded after a restart counts too, and a manual main run may supply
+the exact SHA's result. A newer commit's result never stands in for this SHA, even in the
+same queue batch. Superseded, replaced, or incomplete results may get no follow-up.
+
+The merge claim records whether it announced outstanding work, and a separate claim
+prevents a second follow-up attempt. Older claims do not qualify. Both notices are best
+effort: a crash, refusal, or ambiguous reply can lose an attempt, and a restart does not
+replay notices. Publication still held or owed does not count as settled.
 
 ### Reviewers
 

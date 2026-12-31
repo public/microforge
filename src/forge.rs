@@ -1206,11 +1206,11 @@ impl Forge {
     }
 
     /// What main moving to `sha` does for a branch that landed in it: its Beads record, its
-    /// archive, the audit entry (`how`, completed here), its review closed and the merge notice.
+    /// archive, the audit entry (`how`, completed here), its review closed and the owner's merge
+    /// notice. The coordinator's is the caller's: only a merge can tell what checks remain (mf-kpq6).
     /// For the branch merged, and for one the queue closes because that one held it (mf-l8hc).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close_landed(&self, repo: &std::path::Path, p: &Principal, repo_name: &str, full: &str, sha: &str, previous_main: Option<&str>, mut how: Value, changes: &dyn crate::change_requests::ChangeRequests, refs: &dyn crate::refs::Refs) -> Value {
-        crate::wake::coordinator::merged(&self.root, repo_name, full, sha);
         // Record the merge for its Beads comment and close now, directly after main moved and
         // before archiving or the audit (mf-vz3g): a restart right after this merge still posts
         // and closes once. A failure here is one log line and the merge still answers as merged.
@@ -1343,6 +1343,8 @@ impl Forge {
         }
         let how = json!({ "head": head.unwrap_or(&sha), "human_only": human_only, "approval": approval });
         let audit = self.close_landed(&repo, p, repo_name, &full, &sha, main.as_deref(), how, changes, refs);
+        // Snapshot the checks after main-before is recorded and before main CI is spooled.
+        crate::wake::coordinator::merged(self, repo_name, &full, &sha, ci.as_ref(), head.is_some());
         // Main's own jobs (a build filtered to main) run now; jobs that already
         // passed for this commit are not run again.
         let job = crate::hooks::Job { repo: repo_name.into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: p.actor(), on_behalf_of: p.on_behalf_of(), scheduled: vec![], candidate: None };

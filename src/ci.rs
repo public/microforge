@@ -146,7 +146,7 @@ pub(crate) fn depends_on(plan: &[PlannedJob], job: &str, ancestor: &str) -> bool
 /// publishing job (mf-22u) that passed on a branch, which runs again on main (only a run on
 /// main publishes, so keeping its branch pass would publish nothing) unless its package is there,
 /// and on main one whose package is lost (mf-hvgm).
-fn kept_jobs(forge: &Forge, repo: &Path, job: &Job, prior: Option<&CiNote>) -> Kept {
+pub(crate) fn kept_jobs(forge: &Forge, repo: &Path, job: &Job, prior: Option<&CiNote>) -> Kept {
     // A scheduled run keeps every result of the commit's own run, whatever it was, and runs its
     // workflows again: the commit's verdict is then both.
     if !job.scheduled.is_empty() {
@@ -1863,6 +1863,7 @@ pub(crate) fn concluded(forge: &Forge, repo_name: &str, repo: &Path, note: &CiNo
         }
     }
     release_held(forge, repo_name, repo, note);
+    crate::wake::coordinator::settled(&forge.root, repo_name, note);
     let Ok(c) = crate::store::open(&forge.root.dir) else { return };
     let Ok(rows) = crate::store::remote_superseded_by(&c, repo_name, &note.sha[..12.min(note.sha.len())]) else { return };
     for r in rows {

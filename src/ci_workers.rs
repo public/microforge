@@ -668,7 +668,10 @@ pub(crate) fn publish_held_by_ended_runs(forge: &Arc<Forge>) {
                 }
             };
             let (forge, name, repo) = (forge.clone(), name.clone(), repo.clone());
-            spawn_or_wait("a held publish", move || crate::ci_publish::release_held(&forge, &name, &repo, &note));
+            spawn_or_wait("a held publish", move || {
+                crate::ci_publish::release_held(&forge, &name, &repo, &note);
+                crate::wake::coordinator::settled(&forge.root, &name, &note);
+            });
         }
     }
 }
