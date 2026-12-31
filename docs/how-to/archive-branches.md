@@ -20,6 +20,11 @@ git push origin FETCH_HEAD:refs/heads/<name>
 
 `mf archive --restore` does not restore these.
 
+A branch restored this way and left unchanged can be archived again: it still points at the commit
+that landed, so the [server's pass](#the-pass-for-landed-branches-on-the-server) takes it. No
+commit is lost, since the `refs/mf/merged/` ref stays. To keep working on the branch, push a new
+commit to it; the pass then leaves it alone.
+
 ## Archive a branch by hand
 
 ```sh
