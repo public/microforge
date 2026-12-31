@@ -37,6 +37,19 @@ OUT=${MF_BACKUP_DIR:-$HOME/.microforge-backups}
 KEEP=${MF_BACKUP_KEEP:-14}
 name=mf-backup-$(date -u +%Y%m%dT%H%M%SZ)
 
+# The tarball holds links into the data root (below), so its path must be a full one
+# (mf-boww: `mf backup now --root <relative>` left them pointing nowhere).
+if [ ! -d "$ROOT" ]; then
+  echo "backup: no data root at $ROOT (set MF_ROOT)" >&2
+  exit 2
+fi
+ROOT=$(CDPATH= cd -- "$ROOT" && pwd)
+# mf.db is copied by mf itself (mf db snapshot), so fail now, not after the bundles.
+if [ -e "$ROOT/mf.db" ] && ! command -v "${MF:-}" >/dev/null 2>&1; then
+  echo "backup: mf.db needs mf to snapshot it: set MF to the mf binary (MF is '${MF:-}')" >&2
+  exit 2
+fi
+
 # The working directory is made beside the tarballs, on the same disk, not in $TMPDIR: in mf's box
 # /tmp is a small tmpfs, which counts against the box's memory, and the repos no longer fit in it.
 # Filling it crashed mf serve with SIGBUS, and since the backup is tried again every few minutes
@@ -277,7 +290,7 @@ fi
 # the mf binary (mf serve sets it for its own backups). A copy, not a link: the live file is being
 # written.
 if [ -e "$ROOT/mf.db" ]; then
-  "${MF:?set MF to the mf binary: mf.db needs mf db snapshot}" db snapshot --root "$ROOT" "$tmp/$name/mf.db"
+  "$MF" db snapshot --root "$ROOT" "$tmp/$name/mf.db"
 fi
 
 # MF_BACKUP_FORMAT tar, gzip or zstd; unset: zstd where it's installed, else gzip (a wicket box's

@@ -9,8 +9,7 @@ There are two ways to back up an mf server:
 - **A host runs `deploy/backup.sh` on a timer** and can copy each tarball elsewhere with rsync
   ([Back up on a host](#back-up-on-a-host), [Restore a host backup](#restore-a-host-backup)).
 
-The commands below run on the server's machine. Give `mf backup now` its `--root` as a full path:
-it fails with a relative one.
+The commands below run on the server's machine.
 
 ## What a backup holds
 
@@ -235,9 +234,11 @@ logs whose signed `F.zst` object is beside them, so leftovers of an interrupted 
 mkdir -p ~/.local/share/microforge ~/.config/microforge ~/.config/systemd/user
 cp deploy/backup.sh deploy/restore.sh ~/.local/share/microforge/
 cp deploy/mf-backup.service deploy/mf-backup.timer ~/.config/systemd/user/
-echo "MF=$(command -v mf)" >> ~/.config/microforge/backup.env    # needed: it snapshots mf.db
 systemctl --user enable --now mf-backup.timer
 ```
+
+The unit snapshots `mf.db` with `~/.local/bin/mf`. If `mf` is elsewhere, name it in
+`~/.config/microforge/backup.env`: `MF=/path/to/mf`. Run by hand, `backup.sh` needs `MF` set too.
 
 To copy each tarball off the machine, add `MF_BACKUP_DEST=user@host:dir` (and `MF_BACKUP_KEY`, the
 ssh key to use) to `backup.env`. It rsyncs each new tarball there, and packages (whose files never

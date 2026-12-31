@@ -3389,6 +3389,40 @@ mod tests {
         p
     }
 
+    /// mf-boww: a relative data root (`mf backup now --root x`) used to leave the tarball's links
+    /// into it dangling, and an unset MF failed only after every bundle was made.
+    #[test]
+    fn backup_sh_takes_a_relative_data_root_and_refuses_at_once_without_mf() {
+        let f = crate::testfx::fx();
+        let root = &f.forge.root.dir;
+        std::fs::write(root.join("mf.toml"), "[serve]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        let bin = stand_in_mf_exe(f.d.path());
+        let backups = f.d.path().join("backups");
+        let run = |mf: &Path| {
+            Command::new("sh")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh"))
+                .current_dir(root.parent().unwrap())
+                .env("MF_ROOT", root.file_name().unwrap())
+                .env("MF", mf)
+                .env("MF_BACKUP_DIR", &backups)
+                .env("MF_BACKUP_FORMAT", "gzip")
+                .env_remove("MF_BACKUP_DEST")
+                .output()
+                .unwrap()
+        };
+        assert!(root.join("mf.db").exists());
+        let out = run(Path::new(""));
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("set MF to the mf binary"), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!backups.exists(), "it refused before doing any work");
+        let out = run(&bin);
+        assert!(out.status.success(), "backup.sh: {}", String::from_utf8_lossy(&out.stderr));
+        let tarball = std::fs::read_dir(&backups).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".tar.gz")).expect("a tarball");
+        let names = String::from_utf8(Command::new("tar").arg("tzf").arg(&tarball).output().unwrap().stdout).unwrap();
+        for want in ["/mf.toml", "/mf.db", "/repos/r.bundle"] {
+            assert!(names.lines().any(|n| n.ends_with(want)), "{want} is in it: {names}");
+        }
+    }
+
     #[test]
     fn a_backup_reads_the_logs_and_the_small_files_where_they_are_instead_of_copying_them() {
         // mf-2xh (2026-12-09): every bundle, and all 426 MB of CI logs, were copied beside the
