@@ -35,10 +35,37 @@ trap 'rm -f "$tmp" "$out" "$err"' EXIT
 # fail WHY: no list at all (an earlier one removed too): a list from a failed or partial build would
 # have the prune drop units the build reused. The list is written whole or not at all.
 fail() { rm -f "$list"; echo "ci-units: no unit list: $1; the warm prune falls back to its size cap"; exit 0; }
+# add_executables: a plain bin or example's compiler-artifact names only its un-hashed top-level
+# executable (target/debug/fp); the unit itself is the hashed file cargo hard-links to it
+# (deps/fp-<hash>, or examples/ex-<hash> for an example). Record that unit's hash by the link,
+# rather than sweeping the directory for every name (mf-rqdy).
+add_executables() {
+  grep -o '"executable":"[^"]*"' "$out" | sed 's/^"executable":"//;s/"$//' | while IFS= read -r exe; do
+    [ -e "$exe" ] || continue
+    base=${exe##*/}
+    dir=${exe%/*}
+    # Cargo names the hashed unit with underscores when the bin/example name has hyphens
+    # (my-bin -> deps/my_bin-<hash>), so look for both spellings by inode.
+    us=$(printf '%s' "$base" | tr '-' '_')
+    for name in "$base" "$us"; do
+      for f in "$dir/$name"-* "$dir/deps/$name"-* "$dir/examples/$name"-*; do
+        [ -e "$f" ] || continue
+        [ "$f" -ef "$exe" ] || continue
+        n=${f##*/}
+        h=${n#"$name"-}
+        h=${h%%.*}
+        [ ${#h} -eq 16 ] || continue
+        case "$h" in *[!0-9a-f]*) continue ;; esac
+        echo "$h"
+      done
+    done
+  done | sort -u >> "$tmp"
+}
 # add: the hashes of the JSON in $out, if its build finished with success.
 add() {
   grep -q '"reason":"build-finished","success":true' "$out" || fail "$1 did not finish successfully"
   grep -o '/\(deps\|build\)/[^"/]*-[0-9a-f]\{16\}' "$out" | sed 's/.*-//' >> "$tmp"
+  add_executables
 }
 if [ "${1:-}" = "-" ]; then
   cat > "$out"

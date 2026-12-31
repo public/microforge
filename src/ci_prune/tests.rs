@@ -732,6 +732,77 @@ fn the_units_script_lists_a_successful_build_and_nothing_from_a_failed_or_partia
 }
 
 #[test]
+fn the_real_units_script_records_plain_bins_examples_and_release_too() {
+    use std::collections::BTreeSet;
+    let d = tempfile::tempdir().unwrap();
+    let krate = d.path().join("p");
+    std::fs::create_dir_all(krate.join("src/bin")).unwrap();
+    std::fs::create_dir_all(krate.join("examples")).unwrap();
+    std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"fp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    std::fs::write(krate.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(krate.join("src/bin/extra.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(krate.join("src/bin/my-bin.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(krate.join("examples/ex.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(krate.join("examples/my-ex.rs"), "fn main() {}\n").unwrap();
+    let lock = Command::new("cargo").args(["generate-lockfile", "--offline"]).current_dir(&krate).output().unwrap();
+    assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+    let target = d.path().join("target");
+    let boxd = d.path().join("box");
+    std::fs::create_dir_all(&boxd).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/ci-units.sh");
+    let run = |args: &[&str]| -> String {
+        let o = Command::new("sh").arg(&script).args(args).current_dir(&krate).env("MF_BOX", &boxd).env("CARGO_TARGET_DIR", &target).env("CARGO_INCREMENTAL", "0").output().unwrap();
+        assert!(o.status.success(), "the units script never fails the job: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let unit_hashes = |dir: &Path, base: &str| -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().into_string().ok()?;
+                let rest = n.strip_prefix(&format!("{base}-"))?;
+                let h = rest.split('.').next()?;
+                (h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| h.to_string())
+            })
+            .collect()
+    };
+    let listed = |said: &str| -> BTreeSet<String> {
+        let text = std::fs::read_to_string(boxd.join(".mf-units")).unwrap_or_else(|e| panic!("no list ({e}): {said}"));
+        let set: BTreeSet<String> = text.lines().map(str::to_string).collect();
+        assert!(set.iter().all(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))), "only 16-hex hashes in the list: {set:?}");
+        set
+    };
+    let said = run(&["build", "test --no-run"]);
+    let mut all = listed(&said);
+    for base in ["fp", "extra", "my_bin"] {
+        let units = unit_hashes(&target.join("debug/deps"), base);
+        assert_eq!(units.len(), 2, "{base}: plain bin and its test bin are two units: {units:?}");
+        for h in &units {
+            assert!(all.contains(h), "{base} unit {h} missing from {all:?}: {said}");
+        }
+    }
+    let said = run(&["build --examples"]);
+    for base in ["ex", "my_ex"] {
+        let examples = unit_hashes(&target.join("debug/examples"), base);
+        assert_eq!(examples.len(), 1, "one example unit for {base}: {examples:?}");
+        all = listed(&said);
+        for h in &examples {
+            assert!(all.contains(h), "example unit {h} missing from {all:?}: {said}");
+        }
+    }
+    let said = run(&["build --release"]);
+    for base in ["fp", "my_bin"] {
+        let release = unit_hashes(&target.join("release/deps"), base);
+        assert_eq!(release.len(), 1, "one release bin unit for {base}: {release:?}");
+        all = listed(&said);
+        for h in &release {
+            assert!(all.contains(h), "release unit {h} missing from {all:?}: {said}");
+        }
+    }
+}
+
+#[test]
 fn the_units_script_is_executable_in_a_packed_job_box_and_works_when_run_as_the_manual_says() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
