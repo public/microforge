@@ -152,6 +152,16 @@ manifest-listed file downloaded (the LFS sample's manifests and chunks are extra
 older than `every_hours` plus 24 hours fails the scrub. A scrub checks what is stored; it is not a
 restore.
 
+A large store takes hours to check, and a restart of mf cuts the scrub off. The next run goes on
+with the same backup after the last file that was right, even if a newer backup has come since. It
+starts from the first file of the newest backup if the unfinished one has left the store or is over a
+week old, and from the first file if its manifest has changed. The report then says when the scrub first began, and `mf backup status` shows how far an unfinished one is.
+One still unfinished after two days is told to the owner, then once a day (`MF_EVENT=scrub_unfinished`),
+the same ways as a failed one.
+
+After a restart, `mf serve` goes on with its weekly scrub within about 5 minutes. A scrub you ran by
+hand and that was cut off waits for you to run it again, or for the next weekly one.
+
 A failed scrub alerts the owner through `notify.toml` (`MF_EVENT=scrub_failed`, the report on
 stdin) and `[wake] owners`, and is kept in `mf.db`: `mf backup status` and `mf lfs status` show the
 last scrub's report.

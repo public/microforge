@@ -1900,17 +1900,37 @@ struct FetchRequest<'a> {
     key_fingerprint: Option<&'a str>,
 }
 
+/// How far a scrub of one backup is (mf-66b3): the first `files` of its `of` files match what its
+/// manifests say. It holds only for those same manifests, which fix the files and their order.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ScrubPosition {
+    /// The tarball's key in the store.
+    pub backup: String,
+    /// The sha256 of the texts of its chain's signed manifests.
+    pub manifests: String,
+    pub files: usize,
+    pub of: usize,
+}
+
 /// Verifies the backup `name` already in `s3` without writing any of it to disk (mf-9e8.3's
 /// scrub): the manifest is fetched into memory and checked against the backup command's own key
 /// (the committed public key in production, or a test's signing_public_key_file), then every file
 /// it lists is streamed into sha256 and checked against its size and sha256. Returns how many
-/// files were checked and their total bytes.
-pub(crate) fn verify_for_scrub(c: &BackupConfig, s3: &Client, name: &str) -> Result<Fetched> {
+/// files were checked and their total bytes. `done` hears after each file how far the check is; a
+/// later call given that as `from` goes on after it, if the backup's manifests are still the same.
+pub(crate) fn verify_for_scrub(
+    c: &BackupConfig,
+    s3: &Client,
+    name: &str,
+    from: Option<&ScrubPosition>,
+    mut done: impl FnMut(ScrubPosition),
+) -> Result<Fetched> {
     let expected = expected_public_key(c)?;
     let key = if name.starts_with(&c.s3.prefix) { name.to_string() } else { s3.key(name) };
     // Follow the chain back to its full: each manifest is verified against the same backup key.
     let mut chain: Vec<(String, Manifest, String)> = Vec::new();
     let mut cur = key.clone();
+    let mut texts = String::new();
     let mut seen_backups = std::collections::HashSet::new();
     loop {
         let manifest_key = format!("{cur}.manifest");
@@ -1927,6 +1947,7 @@ pub(crate) fn verify_for_scrub(c: &BackupConfig, s3: &Client, name: &str) -> Res
         if !seen_backups.insert(m.backup.clone()) {
             bail!("backup chain loops at {}", m.backup);
         }
+        texts.push_str(&text);
         let base = m.base.clone();
         chain.push((cur.clone(), m, prefix));
         match base {
@@ -1939,40 +1960,37 @@ pub(crate) fn verify_for_scrub(c: &BackupConfig, s3: &Client, name: &str) -> Res
             }
         }
     }
-    let mut files = 0u64;
-    let mut total_bytes = 0u64;
-    for (i, (_, m, prefix)) in chain.iter().enumerate() {
-        if i == 0 {
-            let manifest_key = format!("{}.manifest", chain[0].0);
-            let mut seen = std::collections::HashSet::new();
-            for f in &m.files {
-                if !seen.insert(f.key.as_str()) {
-                    bail!("{manifest_key}: lists {} twice", f.key);
-                }
-                relative_key(&f.key, prefix)?;
-                let (size, sha256) = s3.get_digest(&f.key).with_context(|| format!("fetching {} for {}", f.key, m.backup))?;
-                if size != f.size || sha256 != f.sha256 {
-                    bail!(
-                        "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
-                        f.key, f.size, f.sha256
-                    );
-                }
-                files += 1;
-                total_bytes += f.size;
-            }
-        } else {
-            let t = tarball_entry(m, prefix)?;
-            let (size, sha256) = s3.get_digest(&t.key).with_context(|| format!("fetching chain backup {} for {}", t.key, m.backup))?;
-            if size != t.size || sha256 != t.sha256 {
-                bail!(
-                    "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
-                    t.key, t.size, t.sha256
-                );
-            }
-            files += 1;
-            total_bytes += t.size;
+    // Every file to check, in the manifests' order: all of this backup's, then its chain's tarballs.
+    let (_, newest, prefix) = &chain[0];
+    let mut seen = std::collections::HashSet::new();
+    for f in &newest.files {
+        if !seen.insert(f.key.as_str()) {
+            bail!("{key}.manifest: lists {} twice", f.key);
         }
+        relative_key(&f.key, prefix)?;
     }
+    let mut list: Vec<(&ManifestFile, &str)> = newest.files.iter().map(|f| (f, newest.backup.as_str())).collect();
+    for (_, m, prefix) in &chain[1..] {
+        list.push((tarball_entry(m, prefix)?, &m.backup));
+    }
+    let manifests = sha256_hex(texts.as_bytes());
+    let at = |files| ScrubPosition { backup: key.clone(), manifests: manifests.clone(), files, of: list.len() };
+    let start = from.filter(|p| **p == at(p.files) && p.files <= list.len()).map_or(0, |p| p.files);
+    if start > 0 {
+        eprintln!("mf scrub: going on with {key}: {start} of {} file(s) were checked before", list.len());
+    }
+    for (i, (f, backup)) in list.iter().enumerate().skip(start) {
+        let (size, sha256) = s3.get_digest(&f.key).with_context(|| format!("fetching {} for {backup}", f.key))?;
+        if size != f.size || sha256 != f.sha256 {
+            bail!(
+                "{}: size {size} (the manifest says {}), sha256 {sha256} (the manifest says {})",
+                f.key, f.size, f.sha256
+            );
+        }
+        done(at(i + 1));
+    }
+    let files = list.len() as u64;
+    let total_bytes: u64 = list.iter().map(|(f, _)| f.size).sum();
     let chain_note = if chain.len() > 1 { format!(", chain of {} backup(s)", chain.len()) } else { String::new() };
     Ok(Fetched {
         files,

@@ -61,7 +61,8 @@ conflict, never again while it conflicts on the same files.
 Other notices include `merged` when the branch lands, `queue_dropped` and
 `queue_requeued` (with `queued_by`, `owner`, `told` and `you`; a drop also tells the branch's
 reviewer), `batch_failed`, `queue_failed_nearby`, `queue_held`, `merge_ready`, `needs_passkey`,
-`when_green_lapsed`, and `scrub_failed` for a failed backup scrub. Main failures and recovery are
+`when_green_lapsed`, `scrub_failed` for a failed backup scrub, and `scrub_unfinished` for one that
+has not finished in two days. Main failures and recovery are
 `main_failed` and `main_green`.
 
 Some notices nobody has to act on while asleep skip a hibernated agent (when the gateway says it
@@ -198,7 +199,7 @@ When an agent requests review (`review_requested`), CI fails on a branch that is
 (`ci_failed`), a repo's merge queue keeps dropping candidates on the same failure line
 (`queue_stuck`) or holds while main fails as its batch did (`queue_held`), a mirror push succeeds
 after a failure or a failure streak starts (`mirror_ok`, `mirror_failed`), or a backup scrub fails
-(`scrub_failed`), `mf` runs the command in `MF_ROOT/notify.toml` with the message on stdin and
+(`scrub_failed`) or has not finished in two days (`scrub_unfinished`), `mf` runs the command in `MF_ROOT/notify.toml` with the message on stdin and
 `MF_EVENT`, `MF_REPO`, `MF_REF` and `MF_ISSUE` in its environment:
 
 ```toml
@@ -207,5 +208,5 @@ command = ["curl", "-fsS", "-H", "Title: microforge", "-d", "@-", "https://ntfy.
 
 Delivery is best-effort and does not hold up a request: the command gets at most 15 s, is killed
 if it runs longer, and a failed or timed-out command or an unreadable file is logged. The
-`scrub_failed` notification is waited for (at most 15 s), since `mf backup scrub` can exit at
+`scrub_failed` and `scrub_unfinished` notifications are waited for (at most 15 s), since `mf backup scrub` can exit at
 once. A missing file or an empty command means off.

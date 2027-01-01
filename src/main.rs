@@ -246,6 +246,7 @@ enum BackupCmd {
     /// Check the newest backup and sample stored objects
     ///
     /// Verifies the newest backup's signed manifest and files and a random sample of LFS objects.
+    /// Goes on with a scrub that was cut off, if there is one.
     Scrub {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,

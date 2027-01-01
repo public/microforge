@@ -7,7 +7,8 @@
 //! How much a scrub downloads: the manifest itself, plus every file the manifest lists — its
 //! tarball, every package file in the store, and the restore kit (its kits/<backup>/ copies of RESTORE.md, restore.sh,
 //! restore-beads.sh and mf.sha256, and tools/mf-<sha256>). That total is the report's `backup_bytes` (and `backup_files`),
-//! so a week's backup-side egress can be read from the report; the LFS sample adds the manifests
+//! so a week's backup-side egress can be read from the report (of a scrub that was cut off it counts
+//! each file once, though a few may have been downloaded again); the LFS sample adds the manifests
 //! and chunks of up to `LFS_SAMPLE` (8) objects. Nothing is written to disk: each file is streamed
 //! from S3 into sha256, so a large store doesn't need a scratch copy on the data root's disk.
 //! A scrub fails if the newest signed backup is older than `every_hours` plus
@@ -16,6 +17,11 @@
 //! A failure is recorded in mf.db (`mf backup status` and `mf lfs status` show it) and alerts the
 //! owner through `notify.toml` (`MF_EVENT=scrub_failed`, the report on stdin) and `[wake] owners`.
 //! `mf serve` runs it weekly, leader-only, like backups; `mf backup scrub` runs it now.
+//!
+//! A scrub can take hours, and a restart of mf cuts it off. So mf.db holds how far an unfinished one
+//! is ([`Unfinished`], mf-66b3), and the next run goes on with the same backup, even when a newer one
+//! has come since: starting on the newest each time might never finish. One that stays unfinished is
+//! told to the owner (`scrub_unfinished`).
 
 use crate::backup::{self, BackupConfig};
 use crate::config::Root;
@@ -35,6 +41,13 @@ pub const STALE_MARGIN_HOURS: u64 = 24;
 const META_REPORT: &str = "backup-scrub";
 /// mf.db meta key: when the last scrub was attempted (RFC 3339), for the weekly schedule.
 const META_LAST: &str = "backup-scrub-last";
+
+/// mf.db meta key: the scrub that has begun and not ended ([`Unfinished`], JSON).
+const META_UNFINISHED: &str = "backup-scrub-unfinished";
+/// How often a running scrub writes down how far it is: what a restart can cost, besides one file.
+const SAVE_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+/// A scrub unfinished for this many hours is told to the owner, then again every day.
+const UNFINISHED_HOURS: i64 = 48;
 
 /// One thing a scrub could not verify: the backup or an LFS object, and what failed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +73,64 @@ pub struct ScrubReport {
     pub lfs_sampled: u64,
     pub lfs_verified: u64,
     pub failures: Vec<ScrubFailure>,
+    /// When the scrub first began, if runs before this one were cut off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begun: Option<String>,
+}
+
+/// A scrub that has begun and not ended. Only files that matched their manifest are in `position`:
+/// a scrub that finds a bad one ends there, and the next starts from the first file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Unfinished {
+    /// When its first run began (RFC 3339 UTC).
+    begun: String,
+    /// When the owner was last told that it doesn't finish.
+    told: Option<String>,
+    position: Option<backup::ScrubPosition>,
+}
+
+/// Whether the RFC 3339 time `t` is at least `hours` before `now`. One that doesn't parse is.
+fn hours_ago(t: &str, hours: i64, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(t).map_or(true, |t| now.signed_duration_since(t) >= chrono::Duration::hours(hours))
+}
+
+impl Unfinished {
+    /// The one in mf.db. One begun no later than the last scrub that ended is no longer wanted: a
+    /// second `mf backup scrub` beside that one left it.
+    fn stored(c: &rusqlite::Connection) -> Result<Option<Unfinished>> {
+        let Some(s) = crate::store::meta_get(c, META_UNFINISHED)? else { return Ok(None) };
+        let u: Unfinished = serde_json::from_str(&s).with_context(|| format!("parsing mf.db meta {META_UNFINISHED}"))?;
+        let last = crate::store::meta_get(c, META_LAST)?;
+        Ok(Some(u).filter(|u| last.is_none_or(|l| *l.trim() < *u.begun)))
+    }
+
+    /// Writes it to mf.db, first telling the owner if it has been unfinished for too long.
+    fn save(&mut self, root: &Root, now: chrono::DateTime<chrono::Utc>) {
+        if hours_ago(&self.begun, UNFINISHED_HOURS, now) && self.told.as_ref().is_none_or(|t| hours_ago(t, 24, now)) {
+            let text = format!(
+                "the weekly backup scrub begun at {} has not finished: {}. Each restart of mf cuts a scrub off; the next run goes on from there\n",
+                self.begun,
+                self.so_far()
+            );
+            eprint!("mf scrub: {text}");
+            tell(root, "scrub_unfinished", &text, serde_json::json!({ "kind": "scrub_unfinished", "begun": self.begun, "text": text }));
+            self.told = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        let saved = (|| -> Result<()> {
+            let db = crate::store::open(&root.dir)?;
+            crate::store::meta_set(&db, META_UNFINISHED, Some(&serde_json::to_string(self)?))
+        })();
+        if let Err(e) = saved {
+            eprintln!("mf scrub: saving how far it is to mf.db: {e:#}");
+        }
+    }
+
+    fn so_far(&self) -> String {
+        match &self.position {
+            Some(p) => format!("{} of {} file(s) of backup {} checked", p.files, p.of, p.backup),
+            None => "no file checked yet".into(),
+        }
+    }
 }
 
 impl ScrubReport {
@@ -75,7 +146,8 @@ impl ScrubReport {
             } else {
                 "no [lfs] configured".into()
             };
-            format!("clean at {}: {backup}; {lfs}", self.at)
+            let begun = self.begun.as_ref().map(|b| format!(" (begun at {b}, then cut off)")).unwrap_or_default();
+            format!("clean at {}{begun}: {backup}; {lfs}", self.at)
         } else {
             let listed: Vec<String> = self.failures.iter().map(|f| format!("{}: {}", f.what, f.error)).collect();
             format!("FAILED at {} ({} failure(s)): {}", self.at, self.failures.len(), listed.join("; "))
@@ -85,6 +157,9 @@ impl ScrubReport {
     /// The report a person or alert reads: what was checked and each failure in full.
     pub fn text(&self) -> String {
         let mut out = format!("scrub at {}: {}\n", self.at, if self.ok { "clean" } else { "FAILED" });
+        if let Some(b) = &self.begun {
+            out.push_str(&format!("  begun at {b}, then cut off; this run went on with it\n"));
+        }
         match &self.newest_backup {
             Some(n) => out.push_str(&format!("  newest backup {n}: {} file(s), {} bytes\n", self.backup_files, self.backup_bytes)),
             None => out.push_str("  newest backup: none found\n"),
@@ -126,6 +201,8 @@ pub struct BackupStatus {
     pub last_log_warnings: Option<String>,
     pub last_scrub_at: Option<String>,
     pub last_scrub: Option<ScrubReport>,
+    /// The scrub that is running or was cut off, and how far it is.
+    pub unfinished_scrub: Option<String>,
 }
 
 impl BackupStatus {
@@ -154,6 +231,9 @@ impl BackupStatus {
         match &self.last_scrub {
             Some(r) => out.push_str(&format!("last scrub: {}\n", r.summary())),
             None => out.push_str("last scrub: never\n"),
+        }
+        if let Some(u) = &self.unfinished_scrub {
+            out.push_str(&format!("unfinished scrub: {u}\n"));
         }
         out
     }
@@ -185,8 +265,9 @@ fn backup_time(name: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// The newest tarball under the prefix that already has a `.manifest` beside it; a tarball that a
 /// backup has uploaded but not yet signed is skipped. Fails if there is none, or if the newest
-/// signed one is older than `c.every_hours` plus `STALE_MARGIN_HOURS` at `now`.
-fn newest_signed_backup(s3: &crate::s3::Client, c: &BackupConfig, now: chrono::DateTime<chrono::Utc>) -> Result<String> {
+/// signed one is older than `c.every_hours` plus `STALE_MARGIN_HOURS` at `now`. An `unfinished`
+/// backup is taken instead while it is in the store with its manifest.
+fn backup_to_scrub(s3: &crate::s3::Client, c: &BackupConfig, unfinished: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Result<String> {
     let all = s3.list(&s3.key("mf-backup-"))?;
     let signed: std::collections::HashSet<String> = all
         .iter()
@@ -195,7 +276,7 @@ fn newest_signed_backup(s3: &crate::s3::Client, c: &BackupConfig, now: chrono::D
         .collect();
     let mut tarballs: Vec<String> = all.into_iter().filter(|k| backup::is_tarball_key(k)).collect();
     tarballs.sort();
-    let name = tarballs.into_iter().rev().find(|k| signed.contains(k)).context("the store has no tarball with a signed manifest to check")?;
+    let name = tarballs.iter().rev().find(|k| signed.contains(*k)).cloned().context("the store has no tarball with a signed manifest to check")?;
     if let Some(t) = backup_time(&name) {
         let max = chrono::Duration::hours((c.every_hours + STALE_MARGIN_HOURS) as i64);
         if now.signed_duration_since(t) > max {
@@ -207,7 +288,43 @@ fn newest_signed_backup(s3: &crate::s3::Client, c: &BackupConfig, now: chrono::D
             );
         }
     }
-    Ok(name)
+    Ok(unfinished.filter(|u| tarballs.iter().any(|k| k == u) && signed.contains(*u)).map_or(name, str::to_string))
+}
+
+/// Checks the backup `run` was at, or the newest if that one has gone or is over a week old, and
+/// keeps `run` up to date in mf.db.
+fn scrub_backup(root: &Root, c: &BackupConfig, run: &mut Unfinished, now: chrono::DateTime<chrono::Utc>, report: &mut ScrubReport) -> std::result::Result<(), ScrubFailure> {
+    let store = |e: anyhow::Error| ScrubFailure { what: "backup store".into(), error: format!("{e:#}") };
+    let s3 = crate::s3::Client::shared(c.s3.clone()).map_err(store)?;
+    loop {
+        let from = run.position.take();
+        let recent = |k: &&str| backup_time(k).is_some_and(|t| now.signed_duration_since(t) < chrono::Duration::hours(SCRUB_EVERY_HOURS as i64));
+        let name = backup_to_scrub(&s3, c, from.as_ref().map(|p| p.backup.as_str()).filter(recent), now).map_err(store)?;
+        report.newest_backup = Some(name.clone());
+        let mut saved = std::time::Instant::now();
+        let checked = backup::verify_for_scrub(c, &s3, &name, from.as_ref(), |p| {
+            run.position = Some(p);
+            if saved.elapsed() >= SAVE_EVERY {
+                run.save(root, chrono::Utc::now());
+                saved = std::time::Instant::now();
+            }
+        });
+        match checked {
+            Ok(f) => {
+                report.backup_files = f.files;
+                report.backup_bytes = f.bytes;
+                return Ok(());
+            }
+            // Not a failure if a newer backup's pruning has removed this one meanwhile.
+            Err(e) => match backup_to_scrub(&s3, c, Some(&name), now) {
+                Ok(newer) if newer > name => {
+                    eprintln!("mf scrub: {name} has left the store; starting on {newer}");
+                    run.position = None;
+                }
+                _ => return Err(ScrubFailure { what: format!("backup {name}"), error: format!("{e:#}") }),
+            },
+        }
+    }
 }
 
 /// One scrub's checks: the newest signed backup's manifest, signature and every listed file, and
@@ -219,6 +336,14 @@ pub fn once(root: &Root, c: &BackupConfig) -> Result<ScrubReport> {
 
 fn once_at(root: &Root, c: &BackupConfig, now: chrono::DateTime<chrono::Utc>) -> Result<ScrubReport> {
     let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let before = crate::store::open(&root.dir).and_then(|c| Unfinished::stored(&c)).unwrap_or_else(|e| {
+        eprintln!("mf scrub: reading the unfinished scrub, so starting anew: {e:#}");
+        None
+    });
+    let begun = before.as_ref().map(|u| u.begun.clone());
+    let mut run = before.unwrap_or_else(|| Unfinished { begun: at.clone(), told: None, position: None });
+    // Before the first file, so that a scrub which never gets through one is told as well.
+    run.save(root, now);
     let mut report = ScrubReport {
         at,
         ok: false,
@@ -230,25 +355,13 @@ fn once_at(root: &Root, c: &BackupConfig, now: chrono::DateTime<chrono::Utc>) ->
         lfs_sampled: 0,
         lfs_verified: 0,
         failures: vec![],
+        begun,
     };
 
     // The newest signed backup: its manifest and every listed file are streamed from S3 into
     // sha256, nothing written to disk.
-    match crate::s3::Client::shared(c.s3.clone()) {
-        Err(e) => report.failures.push(ScrubFailure { what: "backup store".into(), error: format!("{e:#}") }),
-        Ok(s3) => match newest_signed_backup(&s3, c, now) {
-            Err(e) => report.failures.push(ScrubFailure { what: "backup store".into(), error: format!("{e:#}") }),
-            Ok(name) => {
-                report.newest_backup = Some(name.clone());
-                match backup::verify_for_scrub(c, &s3, &name) {
-                    Ok(f) => {
-                        report.backup_files = f.files;
-                        report.backup_bytes = f.bytes;
-                    }
-                    Err(e) => report.failures.push(ScrubFailure { what: format!("backup {name}"), error: format!("{e:#}") }),
-                }
-            }
-        },
+    if let Err(f) = scrub_backup(root, c, &mut run, now, &mut report) {
+        report.failures.push(f);
     }
 
     // A random sample of LFS objects, rebuilt from their manifests and chunks and checked against
@@ -276,31 +389,24 @@ fn once_at(root: &Root, c: &BackupConfig, now: chrono::DateTime<chrono::Utc>) ->
     Ok(report)
 }
 
-/// Alert the owner of a failed scrub through notify.toml (waited for, so a command that exits at
-/// once still delivers it) and [wake] owners.
+/// Tell the owner through notify.toml (waited for, so a command that exits at once still delivers
+/// it) and [wake] owners.
+fn tell(root: &Root, kind: &'static str, text: &str, body: serde_json::Value) {
+    crate::notify::send_wait(root, crate::notify::Event { kind, repo: "", git_ref: "", issue: None, message: text.to_string() });
+    crate::wake::tell_owner(root, kind, body);
+}
+
+/// Alert the owner of a failed scrub.
 fn alert(root: &Root, report: &ScrubReport) {
     let text = report.text();
-    crate::notify::send_wait(
-        root,
-        crate::notify::Event {
-            kind: "scrub_failed",
-            repo: "",
-            git_ref: "",
-            issue: None,
-            message: text.clone(),
-        },
-    );
-    crate::wake::tell_owner(
-        root,
-        "scrub_failed",
-        serde_json::json!({
-            "kind": "scrub_failed",
-            "at": report.at,
-            "summary": report.summary(),
-            "failures": report.failures,
-            "text": text,
-        }),
-    );
+    let body = serde_json::json!({
+        "kind": "scrub_failed",
+        "at": report.at,
+        "summary": report.summary(),
+        "failures": report.failures,
+        "text": text,
+    });
+    tell(root, "scrub_failed", &text, body);
 }
 
 /// Run one scrub, record its report and the attempt time in mf.db, and alert the owner when it
@@ -319,12 +425,14 @@ pub fn attempt(root: &Root, c: &BackupConfig) -> ScrubReport {
             lfs_sampled: 0,
             lfs_verified: 0,
             failures: vec![ScrubFailure { what: "scrub".into(), error: format!("{e:#}") }],
+            begun: None,
         },
     };
     let saved = (|| -> Result<()> {
         let db = crate::store::open(&root.dir)?;
         crate::store::meta_set(&db, META_REPORT, Some(&serde_json::to_string(&report)?))?;
         crate::store::meta_set(&db, META_LAST, Some(&report.at))?;
+        crate::store::meta_set(&db, META_UNFINISHED, None)?;
         Ok(())
     })();
     if let Err(e) = saved {
@@ -376,6 +484,7 @@ pub fn status(root: &Root, c: &BackupConfig) -> Result<BackupStatus> {
         last_log_warnings,
         last_scrub_at: crate::store::meta_get(&db, META_LAST)?.map(|s| s.trim().to_string()),
         last_scrub: stored(&db)?,
+        unfinished_scrub: Unfinished::stored(&db)?.map(|u| format!("begun at {}, {}", u.begun, u.so_far())),
     })
 }
 
@@ -515,6 +624,123 @@ mod tests {
         assert!(lfs.last_scrub.as_ref().is_some_and(|r| r.ok));
         let lt = lfs.text();
         assert!(lt.contains("last scrub: clean at") && lt.contains(&f.backup_name) && lt.contains("1/1"), "{lt}");
+    }
+
+    /// Puts a signed backup of `files` files besides its tarball in the store, made `hours` ago.
+    fn put_backup(f: &Fixture, hours: i64, files: usize) -> String {
+        let name = format!("mf-backup-{}.tar.gz", (chrono::Utc::now() - chrono::Duration::hours(hours)).format("%Y%m%dT%H%M%SZ"));
+        put_backup_named(f, &name, files);
+        format!("mf/{name}")
+    }
+
+    fn put_backup_named(f: &Fixture, name: &str, files: usize) {
+        let keys = std::iter::once(format!("mf/{name}")).chain((1..=files).map(|i| format!("mf/logs/{name}/{i}.log.zst")));
+        let mut o = f.s3.objects.lock().unwrap();
+        let listed = keys
+            .map(|key| {
+                let body = format!("the bytes of {key}").into_bytes();
+                let file = backup::ManifestFile { key: key.clone(), size: body.len() as u64, sha256: sha256_hex(&body) };
+                o.insert(key, body);
+                file
+            })
+            .collect();
+        let m = backup::Manifest { v: 1, kind: "mf-backup-manifest".into(), backup: name.into(), created: "2026-12-16T00:00:00Z".into(), base: None, files: listed };
+        let key = crate::release::load_key(f.c.signing_key_file.as_ref().unwrap()).unwrap();
+        o.insert(format!("mf/{name}.manifest"), backup::sign_manifest(&key, &m).unwrap().into_bytes());
+    }
+
+    /// Runs a scrub that stops for good at its download of `key`, as a restart of mf would stop it.
+    fn cut_off_at(f: &Fixture, key: &str) {
+        let get = format!("GET /b/{key}");
+        f.s3.requests.lock().unwrap().clear();
+        *f.s3.mute.lock().unwrap() = Some(get.clone());
+        let (root, c) = (f.root.clone(), f.c.clone());
+        std::thread::spawn(move || attempt(&root, &c));
+        let began = std::time::Instant::now();
+        while !f.s3.requests.lock().unwrap().iter().any(|r| r.starts_with(&get)) {
+            assert!(began.elapsed() < Duration::from_secs(20), "the scrub never asked for {key}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *f.s3.mute.lock().unwrap() = None;
+        f.s3.requests.lock().unwrap().clear();
+    }
+
+    /// The files of `backup` downloaded since the last cut, by number.
+    fn downloaded(f: &Fixture, backup: &str) -> Vec<usize> {
+        let logs = format!("GET /b/mf/logs/{}/", backup.trim_start_matches("mf/"));
+        f.s3.requests.lock().unwrap().iter().filter_map(|r| r.strip_prefix(&logs)?.strip_suffix(".log.zst")?.parse().ok()).collect()
+    }
+
+    #[test]
+    fn a_scrub_cut_off_by_a_restart_goes_on_where_it_was_with_the_same_backup() {
+        let f = fixture();
+        f.s3.objects.lock().unwrap().retain(|k, _| !k.starts_with("mf/"));
+        let old = put_backup(&f, 20, 6);
+        cut_off_at(&f, &format!("mf/logs/{}/4.log.zst", &old[3..]));
+        assert!(due(&f.root, chrono::Utc::now()).unwrap(), "a scrub that was cut off is still due");
+        let t = status(&f.root, &f.c).unwrap().text();
+        assert!(t.contains(&format!("4 of 7 file(s) of backup {old} checked")), "{t}");
+
+        // A newer backup has come, and file 6 is altered: one not checked before the cut still fails.
+        let newer = put_backup(&f, 0, 2);
+        f.s3.objects.lock().unwrap().get_mut(&format!("mf/logs/{}/6.log.zst", &old[3..])).unwrap()[0] ^= 1;
+        let r = attempt(&f.root, &f.c);
+        assert!(!r.ok && r.failures[0].error.contains("6.log.zst"), "{}", r.text());
+        assert_eq!((downloaded(&f, &old), downloaded(&f, &newer)), (vec![4, 5, 6], vec![]));
+        assert!(!f.s3.requests.lock().unwrap().contains(&format!("GET /b/{old}")), "the tarball was checked before the cut");
+
+        // That scrub ended, so the next is a new one, on the newest backup.
+        f.s3.requests.lock().unwrap().clear();
+        let r = attempt(&f.root, &f.c);
+        assert!(r.ok && r.begun.is_none(), "{}", r.text());
+        assert_eq!((r.newest_backup.as_deref(), r.backup_files), (Some(newer.as_str()), 3));
+        assert_eq!(downloaded(&f, &newer), [1, 2]);
+        assert!(!status(&f.root, &f.c).unwrap().text().contains("unfinished"));
+    }
+
+    #[test]
+    fn a_position_counts_only_for_the_manifest_it_was_reached_in_and_while_the_backup_is_stored() {
+        let f = fixture();
+        f.s3.objects.lock().unwrap().retain(|k, _| !k.starts_with("mf/"));
+        let name = put_backup(&f, 20, 3);
+        cut_off_at(&f, &format!("mf/logs/{}/3.log.zst", &name[3..]));
+        // The same backup with another manifest: every file again, and the report counts them all.
+        put_backup_named(&f, &name[3..], 4);
+        let r = attempt(&f.root, &f.c);
+        assert!(r.ok && r.begun.is_some() && r.text().contains("then cut off"), "{}", r.text());
+        assert_eq!((r.backup_files, downloaded(&f, &name)), (5, vec![1, 2, 3, 4]));
+
+        // What a second scrub beside that one would leave behind doesn't count.
+        let db = crate::store::open(&f.root.dir).unwrap();
+        let left = Unfinished { begun: r.at.clone(), told: None, position: None };
+        crate::store::meta_set(&db, META_UNFINISHED, Some(&serde_json::to_string(&left).unwrap())).unwrap();
+        assert!(Unfinished::stored(&db).unwrap().is_none());
+
+        // Pruned from the store after the cut: the newest is checked from its first file.
+        crate::store::meta_set(&db, META_LAST, Some("2026-12-16T00:00:00Z")).unwrap(); // not this same second
+        crate::store::meta_set(&db, META_UNFINISHED, None).unwrap();
+        cut_off_at(&f, &format!("mf/logs/{}/2.log.zst", &name[3..]));
+        f.s3.objects.lock().unwrap().retain(|k, _| !k.starts_with("mf/"));
+        let newer = put_backup(&f, 0, 2);
+        let r = attempt(&f.root, &f.c);
+        assert!(r.ok && r.begun.is_some(), "{}", r.text());
+        assert_eq!((r.newest_backup.as_deref(), downloaded(&f, &newer)), (Some(newer.as_str()), vec![1, 2]));
+    }
+
+    #[test]
+    fn a_scrub_unfinished_for_days_is_told_to_the_owner_once_a_day() {
+        let f = fixture();
+        let now = chrono::Utc::now();
+        let mut run = Unfinished { begun: (now - chrono::Duration::hours(47)).to_rfc3339(), told: None, position: None };
+        let told = || std::fs::read_to_string(&f.notify_out).unwrap_or_default().matches("[scrub_unfinished]").count();
+        for (hours, want) in [(0, 0), (1, 1), (20, 1), (25, 2)] {
+            run.save(&f.root, now + chrono::Duration::hours(hours));
+            assert_eq!(told(), want, "{hours} h on");
+            // As the next run after a restart reads it.
+            run = Unfinished::stored(&crate::store::open(&f.root.dir).unwrap()).unwrap().unwrap();
+        }
+        let heard = std::fs::read_to_string(&f.notify_out).unwrap();
+        assert!(heard.contains("has not finished: no file checked yet"), "{heard}");
     }
 
     #[test]
