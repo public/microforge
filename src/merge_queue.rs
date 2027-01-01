@@ -4106,6 +4106,7 @@ fn rebuild_candidate(
     below: Option<&str>,
     others: &[String],
     pusher: Option<&str>,
+    built: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<std::result::Result<String, Vec<String>>> {
     let kept = e.state == "rebased" && e.head.as_deref() == Some(head) && e.base == *base && e.sha.is_some();
     if kept {
@@ -4121,6 +4122,8 @@ fn rebuild_candidate(
             Err(files) => return Ok(Err(files)),
         },
     };
+    // Before its ref: nothing learns of a candidate before what it holds is recorded (mf-ms8z).
+    built(&cand)?;
     // No candidate without its ref: unreferenced, gc could prune it before it lands. The step
     // fails instead, and the next one builds it again (mf-erva).
     swap_retrying(refs, &cand_ref(e), Some(&cand))?;
@@ -4175,6 +4178,8 @@ fn rebuild_open_candidates(
     // hold.rs runs it alone.
     let spool = crate::store::open(&forge.root.dir)?;
     let mut in_flight = false;
+    // What `base` holds beyond main, for each candidate's record (mf-ms8z); None once unknown.
+    let mut inputs = Some(vec![]);
     for i in open {
         let e = &mut q[i];
         let held = |head: &String| held_by(repo, head, &heads).is_some();
@@ -4264,7 +4269,20 @@ fn rebuild_open_candidates(
             continue;
         }
         let others: Vec<String> = known.iter().filter(|(r, _)| *r != e.git_ref).map(|(_, h)| h.clone()).collect();
-        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str), &others, pusher.as_deref())? {
+        // What this candidate holds beyond main, recorded if it is built now.
+        let mut noted = None;
+        let (entry, git_ref) = (e.id, e.git_ref.clone());
+        let mut note = |cand: &str| {
+            noted = Some(match &base {
+                Some(b) => {
+                    let source = crate::queue_inputs::Source { git_ref: git_ref.clone(), head: head.clone(), candidate: cand.to_string() };
+                    crate::queue_inputs::record(&spool, name, entry, cand, b, source, inputs.clone())?
+                }
+                None => None,
+            });
+            Ok(())
+        };
+        let cand = match rebuild_candidate(repo, refs, e, &head, &base, main, below.map(String::as_str), &others, pusher.as_deref(), &mut note)? {
             Ok(cand) => cand,
             Err(files) => {
                 let on = if ahead > 0 { format!(" (with the {ahead} {} ahead of it in the queue)", if ahead == 1 { "branch" } else { "branches" }) } else { String::new() };
@@ -4274,6 +4292,14 @@ fn rebuild_open_candidates(
                 crate::wake::queue_failed_nearby(&forge.root, name, &e.git_ref, &head, how);
                 continue;
             }
+        };
+        inputs = match noted {
+            Some(now) => now,
+            // Unreadable is unknown here, and stops no step.
+            None => crate::queue_inputs::recorded(&spool, repo, name, e.id, &cand).unwrap_or_else(|x| {
+                eprintln!("mf merge queue: {name}: reading what {}'s candidate holds: {x:#}", e.git_ref);
+                None
+            }),
         };
         reuse_head_ci(seams.ci, repo, e, &head, &cand)?;
         base = Some(cand);

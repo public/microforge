@@ -324,7 +324,14 @@ fn fired(note: &CiNote) -> Vec<String> {
 pub(crate) fn resume_run(forge: &Arc<Forge>, repo_name: &str, sha: &str, resume: Resume) -> Result<()> {
     let spool = resume.spool;
     let note = &resume.note;
-    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: fired(note), candidate: None };
+    // A queue candidate's run goes on as that candidate's (mf-ms8z): its spool row says which.
+    let candidate = spool.and_then(|id| {
+        crate::store::open(&forge.root.dir).and_then(|c| crate::store::spool_candidate(&c, id)).unwrap_or_else(|e| {
+            eprintln!("mf ci: {repo_name}@{sha}: reading which candidate its run is: {e:#}");
+            None
+        })
+    });
+    let job = Job { repo: repo_name.into(), git_ref: note.git_ref.clone(), sha: sha.into(), pushed_by: note.pushed_by.clone().unwrap_or_else(|| "mf".into()), on_behalf_of: note.on_behalf_of.clone(), scheduled: fired(note), candidate };
     // In flight while it finishes, as a run of this process would be: a drain waits for it, and
     // a status read sees the run it is writing.
     IN_FLIGHT.lock().unwrap().push(InFlight { repo: repo_name.into(), sha: sha.into(), stage: Stage::Run(note.run), spool, job: None });

@@ -37,6 +37,7 @@ mod hooks;
 mod hook_commands;
 mod push_guard;
 mod push_pending;
+mod queue_inputs;
 mod grants;
 mod identity_api;
 mod http;

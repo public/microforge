@@ -625,7 +625,15 @@ fn first_lane(
         return Ok(());
     }
     let pusher = pusher_of(forge, name, &e.git_ref);
-    let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None, &others, pusher.as_deref())? {
+    let records = crate::store::open(&forge.root.dir)?;
+    let (entry, git_ref) = (e.id, e.git_ref.clone());
+    // Alone on main: it holds nothing but itself.
+    let mut note = |cand: &str| {
+        let source = crate::queue_inputs::Source { git_ref: git_ref.clone(), head: head.clone(), candidate: cand.to_string() };
+        crate::queue_inputs::record(&records, name, entry, cand, main, source, Some(vec![]))?;
+        Ok(())
+    };
+    let cand = match rebuild_candidate(repo, seams.refs, e, &head, &Some(main.to_string()), Some(main), None, &others, pusher.as_deref(), &mut note)? {
         Ok(c) => c,
         Err(files) => {
             drop_entry(forge, name, seams, repo, e, Some(&head), format!("conflicts with main: {}", files.join(", ")));

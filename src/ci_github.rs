@@ -19,6 +19,7 @@
 //! server's [`REPOS_FILE`] beside mf.toml must name exactly the repo's GitHub repo too; without
 //! it nothing goes to GitHub and the job runs here.
 
+use crate::queue_inputs::Queue;
 use crate::ci::Outcome;
 use crate::config::Root;
 use crate::workflow::PlannedJob;
@@ -347,9 +348,8 @@ pub struct Ask<'a> {
     pub timeout: Duration,
     /// mf's data root (mf.db).
     pub db_root: &'a Path,
-    /// For a candidate: the branches in its repo's merge queue (any of them kept home keeps it
-    /// home: a candidate holds every branch below it).
-    pub queue_branches: &'a [String],
+    /// For a candidate: what it was built from, and its repo's merge queue.
+    pub queue: &'a Queue,
 }
 
 /// Why a job may never go to GitHub, whatever the config says.
@@ -370,7 +370,7 @@ pub fn never_there(a: &Ask) -> Option<String> {
 }
 
 /// `*` matches any run of characters; everything else literally.
-fn glob(p: &str, s: &str) -> bool {
+pub(crate) fn glob(p: &str, s: &str) -> bool {
     let parts: Vec<&str> = p.split('*').collect();
     if parts.len() == 1 {
         return p == s;
@@ -403,20 +403,17 @@ fn git_out(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(o.stdout)
 }
 
-/// Why this branch, or this candidate, stays home: its name, a branch in the candidate's queue,
-/// or a commit saying `mf: home`. Unreadable is home.
+/// Why this branch, or this candidate, stays home: its name, a commit saying `mf: home`, or, for
+/// a candidate, the same of what went into it (`queue_inputs::kept_home`). Unreadable is home.
 pub fn kept_home(a: &Ask, s: &Allowed) -> Option<String> {
     let branch = a.git_ref.strip_prefix("refs/heads/").unwrap_or(a.git_ref);
     if let Some(p) = s.home.iter().find(|p| glob(p, branch)) {
         return Some(format!("branch {branch} is kept home ({p})"));
     }
-    if a.candidate.is_some() {
-        for b in a.queue_branches {
-            let b = b.strip_prefix("refs/heads/").unwrap_or(b);
-            if let Some(p) = s.home.iter().find(|p| glob(p, b)) {
-                return Some(format!("the merge queue holds {b}, kept home ({p})"));
-            }
-        }
+    if a.candidate.is_some()
+        && let Some(why) = crate::queue_inputs::kept_home(a.repo, a.main, &s.home, a.queue)
+    {
+        return Some(why);
     }
     commits_kept_home(a.repo, a.sha, a.main)
 }
@@ -1463,7 +1460,7 @@ pub fn github_request_main(repo: &Path, root: &Root, sha: &str, branch: &str, jo
         job,
         timeout: Duration::from_secs(job.timeout_minutes.unwrap_or(60) * 60),
         db_root: repo,
-        queue_branches: &[],
+        queue: &Queue::default(),
     };
     match write_request(&a, &setting, &[], dir, &|t| print!("{t}"))? {
         Ok(req) => {
@@ -2025,14 +2022,20 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
             return None;
         }
     };
-    // A candidate holds its queue's branches: each is checked against `home`, so a queue mf can't
-    // read keeps it home (rev-github), never reads as an empty one.
-    let queue: Vec<String> = match ctx.candidate {
-        None => vec![],
-        Some(_) => match queue_branches(ctx.forge, ctx.repo_name) {
+    // The queue's own run is judged as its candidate (mf-ms8z). Without knowing which, only a run
+    // that holds nothing beyond main goes.
+    if ctx.candidate.is_none() && ctx.queue_run && ctx.git_ref != crate::base::MAIN && !main_alone(ctx.repo, ctx.sha, ctx.main) {
+        say(log, "microforge: runs here, not on GitHub: which merge queue candidate this is isn't known\n");
+        tell(Said::Home("its merge queue candidate is unknown".into()));
+        return None;
+    }
+    // A queue mf can't read keeps a candidate home (rev-github), never reads as an empty one.
+    let queue = match ctx.candidate {
+        None => Queue::default(),
+        Some(candidate) => match crate::queue_inputs::read(ctx.forge, ctx.repo, ctx.repo_name, candidate, ctx.sha) {
             Ok(q) => q,
             Err(e) => {
-                say(log, &format!("microforge: runs here, not on GitHub: its merge queue is unreadable, so which branches it holds is unknown: {e:#}\n"));
+                say(log, &format!("microforge: runs here, not on GitHub: its merge queue is unreadable, so what it holds is unknown: {e:#}\n"));
                 tell(Said::Home("its merge queue is unreadable".into()));
                 return None;
             }
@@ -2060,14 +2063,16 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
         job,
         timeout,
         db_root: &ctx.forge.root.dir,
-        queue_branches: &queue,
+        queue: &queue,
     };
     send(&a, &s, log, sandbox, stop, ctx.work, tell)
 }
 
-/// The branches in `repo`'s merge queue. Err when mf.db can't be read: never an empty queue.
-fn queue_branches(forge: &crate::forge::Forge, repo: &str) -> Result<Vec<String>> {
-    Ok(crate::merge_queue::load(forge)?.into_iter().filter(|e| e.open() && e.repo == repo).map(|e| e.git_ref).collect())
+/// Whether `sha` is main's own files on a commit of main, as the queue's run of main alone is.
+fn main_alone(repo: &Path, sha: &str, main: Option<&str>) -> bool {
+    let read = |rev: String| git_out(repo, &["rev-parse", "--verify", "--quiet", &rev]).ok();
+    let (parent, tree, parents_tree) = (read(format!("{sha}^")), read(format!("{sha}^{{tree}}")), read(format!("{sha}^^{{tree}}")));
+    tree.is_some() && tree == parents_tree && parent.zip(main).is_some_and(|(p, m)| crate::git::is_ancestor(repo, String::from_utf8_lossy(&p).trim(), m).unwrap_or(false))
 }
 
 /// What a job's box is asked to do, its branch held live.

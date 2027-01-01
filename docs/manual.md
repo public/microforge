@@ -281,8 +281,13 @@ only the notes.
   result.json`, which pushes from a bundle of mf's commit and writes the run's verdict; `mf ci
   github-request` writes such a request by hand, for a trial. **What goes is public**: the tree,
   the job's steps and its log; nothing names the tested branch (the env's `MF_REF` is the throwaway
-  branch). A branch stays home if its name matches `home`, if a candidate's queue holds such a
-  branch, or if a commit of it (since main) has the line `mf: home`. That line keeps the branch home
+  branch). A branch stays home if its name matches `home`, or if a commit of it
+  (since main, merges too) has the line `mf: home`. A merge queue candidate also stays home for
+  what it holds: a branch squashed into it (itself, or one stacked below it) that either rule keeps
+  home, or that has a commit, or a commit's patch, in common with a branch matching `home`. The
+  queue records that for each candidate as it builds it, so a branch queued behind changes nothing
+  ahead of it. A candidate with no record (built by an older mf) stays home if either rule keeps
+  any branch in the queue home. The `mf: home` line keeps a branch home
   only from the commit that has it: commits pushed before it may have run on GitHub already. So a
   security fix starts on a branch whose name matches `home`, or has the line in its first commit.
   A repo in git's sha256 object format goes the same way, to a GitHub repository of that format.

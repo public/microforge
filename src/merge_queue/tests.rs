@@ -1135,7 +1135,7 @@
         // candidate reuses it instead of spending another CI run.
         let f = fx();
         f.commit("agent/b", Some("main"), "b1");
-        let head = f.commit("agent/b", None, "b2");
+        let head = f.commit("agent/b", Some("agent/b"), "b2");
         f.note_on(&head, "refs/heads/agent/b", "pass", 11, "2999-01-01T00:00:00Z");
         f.queue("agent/b");
         step(&f.forge).unwrap();
@@ -1555,7 +1555,7 @@
         f.commit("agent/b", Some("main"), "b");
         f.queue("agent/b");
         step(&f.forge).unwrap();
-        let more = f.commit("agent/b", None, "b2");
+        let more = f.commit("agent/b", Some("agent/b"), "b2");
         crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", "refs/heads/agent/b", &more).unwrap();
         step(&f.forge).unwrap();
         let e = f.entry("agent/b");
@@ -1570,7 +1570,7 @@
         f.commit("agent/b", Some("main"), "b");
         f.queue("agent/b");
         step(&f.forge).unwrap();
-        let old = f.commit("agent/b", None, "b2");
+        let old = f.commit("agent/b", Some("agent/b"), "b2");
         crate::store::set_merger_head(&crate::store::open(&f.forge.root.dir).unwrap(), "r", "refs/heads/agent/b", &old).unwrap();
         let p = crate::push_pending::Pending { repo: "r".into(), git_ref: "refs/heads/agent/b".into(), sha: old.clone(), pushed_by: "dev1".into(), on_behalf_of: None, merging: false, queue: false, owner: false, caller: None, caller_session: None, at: crate::base::now() };
         drop(crate::push_pending::write(&f.forge.root.dir, &p).unwrap());
@@ -1624,7 +1624,7 @@
         // its candidate's run, so the row shows that one.
         let f = fx();
         f.commit("agent/b", Some("main"), "b1");
-        let head = f.commit("agent/b", None, "b2");
+        let head = f.commit("agent/b", Some("agent/b"), "b2");
         f.note(&head, "pass", 1, "2020-01-01T00:00:00Z");
         f.queue("agent/b");
         step(&f.forge).unwrap();
@@ -7252,4 +7252,186 @@ fn a_job_on_github_is_never_queued_for_room() {
     let note: CiNote = serde_json::from_value(json!({ "status": "queued", "run": 10780, "sha": "a", "ref": "refs/heads/x", "started": "2026-12-31T07:00:00Z", "log": "",
         "jobs": [{ "job": "ci/test", "runs_on": "default", "status": "queued", "started": "2026-12-31T07:00:00Z", "github": { "state": "waiting" } }] })).unwrap();
     assert_eq!(job_json("r", &note, &note.jobs[0])["state"], "waiting for GitHub");
+}
+
+// What a candidate was built from, and so whether it may leave mf (mf-ms8z).
+
+/// A branch from `from` with one commit of `file`, its message `msg`; its head.
+fn branch_saying(f: &crate::testfx::Fx, branch: &str, from: &str, file: &str, msg: &str) -> String {
+    f.commit(branch, Some(from), file);
+    f.git(&["commit", "-q", "--amend", "-m", msg]);
+    f.publish(branch)
+}
+
+/// The queued branch's candidate, and why it stays home with `secret/*` kept there; None while it
+/// has no candidate.
+fn transport(f: &crate::testfx::Fx, branch: &str) -> Option<Option<String>> {
+    let full = format!("refs/heads/{branch}");
+    let e = load(&f.forge).unwrap().into_iter().find(|e| e.open() && e.git_ref == full).unwrap();
+    let sha = e.sha.filter(|_| e.state == "rebased")?;
+    let main = git::resolve(&f.bare, "refs/heads/main").unwrap().unwrap();
+    let q = crate::queue_inputs::read(&f.forge, &f.bare, "r", &cand_ref_of(e.id), &sha).unwrap();
+    // Its own commits are the caller's check, as in `ci_github`.
+    let why = crate::ci_github::commits_kept_home(&f.bare, &sha, Some(&main)).or_else(|| crate::queue_inputs::kept_home(&f.bare, Some(&main), &["secret/*".into()], &q));
+    Some(why)
+}
+
+fn cand_ref_of(id: i64) -> String {
+    format!("refs/mf/queue/{id}")
+}
+
+fn queue_all(f: &crate::testfx::Fx, branches: &[&str]) {
+    for b in branches {
+        f.queue(b);
+    }
+    step(&f.forge).unwrap();
+}
+
+#[track_caller]
+fn leaves(f: &crate::testfx::Fx, branch: &str) {
+    assert_eq!(transport(f, branch), Some(None), "{branch} may leave mf");
+}
+
+#[track_caller]
+fn stays(f: &crate::testfx::Fx, branch: &str, why: &str) {
+    let got = transport(f, branch).flatten().unwrap_or_else(|| panic!("{branch} stays home"));
+    assert!(got.contains(why), "{branch}: {got}");
+}
+
+#[test]
+fn a_candidate_is_kept_home_for_what_it_holds_not_for_what_is_queued_behind_it() {
+    let f = fx();
+    f.commit("agent/a", Some("main"), "a");
+    f.commit("secret/fix", Some("main"), "s");
+    queue_all(&f, &["agent/a", "secret/fix"]);
+    leaves(&f, "agent/a");
+    stays(&f, "secret/fix", "it holds secret/fix");
+
+    let f = fx();
+    f.commit("agent/a", Some("main"), "a");
+    f.commit("secret/fix", Some("main"), "s");
+    queue_all(&f, &["secret/fix", "agent/a"]);
+    stays(&f, "secret/fix", "it holds secret/fix");
+    stays(&f, "agent/a", "it holds secret/fix");
+}
+
+#[test]
+fn with_one_candidate_at_a_time_the_first_is_judged_alone() {
+    for order in [["agent/a", "secret/fix"], ["secret/fix", "agent/a"]] {
+        let f = fx();
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "[merge_queue]\nmin_batch = 1\nmax_batch = 1\n");
+        f.commit("agent/a", Some("main"), "a");
+        f.commit("secret/fix", Some("main"), "s");
+        queue_all(&f, &order);
+        assert_eq!(transport(&f, order[1]), None, "{order:?}: no candidate behind the first");
+        if order[0] == "agent/a" {
+            leaves(&f, "agent/a");
+        } else {
+            stays(&f, "secret/fix", "it holds secret/fix");
+        }
+    }
+}
+
+#[test]
+fn a_branch_made_from_one_kept_home_or_holding_its_patch_stays_home() {
+    for branch in ["agent/on-it", "agent/picked"] {
+        let f = fx();
+        let kept = f.commit("secret/fix", Some("main"), "s");
+        if branch == "agent/on-it" {
+            f.commit(branch, Some("secret/fix"), "b");
+        } else {
+            f.commit(branch, Some("main"), "p");
+            f.git(&["cherry-pick", &kept]);
+            f.publish(branch);
+        }
+        f.commit("agent/apart", Some("main"), "c");
+        queue_all(&f, &["agent/apart", branch]);
+        leaves(&f, "agent/apart");
+        stays(&f, branch, &format!("{branch} shares commits with secret/fix"));
+    }
+}
+
+#[test]
+fn a_mark_in_any_commit_of_an_input_keeps_it_and_what_stacks_on_it_home() {
+    for merged in [false, true] {
+        let f = fx();
+        if merged {
+            f.commit("side", Some("main"), "side");
+            f.commit("agent/m", Some("main"), "m");
+            f.git(&["merge", "-q", "--no-ff", "-m", "merge side\n\nmf: home", "side"]);
+            f.publish("agent/m");
+        } else {
+            branch_saying(&f, "agent/m", "main", "m", "m\n\nmf: home");
+            f.commit("agent/m", None, "m2");
+        }
+        f.commit("agent/a", Some("main"), "a");
+        queue_all(&f, &["agent/m", "agent/a"]);
+        stays(&f, "agent/m", "mf: home");
+        stays(&f, "agent/a", "mf: home");
+    }
+}
+
+#[test]
+fn a_candidate_with_no_record_that_fits_is_judged_on_every_open_entry() {
+    let f = fx();
+    f.commit("agent/a", Some("main"), "a");
+    f.commit("agent/b", Some("main"), "b");
+    f.commit("secret/fix", Some("main"), "s");
+    queue_all(&f, &["agent/a", "agent/b", "secret/fix"]);
+    leaves(&f, "agent/a");
+    let c = crate::store::open(&f.forge.root.dir).unwrap();
+    let a = f.entry("agent/a").id;
+    // A record whose base isn't the candidate's parent fits no commit.
+    c.execute("UPDATE queue_inputs SET base = 'elsewhere' WHERE entry = ?1", [a]).unwrap();
+    stays(&f, "agent/a", "the merge queue holds secret/fix");
+    // A commit that can't be read is an error, not a candidate with no record.
+    let row = "UPDATE queue_inputs SET candidate = ?1 WHERE entry = ?2";
+    let sha = f.entry("agent/a").sha.unwrap();
+    c.execute(row, rusqlite::params!["0000000000000000000000000000000000000001", a]).unwrap();
+    assert!(crate::queue_inputs::recorded(&c, &f.bare, "r", a, "0000000000000000000000000000000000000001").is_err());
+    c.execute(row, rusqlite::params![sha, a]).unwrap();
+    // No record, as for a candidate an older mf built.
+    c.execute("DELETE FROM queue_inputs WHERE entry = ?1", [a]).unwrap();
+    stays(&f, "agent/a", "the merge queue holds secret/fix");
+    // What is built on a candidate of unknown inputs has unknown inputs.
+    let more = f.commit("agent/b", Some("agent/b"), "b2");
+    crate::store::set_merger_head(&c, "r", "refs/heads/agent/b", &more).unwrap();
+    step(&f.forge).unwrap();
+    stays(&f, "agent/b", "the merge queue holds secret/fix");
+}
+
+#[test]
+fn an_input_that_has_landed_keeps_no_later_candidate_home() {
+    let f = fx();
+    branch_saying(&f, "agent/m", "main", "m", "m\n\nmf: home");
+    f.commit("agent/a", Some("main"), "a");
+    f.commit("secret/fix", Some("main"), "s");
+    queue_all(&f, &["agent/m", "agent/a"]);
+    stays(&f, "agent/a", "mf: home");
+    let landed = f.entry("agent/m").sha.unwrap();
+    f.git(&["--git-dir", f.bare.to_str().unwrap(), "update-ref", "refs/heads/main", &landed]);
+    leaves(&f, "agent/a");
+}
+
+#[test]
+fn a_record_goes_only_when_its_entry_and_every_run_of_the_candidate_are_gone() {
+    let f = fx();
+    f.commit("agent/a", Some("main"), "a");
+    queue_all(&f, &["agent/a"]);
+    let c = crate::store::open(&f.forge.root.dir).unwrap();
+    let e = f.entry("agent/a");
+    let sha = e.sha.clone().unwrap();
+    let rows = || c.query_row("SELECT count(*) FROM queue_inputs WHERE entry = ?1", [e.id], |r| r.get::<_, i64>(0)).unwrap();
+    let prune = || {
+        let source = crate::queue_inputs::Source { git_ref: "refs/heads/agent/z".into(), head: sha.clone(), candidate: sha.clone() };
+        crate::queue_inputs::record(&c, "r", e.id + 1000, &sha, &sha, source, None).unwrap();
+    };
+    assert_eq!(rows(), 1);
+    c.execute("DELETE FROM merge_queue WHERE id = ?1", [e.id]).unwrap();
+    assert!(crate::store::spool_holds(&c, "r", &sha).unwrap(), "the step spooled its run");
+    prune();
+    assert_eq!(rows(), 1, "a waiting run can still ask");
+    c.execute("DELETE FROM spool", []).unwrap();
+    prune();
+    assert_eq!(rows(), 0);
 }

@@ -182,7 +182,7 @@ struct T {
     f: Fx,
     job: PlannedJob,
     main: String,
-    queue: Vec<String>,
+    queue: crate::queue_inputs::Queue,
     log: PathBuf,
 }
 
@@ -211,11 +211,17 @@ fn setup_of(format: &str, config: &str) -> T {
         unpublished: None,
     };
     let log = f.d.path().join("job.log");
-    T { f, job, main, queue: vec![], log }
+    T { f, job, main, queue: Default::default(), log }
 }
 
 fn setup() -> T {
     setup_with("[github]\nrepo = \"public/microforge\"\njobs = [\"ci/test\"]\nhome = [\"secret/*\"]\n")
+}
+
+/// A queue of open entries, with nothing recorded about the candidate.
+fn queued(branches: &[&str]) -> crate::queue_inputs::Queue {
+    let rows = branches.iter().map(|b| crate::queue_inputs::Row { git_ref: format!("refs/heads/{b}"), head: None, open: true }).collect();
+    crate::queue_inputs::Queue { rows, inputs: None }
 }
 
 impl T {
@@ -234,7 +240,7 @@ impl T {
             job: &self.job,
             timeout: Duration::from_secs(60),
             db_root: &self.f.forge.root.dir,
-            queue_branches: &self.queue,
+            queue: &self.queue,
         }
     }
     fn log(&self) -> String {
@@ -318,7 +324,7 @@ fn a_report_github_wont_give_leaves_the_verdict_as_the_run_said() {
 fn a_queue_candidate_runs_there_too() {
     let mut t = setup();
     let sha = t.f.commit("agent/x", Some("main"), "a.rs");
-    t.queue = vec!["refs/heads/agent/y".into(), "refs/heads/agent/x".into()];
+    t.queue = queued(&["agent/y", "agent/x"]);
     let gh = Fake::passing();
     let mut a = t.ask(&sha, "refs/heads/agent/x");
     a.candidate = Some("refs/mf/queue/3");
@@ -417,7 +423,7 @@ fn a_branch_kept_home_is_never_pushed() {
     // A candidate whose queue holds a branch kept home.
     let mut t2 = setup();
     let sha = t2.f.commit("agent/x", Some("main"), "a.rs");
-    t2.queue = vec!["refs/heads/secret/fix".into(), "refs/heads/agent/x".into()];
+    t2.queue = queued(&["secret/fix", "agent/x"]);
     let mut a = t2.ask(&sha, "refs/heads/agent/x");
     a.candidate = Some("refs/mf/queue/4");
     let ran = go(&gh, &a, &t2.log);
@@ -1312,10 +1318,12 @@ fn a_candidates_queue_mf_cant_read_is_an_error_never_an_empty_queue() {
     // rev-github: places() read an unreadable mf.db as an empty queue, so a queued branch kept
     // home went unchecked and its tree public. try_job runs the job here on this Err.
     let t = setup();
-    assert_eq!(queue_branches(&t.f.forge, "r").unwrap(), Vec::<String>::new());
+    let sha = t.main.clone();
+    let read = || crate::queue_inputs::read(&t.f.forge, &t.f.bare, "r", "refs/mf/queue/1", &sha);
+    assert!(read().unwrap().rows.is_empty());
     let db = t.f.forge.root.dir.join(crate::store::FILE);
     std::fs::write(&db, b"not a database, not at all: a file of plain words long enough to be read").unwrap();
-    assert!(queue_branches(&t.f.forge, "r").is_err());
+    assert!(read().is_err());
 }
 
 /// The server's github.toml: without an exact entry for the repo and its GitHub repo, nothing
@@ -2059,4 +2067,52 @@ fn the_box_tells_mf_only_what_changes_and_asks_no_more_once_a_runner_has_the_job
         slow.tell(&GhRun { id: 77, head_sha: commit.clone(), head_branch: None, path: WORKFLOW_PATH.into(), event: "push".into(), status: status.into(), conclusion: None, html_url: String::new(), run_attempt: 1 });
     }
     assert_eq!(asked.load(Ordering::SeqCst), 2, "once, and once more when the run changed");
+}
+
+/// mf-ms8z: a queue candidate's run that a restarted mf finishes is judged as the same candidate,
+/// and one it can't name stays here.
+#[test]
+fn a_candidates_run_taken_over_keeps_home_what_the_candidate_holds() {
+    for known in [true, false] {
+        let t = setup();
+        let f = &t.f;
+        std::fs::write(f.forge.root.config.with_file_name(REPOS_FILE), "[repos]\nr = \"public/resumed\"\n").unwrap();
+        f.commit_file("main", Some("main"), SETTING, "repo = \"public/resumed\"\njobs = [\"ci/test\"]\nhome = [\"secret/*\"]\n");
+        f.commit_file("main", None, ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        let (gw, asks) = github_gateway(f.d.path().join("boxes"), Some("no room in this test"));
+        let feed = crate::ci_spawn::Feed::shared(0).unwrap().port;
+        std::fs::write(&f.forge.root.config, format!("[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {feed}\nstart_timeout_s = 60\n")).unwrap();
+        for branch in ["secret/fix", "agent/a"] {
+            f.commit(branch, Some("main"), &branch.replace('/', "-"));
+            crate::merge_queue::add(&f.forge, &f.owner, "r", &[branch.to_string()], true).unwrap();
+        }
+        crate::merge_queue::step(&f.forge).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let (id, sha): (i64, String) = c.query_row("SELECT id, sha FROM spool WHERE git_ref = 'refs/heads/agent/a'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        c.execute("UPDATE spool SET claimed_by = 'this:one' WHERE id = ?1", [id]).unwrap();
+        let note: crate::base::CiNote = serde_json::from_value(serde_json::json!({
+            "status": "running", "run": 31, "sha": sha, "ref": "refs/heads/agent/a", "pushed_by": "mf-queue", "started": "2999-01-01T00:00:00Z", "log": "mf ci log 31",
+            "jobs": [{ "job": "ci/test", "runs_on": "default", "status": "queued", "summary": "" }],
+        }))
+        .unwrap();
+        let resume = crate::ci::Resume { note, boxes: Default::default(), ends: Default::default(), cancelled: None, spool: known.then_some(id) };
+        crate::ci::resume_run(&f.forge, "r", &sha, resume).unwrap();
+        let asked: Vec<_> = asks.lock().unwrap().iter().filter(|a| a["name"].as_str().is_some_and(|n| n.starts_with("mf-github"))).cloned().collect();
+        assert!(asked.is_empty(), "known {known}: no GitHub box: {asked:?}");
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        let said = serde_json::to_string(&note).unwrap();
+        let why = if known { "it holds secret/fix" } else { "its merge queue candidate is unknown" };
+        assert!(said.contains(why), "known {known}: {said}");
+    }
+}
+
+#[test]
+fn the_queues_run_of_main_alone_is_the_one_that_needs_no_candidate() {
+    let t = setup();
+    let (bare, main) = (&t.f.bare, t.main.as_str());
+    let tree = git_in(bare, &["rev-parse", &format!("{main}^{{tree}}")]);
+    let alone = git_in(bare, &["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", &tree, "-p", main, "-m", "main alone"]);
+    assert!(main_alone(bare, &alone, Some(main)));
+    assert!(!main_alone(bare, &t.f.commit("agent/x", Some("main"), "x"), Some(main)));
+    assert!(!main_alone(bare, &alone, None));
 }

@@ -2352,6 +2352,11 @@ pub fn spool_requeues(c: &Connection, repo: &str, git_ref: &str, sha: &str) -> R
     Ok(c.query_row("SELECT COALESCE(MAX(requeues), 0) FROM spool WHERE repo = ?1 AND git_ref = ?2 AND sha = ?3", params![repo, git_ref, sha], |r| r.get(0))?)
 }
 
+/// The queue candidate's ref row `id` was spooled for; None for any other run, or no such row.
+pub fn spool_candidate(c: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(c.query_row("SELECT candidate FROM spool WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+}
+
 /// The spool row of a run mf is taking over after a restart, now claimed by `me` (so recovery's
 /// drop of a gone worker's claims leaves it be). None when no row waits or runs.
 pub fn spool_reassign(c: &Connection, repo: &str, sha: &str, me: &str) -> Result<Option<i64>> {
