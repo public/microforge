@@ -61,18 +61,21 @@ mf commit 1a2b3c4d                    # full id, on main?, commits behind main's
 mf commit 1a2b3c4d --since 0f9e8d7c   # ...and does it descend from that commit?
 mf package list builds                # versions, newest first
 mf package download builds <version> <file> -o here   # checked against its sha256
-mf update [--version <sha>]           # replace this mf with the newest mf-main build (or that version)
+mf update [--version <sha>] [--allow-unsigned]
+                                      # replace this mf with the newest mf-main build (or that version)
 ```
 
-`mf update` checks the downloaded `mf` against the sha256 the package states. When the version
-also carries `mf.sig`, it verifies that against the release key pinned in this binary
-(`deploy/release-signing.pub`, the same key `deploy/verify-release.sh` uses) and checks the
-signature's claims name repo `microforge`, ref `refs/heads/main`, environment `mf-ci` and commit
-equal to the version being installed; a bad signature or a differing claim is refused before the
-file replaces anything. A version with no `mf.sig` is reported unsigned, so only the package's
-own sha256 was checked. It writes over the running binary when a temp file beside it can be made
-and persisted (else into `$MF_BIN_DIR`, default `/workspace/bin`), prints the path, and for a
-fallback says to put it first on `PATH`.
+`mf update` checks the downloaded `mf` against the sha256 the package states and verifies its
+`mf.sig` against the release key pinned in this binary (`deploy/release-signing.pub`, the same
+key `deploy/verify-release.sh` uses), requiring the signature's claims to name repo `microforge`,
+ref `refs/heads/main`, environment `mf-ci` and commit equal to the version being installed. A
+version with no `mf.sig` is refused, saying what is missing, that nothing was changed and to pass
+`--allow-unsigned` to install it anyway; that flag applies to that one call only and checks just
+the package's sha256, and the install says it is unsigned. A signature that is present and wrong,
+or a differing claim, is always refused before the file replaces anything, with the flag too. It
+writes over the running binary when a temp file beside it can be made and persisted (else into
+`$MF_BIN_DIR`, default `/workspace/bin`), prints the path, and for a fallback says to put it first
+on `PATH`.
 
 The versions of a package that any of main's workflows publishes, whatever starts it, and of a
 signed one's release package, are CI's to create. While a workflow file on main doesn't read, mf

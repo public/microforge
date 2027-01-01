@@ -6183,11 +6183,15 @@ fn mf_update_replaces_the_client_with_the_newest_build_checked_against_its_sha25
     std::fs::copy(MF, &cur).unwrap();
     std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755)).unwrap();
     let before = std::fs::read(&cur).unwrap();
-    refused_says(&run(&cur, &["update", "--version", &bad], None), "sha256");
-    assert_eq!(std::fs::read(&cur).unwrap(), before, "a wrong sha256 leaves the old binary in place");
-    let said = ok(&run(&cur, &["update"], None));
+    refused_says(&run(&cur, &["update", "--version", &bad, "--allow-unsigned"], None), "sha256");
+    assert_eq!(std::fs::read(&cur).unwrap(), before, "a wrong sha256 leaves the old binary in place, --allow-unsigned too");
+    // An unsigned build is refused unless --allow-unsigned is given, and then says it is unsigned.
+    let err = refused(&run(&cur, &["update"], None), "an unsigned build is refused");
+    assert!(err.contains("mf.sig") && err.contains("nothing was changed") && err.contains("--allow-unsigned"), "{err}");
+    assert_eq!(std::fs::read(&cur).unwrap(), before, "an unsigned build without the flag leaves the old binary in place");
+    let said = ok(&run(&cur, &["update", "--allow-unsigned"], None));
     assert!(said.contains(cur.to_str().unwrap()) && said.contains("unsigned"), "{said}");
-    assert_eq!(std::fs::read(&cur).unwrap(), fresh, "the newest mf-main mf replaces the running binary");
+    assert_eq!(std::fs::read(&cur).unwrap(), fresh, "--allow-unsigned installs the newest unsigned mf-main mf");
     assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fresh)), want);
 
     // A read-only directory holding a writable running binary falls back to $MF_BIN_DIR, saying
@@ -6199,7 +6203,11 @@ fn mf_update_replaces_the_client_with_the_newest_build_checked_against_its_sha25
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let bin_dir = tmp.path().join("bin");
-    let said = ok(&run(&ro, &["update"], Some(&bin_dir)));
+    let err = refused(&run(&ro, &["update"], Some(&bin_dir)), "an unsigned build into the fallback is refused too");
+    assert!(err.contains("mf.sig") && err.contains("nothing was changed") && err.contains("--allow-unsigned"), "{err}");
+    assert!(!bin_dir.exists(), "the fallback stays untouched without the flag");
+    assert_eq!(std::fs::read(&ro).unwrap(), before);
+    let said = ok(&run(&ro, &["update", "--allow-unsigned"], Some(&bin_dir)));
     let wrote = bin_dir.join("mf");
     assert!(said.contains(wrote.to_str().unwrap()) && said.contains("PATH") && said.contains("unsigned"), "{said}");
     assert_eq!(std::fs::read(&wrote).unwrap(), fresh);
@@ -6217,7 +6225,8 @@ fn mf_update_replaces_the_client_with_the_newest_build_checked_against_its_sha25
     ok(&mf(&s, &owner, &["-R", "microforge", "package", "upload", "mf-main", &bad_sig, sig.to_str().unwrap()]));
     let bin_dir2 = tmp.path().join("bin2");
     refused_says(&run(&ro, &["update", "--version", &bad_sig], Some(&bin_dir2)), "release signature");
-    assert!(!bin_dir2.join("mf").exists(), "a bad signature writes nothing");
+    refused_says(&run(&ro, &["update", "--version", &bad_sig, "--allow-unsigned"], Some(&bin_dir2)), "release signature");
+    assert!(!bin_dir2.join("mf").exists(), "a bad signature writes nothing, with or without --allow-unsigned");
     assert_eq!(std::fs::read(&ro).unwrap(), before);
     std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

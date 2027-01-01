@@ -170,19 +170,19 @@ impl Client {
     }
 
     /// Replace this mf with the newest `mf-main` build (or --version's). The file is checked
-    /// against the package's sha256, and its mf.sig against the pinned release key when the
-    /// version carries one, requiring the claims to name repo microforge, ref refs/heads/main,
-    /// environment mf-ci and commit equal to the version; a version without mf.sig is reported
-    /// unsigned (only the package's own sha256 is checked). Writes over the running binary when a
-    /// temp beside it can be made and persisted, else into $MF_BIN_DIR (default /workspace/bin).
-    /// Uses only package GETs an old client's token already has.
-    pub fn update(&self, repo: &str, version: Option<&str>) -> Result<()> {
+    /// against the package's sha256, and its mf.sig against the pinned release key, requiring the
+    /// claims to name repo microforge, ref refs/heads/main, environment mf-ci and commit equal to
+    /// the version. A version without mf.sig is refused unless `allow_unsigned` is set (then only
+    /// the package's own sha256 is checked and the install says it is unsigned). Writes over the
+    /// running binary when a temp beside it can be made and persisted, else into $MF_BIN_DIR
+    /// (default /workspace/bin). Uses only package GETs an old client's token already has.
+    pub fn update(&self, repo: &str, version: Option<&str>, allow_unsigned: bool) -> Result<()> {
         let cur = std::env::current_exe().context("finding the running mf")?;
         let fallback_dir = std::env::var_os("MF_BIN_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("/workspace/bin"));
-        self.update_with(repo, version, &cur, &fallback_dir, crate::release::PINNED_RELEASE_PUB)
+        self.update_with(repo, version, allow_unsigned, &cur, &fallback_dir, crate::release::PINNED_RELEASE_PUB)
     }
 
-    fn update_with(&self, repo: &str, version: Option<&str>, cur: &std::path::Path, fallback_dir: &std::path::Path, pinned_pub: &str) -> Result<()> {
+    fn update_with(&self, repo: &str, version: Option<&str>, allow_unsigned: bool, cur: &std::path::Path, fallback_dir: &std::path::Path, pinned_pub: &str) -> Result<()> {
         let cur = cur.to_path_buf();
         let fallback_dir = fallback_dir.to_path_buf();
         let info = match version {
@@ -200,6 +200,9 @@ impl Client {
         let file = files.iter().find(|f| f["name"] == "mf").with_context(|| format!("mf-main {ver} has no mf file"))?;
         let want = file["sha256"].as_str().context("the mf file has no sha256")?.to_string();
         let sig_file = files.iter().find(|f| f["name"] == "mf.sig").cloned();
+        if sig_file.is_none() && !allow_unsigned {
+            bail!("mf-main {ver} has no mf.sig: its release signature is missing, so it was not installed and nothing was changed; to install it anyway with only the package's sha256 checked, run the same command with --allow-unsigned");
+        }
         // Try a temp beside the running binary when the file itself is writable; any failure there
         // (a root-owned directory, a read-only mount) falls back to $MF_BIN_DIR.
         let mut dest = cur.clone();
@@ -386,7 +389,7 @@ mod tests {
             };
             let sig = signed(r, g, e, c);
             upload(&client, &upload_dir, &ver, fresh, Some(&sig));
-            let err = format!("{:#}", client.update_with("microforge", Some(&ver), &cur, &fallback, &pin).unwrap_err());
+            let err = format!("{:#}", client.update_with("microforge", Some(&ver), false, &cur, &fallback, &pin).unwrap_err());
             for needle in [which, wrong.as_str(), right.as_str()] {
                 assert!(err.contains(needle), "wrong {which}: expected {needle:?} in: {err}");
             }
@@ -405,7 +408,7 @@ mod tests {
         claims.as_object_mut().unwrap().remove("environment");
         let sig = sign_claims(&key, fresh, claims);
         upload(&client, &upload_dir, &ver, fresh, Some(&sig));
-        let err = format!("{:#}", client.update_with("microforge", Some(&ver), &cur, &fallback, &pin).unwrap_err());
+        let err = format!("{:#}", client.update_with("microforge", Some(&ver), false, &cur, &fallback, &pin).unwrap_err());
         assert!(err.contains("environment") && err.contains("missing") && err.contains("mf-ci"), "{err}");
         assert_eq!(std::fs::read(&cur).unwrap(), old, "a missing claim leaves the old binary in place");
         let left: Vec<_> = std::fs::read_dir(&old_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -414,8 +417,49 @@ mod tests {
         let ver = version_for("good");
         let sig = signed("microforge", "refs/heads/main", "mf-ci", &ver);
         upload(&client, &upload_dir, &ver, fresh, Some(&sig));
-        client.update_with("microforge", Some(&ver), &cur, &fallback, &pin).unwrap();
+        client.update_with("microforge", Some(&ver), false, &cur, &fallback, &pin).unwrap();
         assert_eq!(std::fs::read(&cur).unwrap(), fresh);
         assert_eq!(std::fs::metadata(&cur).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn update_refuses_an_unsigned_build_unless_allowed_and_bad_signatures_even_then() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path().join("root"));
+        root.ensure().unwrap();
+        let token = root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let forge = crate::forge::Forge::new(root);
+        let owner = Principal { user: "alex".into(), role: Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
+        forge.repo_create(&owner, "microforge").unwrap();
+        let url = crate::server::serve_here(forge);
+        let client = Client { url, token: Some(token), json: false };
+        let upload_dir = d.path().join("upload");
+        let key = release::keygen(&d.path().join("release.pem")).unwrap();
+        let pin = release::public_key_pem(key.public_key().as_ref()).unwrap();
+        let old_dir = d.path().join("old");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let cur = old_dir.join("mf");
+        let old = b"#!/bin/sh\necho old mf\n";
+        std::fs::write(&cur, old).unwrap();
+        let fallback = d.path().join("bin");
+        let fresh = b"#!/bin/sh\necho new mf\n";
+
+        // Unsigned without the flag: refused, naming what is missing and how to override, leaving
+        // both the running binary and the fallback alone.
+        let unsigned = "1".repeat(40);
+        upload(&client, &upload_dir, &unsigned, fresh, None);
+        let err = format!("{:#}", client.update_with("microforge", Some(unsigned.as_str()), false, &cur, &fallback, &pin).unwrap_err());
+        assert!(err.contains("mf.sig") && err.contains("nothing was changed") && err.contains("--allow-unsigned"), "{err}");
+        assert_eq!(std::fs::read(&cur).unwrap(), old);
+        assert!(!fallback.exists(), "the fallback is not even created");
+        // Unsigned with the flag: installed.
+        client.update_with("microforge", Some(unsigned.as_str()), true, &cur, &fallback, &pin).unwrap();
+        assert_eq!(std::fs::read(&cur).unwrap(), fresh);
+        // A signature that is present and wrong is refused even with the flag.
+        let bad_sig = "2".repeat(40);
+        upload(&client, &upload_dir, &bad_sig, fresh, Some("not a release signature"));
+        let err = format!("{:#}", client.update_with("microforge", Some(&bad_sig), true, &cur, &fallback, &pin).unwrap_err());
+        assert!(err.contains("release signature"), "{err}");
+        assert_eq!(std::fs::read(&cur).unwrap(), fresh);
     }
 }

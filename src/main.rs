@@ -568,15 +568,19 @@ enum Cmd {
     /// Replace this mf client with a newer build
     ///
     /// Replaces the running mf binary with the newest mf-main build (or --version's). Checks the
-    /// package's sha256; when the version has mf.sig, verifies its signature against the pinned
-    /// release key and requires its claims to name repository microforge, ref refs/heads/main,
-    /// CI environment mf-ci and commit equal to the version. A version without mf.sig is reported
-    /// unsigned: only its sha256 is checked. Writes over the running binary when possible,
-    /// otherwise into $MF_BIN_DIR (default /workspace/bin).
+    /// package's sha256 and verifies its mf.sig against the pinned release key, requiring its
+    /// claims to name repository microforge, ref refs/heads/main, CI environment mf-ci and commit
+    /// equal to the version. A version without mf.sig is refused; --allow-unsigned installs it
+    /// anyway, checking only its sha256 and saying it is unsigned. A signature that is present and
+    /// wrong is always refused. Writes over the running binary when possible, otherwise into
+    /// $MF_BIN_DIR (default /workspace/bin).
     Update {
         /// A specific build version (usually the main commit id) instead of the newest.
         #[arg(long)]
         version: Option<String>,
+        /// Install this build even if it has no mf.sig (only its sha256 is checked).
+        #[arg(long)]
+        allow_unsigned: bool,
     },
     /// Read or verify the audit log
     ///
@@ -2374,9 +2378,9 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             println!();
             print!("{}", include_str!("../THIRD-PARTY-NOTICES.md"));
         }
-        Cmd::Update { version } => {
+        Cmd::Update { version, allow_unsigned } => {
             let repo = cli.repo.clone().or_else(client::repo_from_origin).unwrap_or_else(|| "microforge".to_string());
-            client()?.update(&repo, version.as_deref())?
+            client()?.update(&repo, version.as_deref(), *allow_unsigned)?
         }
         Cmd::Package { cmd: PackageCmd::List { package } } => client()?.package_list(&repo()?, package.as_deref())?,
         Cmd::Package { cmd: PackageCmd::Show { package, version } } => client()?.package_show(&repo()?, package, version)?,

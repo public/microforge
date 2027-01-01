@@ -15,7 +15,8 @@ tells its owner to take the next one.
 
 - **Run `mf update` first in a session.** It replaces a stale `mf` client with the newest
   `mf-main` build (or `--version <sha>`), checks the package's sha256 and verifies `mf.sig`
-  against the pinned release key when the version carries one. Follow what it prints if it
+  against the pinned release key. A version without `mf.sig` is refused unless `--allow-unsigned`
+  is given for that call. Follow what it prints if it
   wrote to `$MF_BIN_DIR` instead of over the running binary. Until you have updated, your
   `mf` is the older binary the image shipped: it does not know the newest commands or flags
   (`mf update` itself on builds before mf-dlf.1, `mf review draft` before mf-wbi.3,
@@ -203,7 +204,7 @@ failure says what failed rather than `exit 1`.
 ## Useful commands
 
 - `mf whoami` / `mf whoami --json`: who and which agent your token acts as.
-- `mf update [--version <sha>]`: newest `mf-main` client (or that version), verified.
+- `mf update [--version <sha>] [--allow-unsigned]`: newest `mf-main` client (or that version), verified; unsigned versions need `--allow-unsigned`.
 - `mf prime`: the repo's rules (`.mf/prime.md`), your claimed issues with their branches, CI
   and reviews, then the top of `bd ready`.
 - `mf status <branch>`: CI, verdict, whether it is merged, whether it can merge and why not.
