@@ -150,6 +150,13 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
     if records.is_empty() {
         return (adoptions, keep);
     }
+    let kept_ends = match crate::store::spawn_box_ends(&c) {
+        Ok(ends) => ends,
+        Err(e) => {
+            eprintln!("mf ci: reading the exits a stopped server kept: {e:#}");
+            return (adoptions, keep);
+        }
+    };
     let settings = match Settings::load(&forge.root) {
         Ok(s) => s,
         Err(e) => {
@@ -187,7 +194,12 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
     if let Err(e) = feed.offer_to_children(&r.gateway) {
         eprintln!("mf ci: offering the job feed to the boxes a stopped server started: {e:#}");
     }
-    let children = match children_retrying(r) {
+    let children = match if records.iter().all(|b| kept_ends.contains_key(&b.secret)) {
+        // With only proved exits, wicket has nothing left to tell us about these attempts.
+        Ok(ci_spawn::ChildrenAnswer::default())
+    } else {
+        children_retrying(r)
+    } {
         Ok(a) => a,
         Err(e) => {
             // A fetched box whose run was never learned is the one case the old answer can't
@@ -195,7 +207,10 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             // box beside a running one (mf-hg1.3 review round 2). Keep it and adopt it by name;
             // the ticker looks its run up once wicket answers. Other records keep the old
             // all-stopped, audited answer (mf-8o9.3.3).
-            if records.iter().any(|b| b.job_box && b.fetched && b.run_id.is_empty() && b.name.is_some()) {
+            if records.iter().any(|b| kept_ends.contains_key(&b.secret)) {
+                eprintln!("mf ci: couldn't ask wicket for the boxes a stopped server started ({e:#}); using the exits already kept");
+                ci_spawn::ChildrenAnswer::default()
+            } else if records.iter().any(|b| b.job_box && b.fetched && b.run_id.is_empty() && b.name.is_some()) {
                 eprintln!("mf ci: couldn't ask wicket for the boxes a stopped server started ({e:#}); a box recorded before its run was known is kept for adoption by name");
                 ci_spawn::ChildrenAnswer::default()
             } else {
@@ -220,7 +235,7 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             false
         }
     };
-    if records.iter().any(|b| b.job_box && b.fetched && !shows_running(b)) {
+    if records.iter().any(|b| b.job_box && b.fetched && !kept_ends.contains_key(&b.secret) && !shows_running(b)) {
         let n = ci_spawn::drain_ended_messages(&r.gateway, "boxes a stopped server left");
         if n > 0 {
             eprintln!("mf ci: read {n} waiting run_finished message(s) for boxes a stopped server left");
@@ -305,7 +320,7 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         // only what children prove: an incomplete or failed answer's unknown-run box is settled
         // below against any end already filed for its name before it is allowed to look running.
         let known_running = |b: &crate::store::SpawnBox| -> Option<String> {
-            if !b.job_box || !b.fetched {
+            if !b.job_box || !b.fetched || kept_ends.contains_key(&b.secret) {
                 return None;
             }
             if !b.run_id.is_empty() {
@@ -324,8 +339,15 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         // unadopted path, never as a running box.
         let mut ends_by_box: HashMap<String, (String, ci_spawn::ChildEnd)> = HashMap::new();
         let mut ended_seen = std::collections::HashSet::new();
+        // Rows arrive in spawn order. An older attempt's exit cannot decide a job that has
+        // since been asked for again, even if wicket cannot currently describe the newer box.
+        let current: HashMap<&str, &str> = boxes.iter().filter(|b| b.job_box).map(|b| (b.job.as_str(), b.secret.as_str())).collect();
         for b in &boxes {
             if !b.job_box || !b.fetched || known_running(b).is_some() {
+                continue;
+            }
+            if current.get(b.job.as_str()).copied() != Some(b.secret.as_str()) {
+                ended_seen.insert(b.secret.clone());
                 continue;
             }
             let kept_files = deliverables_kept(b);
@@ -333,12 +355,20 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
                 true => b.name.as_ref().and_then(|n| children.named.get(n)).cloned(),
                 false => Some(b.run_id.clone()),
             };
+            if let Some(&(exit, feed)) = kept_ends.get(&b.secret) {
+                ended_seen.insert(b.secret.clone());
+                if feed || kept_files {
+                    ends_by_box.insert(b.secret.clone(), (b.run_id.clone(), ci_spawn::ChildEnd { exit, node: b.node.clone(), source: ci_spawn::EndSource::Kept }));
+                }
+                continue;
+            }
             if children.complete
                 && let Some(run) = &named_run
                 && let Some(end) = children.ended.get(run)
             {
                 ended_seen.insert(b.secret.clone());
                 if kept_files {
+                    keep_reported_end(&c, b, run, end);
                     ends_by_box.insert(b.secret.clone(), (run.clone(), end.clone()));
                 }
                 continue;
@@ -351,8 +381,9 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             ended_seen.insert(b.secret.clone());
             if let Some(exit) = ci_spawn::message_verdict(&m) {
                 if kept_files {
-                    let node = ci_spawn::message_node(&m);
-                    ends_by_box.insert(b.secret.clone(), (run, ci_spawn::ChildEnd { exit, node, source: ci_spawn::EndSource::Message }));
+                    let end = ci_spawn::ChildEnd { exit, node: ci_spawn::message_node(&m), source: ci_spawn::EndSource::Message };
+                    keep_reported_end(&c, b, &run, &end);
+                    ends_by_box.insert(b.secret.clone(), (run, end));
                 }
             } else if let Err(e) = crate::ci_worker::append_log(Path::new(&b.log), format!("microforge: the run_finished message wicket held for run {run} proved no job exit; its job starts again\n").as_bytes()) {
                 eprintln!("mf ci: {}: saying its run_finished message proved no verdict: {e:#}", b.log);
@@ -414,7 +445,11 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         if let Err(e) = crate::forge::InProcess::new(forge).post_result(&name, &resume_note) {
             eprintln!("mf ci: {name}@{sha}: taking over its boxes: {e:?}");
             for b in &boxes {
-                stop_unadopted_box(feed, &c, b);
+                if ends_by_box.contains_key(&b.secret) {
+                    keep.push(std::path::PathBuf::from(&b.dir));
+                } else {
+                    stop_unadopted_box(feed, &c, b);
+                }
             }
             continue;
         }
@@ -449,16 +484,12 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             let take = open.iter().any(|job| job == &b.job) && !adopted.contains_key(&b.job);
             if let Some((run, end)) = ended_box(b).filter(|_| take) {
                 let mut kept = b.clone();
-                if kept.run_id != run {
-                    kept.run_id = run.clone();
-                    if let Err(e) = crate::store::spawn_box_set_run(&c, &b.secret, &run) {
-                        eprintln!("mf ci: recording the run of box {} of run {} {}: {e:#}", b.secret, b.run, b.job);
-                    }
-                }
+                kept.run_id = run.clone();
                 let node = end.node.as_deref().unwrap_or("an unknown node");
                 let source = match end.source {
                     ci_spawn::EndSource::Children => "wicket's children report",
                     ci_spawn::EndSource::Message => "wicket's held run_finished message",
+                    ci_spawn::EndSource::Kept => "the previous server's record",
                 };
                 if let Err(e) = crate::ci_worker::append_log(
                     std::path::Path::new(&b.log),
@@ -485,6 +516,12 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         adoptions.push(BoxAdoption { repo: name, sha, resume: Resume { note: resume_note, boxes: adopted, ends, cancelled: None, spool } });
     }
     (adoptions, keep)
+}
+
+fn keep_reported_end(c: &rusqlite::Connection, b: &crate::store::SpawnBox, run: &str, end: &ci_spawn::ChildEnd) {
+    if let Err(e) = crate::store::spawn_box_end(c, &b.secret, end.exit, end.node.as_deref(), false, Some(run)) {
+        eprintln!("mf ci: keeping the exit of box {run} of run {} {}: {e:#}", b.run, b.job);
+    }
 }
 
 /// Why a run's commit is no longer wanted, using the live sweep's own branch/queue decision. A

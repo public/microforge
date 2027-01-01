@@ -155,7 +155,13 @@ With `sandbox = "spawn"` a deploy used to lose every CI job in a child box: the 
 and its in-memory state went, and the new mf queued the run again. A job's box now spawns with
 wicket's `survive_parent` (an hour's grace), and mf records it in `mf.db` (`spawn_boxes`) when
 spawn answers: wicket's run id, the feed slot's secret, repo, ref, run, job, log, timeout, start,
-box directory and the upload paths. The record goes when mf sees the box end.
+box directory and the upload paths. A proved job exit and its node stay on that exact spawn
+record until mf writes the job verdict to the CI note (mf-hg1.4). The feed's exit takes precedence
+over a matched wicket report. Output collection and immediate publishing can be replayed from the
+original uploads, which stay until the verdict is written. Publishing checks the same run,
+commit, job and version: a complete matching version is left as it is, and a partial one resumes
+with the files the package store does not already have. This is one publication, not a limit on
+upload attempts.
 
 At start, before `interrupted` marks runs and before a stopped worker's claims are dropped, the
 new mf listens on the same `[ci.spawn] feed_port` and asks wicket (`children`) which recorded runs
@@ -183,10 +189,10 @@ reading; every `run_finished` read is filed under its run id, or logged if it ha
 one for a box whose run id the record never learned is matched by its sender name; one for a run
 known to nobody stays filed. The gap: if the old mf took the message without confirming it as
 read before stopping, the new one never gets it (wicket's wk-pbo1d fixes that later); in neither
-place the box is unknown and its job is queued again. Its exit is judged through the same
-`adopted_end` path as one that ends while mf is up, one line in its log says the box ended while
-mf was away and whether the verdict came from `children` or the held `run_finished` message, and
-its record goes. Before a failed or incomplete `children` answer lets a fetched box whose run is
+place the box is unknown and its job is queued again, unless mf already recorded the exit. A
+restart uses a kept exit even if wicket no longer reports the box. The exit is judged through
+the same `adopted_end` path as one that ends while mf is up; its log says where the verdict came
+from. Before a failed or incomplete `children` answer lets a fetched box whose run is
 still unknown look running, a held end already filed under its name settles it: with a proved exit
 and all its files kept that is its verdict, and without a verdict or with files missing the box
 has ended and its job starts again, never adopted as running. A `Watch` with no run id but a name
@@ -207,9 +213,10 @@ again as any restart's was, in the spool row its gone worker had claimed, so it 
 Fetch boxes don't outlive mf (no job would come back for its result), so they are stopped. Runner
 jobs keep their own takeover (mf-7b2.27).
 
-`children` is asked three times, a few seconds apart, before a restart gives up on adoption. If it
-gives up, the runs are queued again, and never silently: each run's audit log gets a
-`ci_unadopted` event and each job box's log a line saying why.
+When there are boxes without a kept exit, `children` is asked up to three times, a few seconds
+apart. If it fails and there is no kept exit or fetched box to look up by name, the runs are
+queued again, and never silently: each run's audit log gets a `ci_unadopted` event and each job
+box's log a line saying why.
 
 ## Job boxes reserve CPU (mf-v3lw)
 

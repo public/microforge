@@ -630,7 +630,12 @@ impl Run {
     /// A job's end, judged by the job-result handler: its verdict is on the note, and the run moves
     /// forward.
     fn job_ended(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>) {
+        self.keep_job_end(i, v, jt, box_started, |_| {});
+    }
+
+    fn keep_job_end(self: &Arc<Run>, i: usize, v: JobVerdict, jt: Instant, box_started: Option<String>, cleanup: impl FnOnce(bool)) {
         let release;
+        let written;
         let passed = v.status == "pass";
         {
             let mut st = self.st.lock().unwrap();
@@ -659,12 +664,17 @@ impl Run {
             n.jobs[i].warm = facts.warm.map(str::to_string);
             n.jobs[i].test_s = facts.test_s;
             n.jobs[i].compile_s = facts.test_s.filter(|_| !unsplit).map(|t| ran_s.saturating_sub(t));
-            if let Err(e) = self.write(n) {
-                eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
-            }
+            written = match self.write(n) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
+                    false
+                }
+            };
             st.machine.ended();
             release = self.release_due(&mut st);
         }
+        cleanup(written);
         crate::waiting::job_ended(&self.job.repo, self.run, &self.plan[i].id);
         if passed {
             self.record_job_time(i);
@@ -1048,20 +1058,24 @@ impl Run {
             end = Err(ci_spawn::infra_after_retry(&why, node));
         }
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, sent.as_deref(), out.as_deref(), end));
-        // Its working directory was the old server's tempdir; its files are read now, so it can go
-        // as a finished job's does.
-        remove_adopted_dir(b);
+        #[cfg(test)]
+        if std::fs::remove_file(log.with_extension("stop-after-files")).is_ok() {
+            // Model a stopped server without letting the subsequent verdict reach disk.
+            return;
+        }
         // When its box started running, under the old server.
         let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
         let stopped_summary = || self.stopped_summary();
         let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, run_started_ms: self.started_ms, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
-        // Forget the row before writing the verdict: if mf dies between the two, the note still
-        // says running with no row, so the next restart queues the commit again (the job repeats;
-        // it is never lost, and no pass exists without the note's own verdict).
-        self.forget_box(b);
-        // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
+        // The note commits the verdict. Until it is written, the exit and upload inputs are
+        // still needed by a restarted server, even if we already collected or published them.
         drop(slot);
-        self.job_ended(i, verdict, jt, box_started);
+        self.keep_job_end(i, verdict, jt, box_started, |written| {
+            if written {
+                self.forget_box(b);
+                remove_adopted_dir(b);
+            }
+        });
     }
 
     /// Job `i`'s one retry after its adopted box reached its time limit (mf-9sp4) or ended with no
@@ -1096,15 +1110,28 @@ impl Run {
         let forge: &Forge = &self.forge;
         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run, retry: None };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
+        let replayable = matches!(&end, Ok(end) if matches!(end.ended, ci_spawn::Ended::Exited(_)));
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, publish.map(|_| kept.sent.as_path()), Some(&kept.out_tar), end));
-        // Its checkout goes once its box's files are read.
-        drop(kept);
+        #[cfg(test)]
+        if std::fs::remove_file(log.with_extension("stop-after-files")).is_ok() {
+            let _ = kept._tmp.keep();
+            return;
+        }
         let box_started = take_box_started(&job.repo, run, &pj.id);
         let stopped_summary = || self.stopped_summary();
         let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, run_started_ms: self.started_ms, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
-        self.job_ended(i, verdict, jt, box_started);
+        self.keep_job_end(i, verdict, jt, box_started, |written| {
+            if replayable && !written {
+                // Don't let the TempDir drop the input of an exit that still needs replay.
+                let _ = kept._tmp.keep();
+            } else if replayable
+                && let Err(e) = crate::store::open(&forge.root.dir).and_then(|c| crate::store::spawn_box_forget_ended_in(&c, &kept._tmp.path().join("box")))
+            {
+                eprintln!("mf ci: forgetting the box of run {run} {}: {e:#}", pj.id);
+            }
+        });
     }
 
     /// The run's verdict, once its last job is done: written, the spool row released, and everyone

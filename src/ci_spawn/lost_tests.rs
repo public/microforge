@@ -1144,7 +1144,8 @@ fn a_box_that_fetches_before_its_run_is_learned_is_recorded_and_kept_for_a_resta
     assert_eq!(row.name.as_deref(), Some(name.as_str()), "the name wicket's children can find it by");
     assert!(row.fetched, "its payload was claimed before we looked: fetched is stored as 1");
     assert!(row.started >= before && row.started <= after, "started is the spawn time ({}, not {}, seen between {before} and {after})", row.started, after + 5);
-    assert!(crate::store::spawn_boxes(&crate::store::open(root.path()).unwrap()).unwrap().is_empty(), "its end forgets the row");
+    let c = crate::store::open(root.path()).unwrap();
+    assert_eq!(crate::store::spawn_box_ends(&c).unwrap()[&secret], (0, true), "the feed's exit stays on the row until CI records the verdict");
 }
 
 #[test]

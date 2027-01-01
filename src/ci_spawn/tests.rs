@@ -240,7 +240,9 @@
                         AwaitReply::Real => {
                             std::thread::sleep(Duration::from_millis(50));
                             if d.load(Ordering::SeqCst) && !sent2.swap(true, Ordering::SeqCst) {
-                                let msg = real_end_message(&r, "mf-ci-test", end);
+                                // Filed messages are one process's: a name of this box's own, so no
+                                // other test's box is taken for it by name.
+                                let msg = real_end_message(&r, &format!("mf-ci-{r}"), end);
                                 let resp = json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": msg }] } });
                                 req.respond(tiny_http::Response::from_string(resp.to_string())).ok();
                                 continue;
@@ -254,6 +256,8 @@
                 }
                 let text = match tool {
                     "spawn" => {
+                        let mut count = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(".spawn-count")).unwrap();
+                        std::io::Write::write_all(&mut count, b"spawn\n").unwrap();
                         let cmd: Vec<String> = v["params"]["arguments"]["command"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
                         assert_eq!(&cmd[..3], ["bash", "-c", BOOT]);
                         assert_eq!(v["params"]["arguments"]["survive_parent"], json!({ "grace": "1h" }), "a job's box outlives mf's run, so its next run can adopt it (mf-vgm)");
@@ -1328,7 +1332,7 @@
             assert!(Instant::now() < deadline, "both streams are being read: {:?}", std::fs::read(&path));
             std::thread::sleep(Duration::from_millis(20));
         }
-        end_attempt(&feed, attempt, Ok(Ended::TimedOut)).unwrap();
+        end_attempt(&feed, attempt, Ok(Ended::TimedOut), false).unwrap();
         log.write_all(b"later").unwrap();
         upload.write_all(b"0123456789").unwrap();
         for s in [&mut log, &mut upload] {

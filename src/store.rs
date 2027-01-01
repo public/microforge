@@ -389,6 +389,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     // Where a box runs, and whether it is its job's one retry (mf-9sp4); NULL in an older mf's rows.
     retry_busy(|| add_column(&c, "spawn_boxes", "node", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| add_column(&c, "spawn_boxes", "retry_of", "TEXT")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spawn_boxes", "end_exit", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    retry_busy(|| add_column(&c, "spawn_boxes", "end_feed", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
     // When each token was last used, and its renewal asks (mf-hz1.6).
     retry_busy(|| crate::token_renewal::setup(&c)).with_context(|| format!("setting up {}", path.display()))?;
     import_users_toml(&c, root)?;
@@ -1356,9 +1358,20 @@ mod tests {
         };
         spawn_box_add(&c, &b).unwrap();
         assert_eq!(spawn_boxes(&c).unwrap(), vec![b.clone()]);
-        // A spawn retried for room keeps the secret and replaces the run id wicket last named.
+        // An end matched by name can give the run id. The feed wins over that report, but a
+        // duplicate post or report cannot change the first feed exit.
+        spawn_box_end(&c, &b.secret, 7, Some("first"), false, Some("run_01known")).unwrap();
+        assert_eq!(spawn_boxes(&c).unwrap()[0].run_id, "run_01known");
+        assert_eq!(spawn_box_ends(&c).unwrap()[&b.secret], (7, false));
+        spawn_box_end(&c, &b.secret, 0, Some("feed"), true, None).unwrap();
+        spawn_box_end(&c, &b.secret, 7, None, false, None).unwrap();
+        spawn_box_end(&c, &b.secret, 8, None, true, None).unwrap();
+        assert_eq!(spawn_box_ends(&c).unwrap()[&b.secret], (0, true));
+        assert_eq!(spawn_boxes(&c).unwrap()[0].node.as_deref(), Some("feed"));
+        // A spawn retried for room keeps the secret but inherits neither run id nor exit.
         spawn_box_add(&c, &SpawnBox { run_id: "run_01y".into(), started: 11, ..b.clone() }).unwrap();
         assert_eq!(spawn_boxes(&c).unwrap()[0].run_id, "run_01y");
+        assert!(spawn_box_ends(&c).unwrap().is_empty());
         // A run taken over keeps its spool row, now this worker's.
         spool_add(&c, &Job { repo: "r".into(), git_ref: "refs/heads/agent/x".into(), sha: b.sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None }).unwrap();
         let (id, _) = spool_claim(&c, "old:gone", i64::MAX).unwrap().unwrap();
@@ -2122,7 +2135,7 @@ pub fn spool_drop_claims_but(c: &Connection, alive: &[String]) -> Result<usize> 
     Ok(n)
 }
 
-/// A child box mf started and has not seen end (mf-vgm): what a restarted mf needs to adopt it.
+/// A child box mf started and whose job has not recorded its verdict (mf-vgm, mf-hg1.4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpawnBox {
     /// The job feed's secret for its slot.
@@ -2164,11 +2177,16 @@ pub struct SpawnBox {
 /// Record a spawned box, replacing what an earlier spawn of the same secret left (a no-room retry
 /// uses the same secret, and the run id it ends with is the one wicket will know).
 pub fn spawn_box_add(c: &Connection, b: &SpawnBox) -> Result<()> {
+    spawn_box_add_with_exit(c, b, None)
+}
+
+/// The box can have already posted its exit while mf was still waiting for its spawn answer.
+pub(crate) fn spawn_box_add_with_exit(c: &Connection, b: &SpawnBox, exit: Option<i32>) -> Result<()> {
     c.execute(
-        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched, node, retry_of)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box, name = excluded.name, fetched = excluded.fetched, node = excluded.node, retry_of = excluded.retry_of",
-        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box, b.name, b.fetched, b.node, b.retry_of],
+        "INSERT INTO spawn_boxes (secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched, node, retry_of, end_exit, end_feed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+         ON CONFLICT(secret) DO UPDATE SET worker = excluded.worker, run_id = excluded.run_id, repo = excluded.repo, git_ref = excluded.git_ref, sha = excluded.sha, run = excluded.run, job = excluded.job, log = excluded.log, timeout_s = excluded.timeout_s, started = excluded.started, dir = excluded.dir, tarball = excluded.tarball, result = excluded.result, out = excluded.out, job_box = excluded.job_box, name = excluded.name, fetched = excluded.fetched, node = excluded.node, retry_of = excluded.retry_of, end_exit = excluded.end_exit, end_feed = excluded.end_feed",
+        params![b.secret, b.worker, b.run_id, b.repo, b.git_ref, b.sha, b.run, b.job, b.log, b.timeout_s, b.started, b.dir, b.tarball, b.result, b.out, b.job_box, b.name, b.fetched, b.node, b.retry_of, exit, exit.map(|_| true)],
     )?;
     Ok(())
 }
@@ -2192,6 +2210,30 @@ pub fn spawn_box_set_run(c: &Connection, secret: &str, run_id: &str) -> Result<u
 pub fn spawn_box_fetched(c: &Connection, secret: &str) -> Result<()> {
     c.execute("UPDATE spawn_boxes SET fetched = 1 WHERE secret = ?1", [secret])?;
     Ok(())
+}
+
+/// Keep a proved exit on the exact attempt, not on the job (which may retry). The box's own
+/// exit post takes precedence over a verdict inferred from wicket's report.
+pub(crate) fn spawn_box_end(c: &Connection, secret: &str, exit: i32, node: Option<&str>, feed: bool, run_id: Option<&str>) -> Result<()> {
+    c.execute(
+        "UPDATE spawn_boxes SET end_exit = ?2, node = COALESCE(?3, node), end_feed = ?4, run_id = COALESCE(?5, run_id)
+         WHERE secret = ?1 AND job_box = 1 AND (end_exit IS NULL OR (end_feed = 0 AND ?4 = 1))",
+        params![secret, exit, node, feed, run_id],
+    )?;
+    Ok(())
+}
+
+/// A parked job owns a unique working directory. Once its verdict is written no generation
+/// of its attempt needs to be recovered.
+pub(crate) fn spawn_box_forget_ended_in(c: &Connection, dir: &Path) -> Result<()> {
+    c.execute("DELETE FROM spawn_boxes WHERE dir = ?1 AND end_exit IS NOT NULL", [dir.to_string_lossy().as_ref()])?;
+    Ok(())
+}
+
+pub(crate) fn spawn_box_ends(c: &Connection) -> Result<std::collections::HashMap<String, (i32, bool)>> {
+    let mut st = c.prepare("SELECT secret, end_exit, end_feed FROM spawn_boxes WHERE end_exit IS NOT NULL")?;
+    let ends = st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ends)
 }
 
 fn spawn_box_row(r: &rusqlite::Row) -> rusqlite::Result<SpawnBox> {
@@ -2221,7 +2263,7 @@ fn spawn_box_row(r: &rusqlite::Row) -> rusqlite::Result<SpawnBox> {
 
 /// Every box on record, oldest first.
 pub fn spawn_boxes(c: &Connection) -> Result<Vec<SpawnBox>> {
-    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched, node, retry_of FROM spawn_boxes ORDER BY started, secret")?;
+    let mut st = c.prepare("SELECT secret, worker, run_id, repo, git_ref, sha, run, job, log, timeout_s, started, dir, tarball, result, out, job_box, name, fetched, node, retry_of FROM spawn_boxes ORDER BY started, rowid")?;
     let v = st.query_map([], spawn_box_row)?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
 }

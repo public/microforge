@@ -1120,24 +1120,24 @@ impl BoxRecord {
     /// while marking the row fetched). So a restart finds it and adopts it by name.
     fn spawned(&self, feed: &Feed, secret: &str, run_id: &str, name: Option<&str>, started: i64) {
         self.mark_recorded(secret);
-        feed.roots.lock().unwrap().insert(secret.to_string(), self.job.root.clone());
-        let Ok(c) = crate::store::open(&self.job.root) else { return };
-        // Read its slot before writing the row too, so a box that fetched before the answer is
-        // written fetched at once and a stop right after the write can't leave 0. A fetch between
-        // the write and the check below is marked here; one after it sees `roots` and marks the
-        // row itself. Either way a fetched box stays recorded fetched, without holding the feed's
-        // slot lock through a database write (mf-hg1.3 review rounds 2 and 3).
-        let fetched_before = {
+        let db = Arc::new(BoxDb::new(self.job.root.clone()));
+        let _exit = db.exit.lock().unwrap();
+        // A box can fetch or post an exit before its spawn answer. Register its store and take
+        // that early state in the same slot turn. A later exit waits for this attempt's insert,
+        // without holding the slot map locked during SQLite I/O.
+        let (fetched_before, node, exit) = {
             let slots = feed.slots.lock().unwrap();
-            slots.iter().any(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret) && v.fetched)
+            feed.roots.lock().unwrap().insert(secret.to_string(), db.clone());
+            find(&slots, secret).map(|s| (s.fetched, s.node.clone(), s.exit)).unwrap_or_default()
         };
+        let Ok(c) = crate::store::open(&self.job.root) else { return };
         let mut b = self.row(secret, run_id, name, started, fetched_before);
-        // Kept for a restart: the node an adopted box's time limit is counted against (mf-9sp4).
-        b.node = feed.slots.lock().unwrap().iter().find(|(k, v)| same(v.current.as_deref().unwrap_or(k), secret)).and_then(|(_, v)| v.node.clone());
-        if let Err(e) = crate::store::spawn_box_add(&c, &b) {
+        b.node = node;
+        if let Err(e) = crate::store::spawn_box_add_with_exit(&c, &b, exit.filter(|_| self.job_box)) {
             eprintln!("mf ci: recording the box of run {} {}: {e:#}", b.run, b.job);
             return;
         }
+        // A fetch concurrent with the insert may have missed the row; check once more.
         if !fetched_before {
             let fetched = {
                 let slots = feed.slots.lock().unwrap();
@@ -1185,13 +1185,27 @@ impl BoxRecord {
     }
 }
 
+/// One current spawn attempt's store and the turn for writing its exit. No other box waits on
+/// this turn, and the slot map is not held while it opens or writes the database.
+struct BoxDb {
+    root: std::path::PathBuf,
+    exit: Mutex<()>,
+}
+
+impl BoxDb {
+    fn new(root: std::path::PathBuf) -> Self {
+        Self { root, exit: Mutex::new(()) }
+    }
+}
+
+type BoxStores = Mutex<HashMap<String, Arc<BoxDb>>>;
+
 /// The job feed: every job running now, by its secret (mf runs several at once).
 pub struct Feed {
     pub port: u16,
     slots: Arc<Mutex<HashMap<String, Slot>>>,
-    /// The store root for each recorded box secret, so a payload claim marks its row fetched under
-    /// the same slot lock (mf-hg1.3 review).
-    roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>>,
+    /// A store per recorded box secret, for writing its payload claim and exit to that row.
+    roots: Arc<BoxStores>,
     /// Root for the separately authenticated, read-only reviewer feed, when installed.
     reviewer_root: Arc<Mutex<Option<crate::config::Root>>>,
     /// Whether wicket lets this box's children connect to the feed's port yet.
@@ -1212,7 +1226,7 @@ impl Feed {
     /// A feed whose upload caps are small, for tests only: no setting or branch can change them.
     fn start_with_caps(port: u16, result_max: u64, out_max: u64) -> Result<Feed> {
         let slots: Arc<Mutex<HashMap<String, Slot>>> = Arc::new(Mutex::new(HashMap::new()));
-        let roots: Arc<Mutex<HashMap<String, std::path::PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let roots: Arc<BoxStores> = Default::default();
         let reviewer_root = Arc::new(Mutex::new(None));
         let (s, r, reviewer) = (slots.clone(), roots.clone(), reviewer_root.clone());
         // A job's log can go quiet for a long while (a long build): its stream may stall that
@@ -1753,7 +1767,7 @@ fn http_backend(dir: &std::path::Path, repo: &str, rest: &str, query: &str, conf
     respond_best_effort(req, crate::http::Response::new(code, headers, Box::new(out), None));
 }
 
-fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std::path::PathBuf>>, reviewer_root: &Mutex<Option<crate::config::Root>>, result_max: u64, out_max: u64, mut req: crate::http::Request) {
+fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &BoxStores, reviewer_root: &Mutex<Option<crate::config::Root>>, result_max: u64, out_max: u64, mut req: crate::http::Request) {
     let url = req.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -1821,11 +1835,11 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
         return;
     };
     if claimed {
-        if let Some(root) = mark_fetched
-            && let Ok(c) = crate::store::open(&root)
+        if let Some(db) = mark_fetched
+            && let Ok(c) = crate::store::open(&db.root)
             && let Err(e) = crate::store::spawn_box_fetched(&c, &secret)
         {
-            eprintln!("mf ci: marking box {secret} fetched in {}: {e:#}", root.display());
+            eprintln!("mf ci: marking box {secret} fetched in {}: {e:#}", db.root.display());
         }
         feed_event();
         #[cfg(test)]
@@ -1966,19 +1980,53 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
                     None
                 }
             };
-            let mut g = slots.lock().unwrap();
-            let key = find_key(&g, &secret);
-            if let Some(s) = key.and_then(|k| g.get_mut(&k)) {
-                s.exit = s.exit.or(code);
+            match keep_feed_exit(slots, roots, &secret, code) {
+                Ok(true) => {
+                    feed_event();
+                    respond_best_effort(req, crate::http::Response::from_string("ok\n"));
+                }
+                Ok(false) => respond_best_effort(req, not_found()),
+                Err(e) => {
+                    eprintln!("mf ci: keeping a box's posted exit: {e:#}");
+                    respond_best_effort(req, crate::http::Response::from_string("exit not kept\n").with_status_code(503));
+                }
             }
-            drop(g);
-            feed_event();
-            respond_best_effort(req, crate::http::Response::from_string("ok\n"));
         }
         _ => {
             respond_best_effort(req, not_found());
         }
     }
+}
+
+/// Accept the first exit from the current slot generation. Store it before waking the watcher
+/// or acknowledging the post, except while the spawn answer (and therefore its row) is pending.
+fn keep_feed_exit(slots: &Mutex<HashMap<String, Slot>>, roots: &BoxStores, secret: &str, code: Option<i32>) -> Result<bool> {
+    let db = {
+        let mut g = slots.lock().unwrap();
+        let Some(slot) = find_key(&g, secret).and_then(|k| g.get_mut(&k)) else { return Ok(false) };
+        if let Some(db) = roots.lock().unwrap().get(secret).cloned() {
+            db
+        } else {
+            // The spawn recorder takes this slot's exit when it inserts the attempt.
+            slot.exit = slot.exit.or(code);
+            return Ok(true);
+        }
+    };
+    let Some(exit) = code else { return Ok(true) };
+    let _exit = db.exit.lock().unwrap();
+    let node = {
+        let g = slots.lock().unwrap();
+        let Some(slot) = find(&g, secret) else { return Ok(false) };
+        if slot.exit.is_some() {
+            return Ok(true);
+        }
+        slot.node.clone()
+    };
+    crate::store::spawn_box_end(&crate::store::open(&db.root)?, secret, exit, node.as_deref(), true, None)?;
+    let mut g = slots.lock().unwrap();
+    let Some(slot) = find_key(&g, secret).and_then(|k| g.get_mut(&k)) else { return Ok(false) };
+    slot.exit = Some(exit);
+    Ok(true)
 }
 
 /// One tools/call on the gateway: the text of its answer, or an error with it.
@@ -2679,7 +2727,7 @@ pub(crate) fn run_bounded(r: &SpawnRunner, feed: &Feed, child: &Child, boxdir: &
     let stop = if child.job_box || child.zone.is_some() { run_stop() } else { None };
     let a = begin_attempt(feed, child, boxdir, log, timeout, result, mf_out, BOX_JOB.with(|c| c.borrow().clone()), stop)?;
     let ended = run_child(r, feed, child, &a.secret, &a.log, timeout, room_wait, a.record.as_ref());
-    end_attempt(feed, a, ended)
+    end_attempt(feed, a, ended, false)
 }
 
 /// One box's attempt, ready to wait for room: its payload packed, its slot in the feed, and what a
@@ -2719,6 +2767,13 @@ impl Feed {
     /// Removes a job's box's slot: what its box still streams or starts to upload is dropped.
     fn close_slot(&self, secret: &str) {
         let Some(slot) = self.slots.lock().unwrap().remove(secret) else { return };
+        {
+            let mut roots = self.roots.lock().unwrap();
+            roots.remove(secret);
+            if let Some(current) = &slot.current {
+                roots.remove(current);
+            }
+        }
         for u in [slot.result, slot.out].into_iter().flatten() {
             u.state.lock().unwrap().closed = true;
         }
@@ -2727,16 +2782,24 @@ impl Feed {
     }
 }
 
-/// The attempt is over: its slot and payload go, and its end is said with the node it ran on.
-fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>) -> Result<BoxEnd> {
+/// The attempt is over: its slot goes, and its end is said with the node it ran on. A parked
+/// job's proved exit stays recorded until CI writes its note.
+fn end_attempt(feed: &Feed, a: Attempt, ended: Result<Ended>, parked: bool) -> Result<BoxEnd> {
     if let Some(rec) = &a.record {
-        rec.ended(&a.secret);
-        // A box asked again after a lost spawn was recorded under its own secret (mf-hg1.3).
         let (current, _) = feed.current_box(&a.secret);
-        if current != a.secret {
-            rec.ended(&current);
+        if parked && rec.job_box && matches!(ended, Ok(Ended::Exited(_))) {
+            // Other generations are not this exit's attempt.
+            let secrets = std::mem::take(&mut *rec.recorded.lock().unwrap());
+            for secret in secrets.into_iter().filter(|s| s != &current) {
+                rec.ended(&secret);
+            }
+        } else {
+            rec.ended(&a.secret);
+            if current != a.secret {
+                rec.ended(&current);
+            }
+            rec.ended_recorded();
         }
-        rec.ended_recorded();
     }
     let (node, state, fetched) = (feed.node(&a.secret), feed.warm(&a.secret), feed.fetched(&a.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
@@ -4150,7 +4213,7 @@ impl Parked {
     /// The attempt is over: the job ends with it, or runs once more on another node: one retry in
     /// all, for an infrastructure end (mf-30k) or a time limit reached (mf-9sp4).
     fn finish(mut self, att: Attempt, ended: Result<Ended>, slot: Option<JobThread>) {
-        let end = match end_attempt(self.feed, att, ended) {
+        let end = match end_attempt(self.feed, att, ended, true) {
             Ok(end) => end,
             Err(e) => return self.end(Err(e), slot),
         };
@@ -4434,7 +4497,6 @@ impl Watched for Running {
 struct Adopted {
     feed: &'static Feed,
     b: crate::store::SpawnBox,
-    root: std::path::PathBuf,
     watch: Watch,
     done: Option<BoxDone>,
 }
@@ -4458,7 +4520,7 @@ impl Watched for Adopted {
             Try::Ended(e) => e,
             Try::NoRoom(why) | Try::Capped(_, why) | Try::Lost(_, why) => Ended::Box(why),
         };
-        let end = forget_adopted(self.feed, &self.b, &self.root, Ok(ended));
+        let end = forget_adopted(self.feed, &self.b, Ok(ended));
         if let Some(done) = self.done.take() {
             done(end, Some(slot));
         }
@@ -5354,6 +5416,19 @@ fn forget_step_row(w: &Watch) {
     }
 }
 
+fn keep_watched_end(w: &Watch, feed: &Feed, exit: i32) -> bool {
+    let Some(rec) = w.record.as_ref().filter(|r| r.job_box && feed.fetched(&w.secret)) else { return false };
+    let node = feed.node(&w.secret);
+    let b = rec.row(&w.box_secret, w.run.as_deref().unwrap_or_default(), w.name.as_deref(), w.spawned_unix, true);
+    if !crate::ci_workers::deliverables_kept(&b) {
+        return false;
+    }
+    if let Err(e) = crate::store::open(&rec.job.root).and_then(|c| crate::store::spawn_box_end(&c, &b.secret, exit, node.as_deref(), false, None)) {
+        eprintln!("mf ci: keeping the exit of run {} {}: {e:#}", rec.job.run, rec.job.job);
+    }
+    true
+}
+
 fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) -> Option<Try> {
     let fetched = feed.fetched(&w.secret);
     // Its box has its job: it runs from here (waiting for room ends), as the queue page shows.
@@ -5397,8 +5472,13 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         {
             panic!("test: the server stops after its box posted its exit");
         }
-        forget_step_row(w);
         return Some(Try::Ended(Ended::Exited(c)));
+    }
+    // Don't take wicket's fallback (or retry) while the feed is committing an exit for this
+    // attempt. Another box's SQLite write must not hold up this watch.
+    let db = feed.roots.lock().unwrap().get(&w.box_secret).cloned();
+    if db.is_some_and(|db| matches!(db.exit.try_lock(), Err(std::sync::TryLockError::WouldBlock))) {
+        return None;
     }
     if fetched || w.run.is_some() {
         w.unpend();
@@ -5426,6 +5506,9 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
                 w.learned_run(run);
             }
             feed.note_node(&w.secret, node_of_end(&m));
+            if let Some(exit) = message_verdict(&m) {
+                keep_watched_end(w, feed, exit);
+            }
             w.ended_at = Some((now, m));
         }
     }
@@ -5464,6 +5547,15 @@ fn step(w: &mut Watch, feed: &Feed, now: Instant, on_started: &mut dyn FnMut()) 
         }
         // Its status may still be on its way after the box's end is known.
         if now.saturating_duration_since(*at) > STATUS_AFTER_END {
+            // After the feed's last chance to report, use wicket's matched end if it proved
+            // the job's own exit and all its uploads are here.
+            if let Some(exit) = message_verdict(why)
+                && keep_watched_end(w, feed, exit)
+            {
+                let mut log = w.log.lock().unwrap();
+                append_log_best_effort(&mut log, &format!("microforge: its box's exit never reached mf: exit {exit}, from wicket's run_finished message\n"));
+                return Some(Try::Ended(Ended::Exited(exit)));
+            }
             // Ended before it had its job (mf-pxkb): none of the job ran.
             forget_step_row(w);
             return Some(Try::Ended(Ended::Box(if fetched { why.clone() } else { unfetched_end(why) })));
@@ -6238,6 +6330,7 @@ fn ask_for_box(r: &SpawnRunner, feed: &Feed, child: &mut Child, secret: &str, lo
 pub(crate) enum EndSource {
     Children,
     Message,
+    Kept,
 }
 
 #[derive(Debug, Clone)]
@@ -6524,12 +6617,12 @@ fn parse_children(said: &str) -> HashMap<String, bool> {
 /// Adopts a box a restarted mf found still running (mf-vgm): re-creates its slot in the feed with
 /// the secret it already knows, and hands the box to its gateway's ticker, which watches it as it
 /// watches a box this process started (mf-8o9.3.3): no thread waits for it. `done` gets its end
-/// once its record is forgotten. `stop`: its run's stop flag, as a box this process started has
+/// once its feed slot is closed. `stop`: its run's stop flag, as a box this process started has
 /// (mf-mwwx): set, the box's `alive` is answered 410 and it stops, so cancelling its run stops it.
 pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::store::SpawnBox, root: &Path, attempt: Option<u32>, stop: Option<Arc<std::sync::atomic::AtomicBool>>, done: BoxDone) {
     let log = match adopt_slot(feed, b, root, stop) {
         Ok(log) => log,
-        Err(e) => return done(forget_adopted(feed, b, root, Err(e)), None),
+        Err(e) => return done(forget_adopted(feed, b, Err(e)), None),
     };
     let timeout = Duration::from_secs(b.timeout_s.max(0) as u64);
     let limit = timeout + grace(&r.gateway);
@@ -6574,7 +6667,7 @@ pub(crate) fn adopt_parked(r: &SpawnRunner, feed: &'static Feed, b: &crate::stor
     if b.job_box && b.fetched && b.started > 0 {
         crate::waiting::job_box(&b.repo, b.run.max(0) as u64, &b.job, feed.node(&b.secret), b.started + b.timeout_s.max(0));
     }
-    ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), root: root.to_path_buf(), watch, done: Some(done) }));
+    ticker_for(&r.gateway).watch(Box::new(Adopted { feed, b: b.clone(), watch, done: Some(done) }));
 }
 
 /// When an adopted box's time is up (mf-0uzg): `limit` (its timeout and grace) from its recorded
@@ -6600,6 +6693,7 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
     // Its log may have been partly streamed before the restart: it is asked what mf has, and
     // starts from zero here so a broken stream sends the whole job log again rather than losing
     // its tail. A little duplication is better than a log with a hole in it.
+    feed.roots.lock().unwrap().insert(b.secret.clone(), Arc::new(BoxDb::new(root.to_path_buf())));
     feed.slots.lock().unwrap().insert(b.secret.clone(), Slot { generation: 0, current: None, name_id: name_id(),
         payload: Arc::new(payload),
         log: Arc::clone(&log),
@@ -6630,16 +6724,12 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
     Ok(log)
 }
 
-/// An adopted box is over: its slot and record go, and its end is said with the node it ran on.
-fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, ended: Result<Ended>) -> Result<BoxEnd> {
+/// An adopted box is over: its slot goes and its end is said with the node it ran on. CI forgets
+/// its record when the verdict is kept or the job is retried.
+fn forget_adopted(feed: &Feed, b: &crate::store::SpawnBox, ended: Result<Ended>) -> Result<BoxEnd> {
     let (node, state) = (feed.node(&b.secret), feed.warm(&b.secret));
     let (warm, publishing, start) = (state.verdict(), state.publishing.clone(), state.start_copy());
     feed.close_slot(&b.secret);
-    if let Ok(c) = crate::store::open(root)
-        && let Err(e) = crate::store::spawn_box_remove(&c, &b.secret)
-    {
-        eprintln!("mf ci: forgetting adopted box {}: {e:#}", b.run_id);
-    }
     // It fetched its payload under the old server.
     ended.map(|ended| BoxEnd { ended, fetched: true, node, warm, publishing, start })
 }

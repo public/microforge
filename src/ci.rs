@@ -4140,7 +4140,7 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
             log_out(log_path, Ok(OutKept::Dropped(format!("more than {} MiB", OUT_MAX_BYTES >> 20))));
         } else if out_tar.exists() {
             let scratch = out_tar.with_extension("unpacked");
-            log_out(log_path, unpack_out(out_tar, &scratch, &out_dir(log_path)));
+            log_out(log_path, reset_unpack(&scratch).and_then(|()| unpack_out(out_tar, &scratch, &out_dir(log_path))));
         } else if matches!(end.ended, ci_spawn::Ended::Exited(c) if c != 97) {
             // Its job ran to its end, after which the box always sends one (mf-c2uj). Not after 97:
             // the box's own setup failed (its bootstrap, its binds), and none of the job ran.
@@ -4151,6 +4151,7 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
         ci_spawn::Ended::Exited(0) if publish.is_some() => {
             let sent = sent.context("publishing job's files: its box sent none")?;
             let files = sent.with_extension("unpacked");
+            reset_unpack(&files)?;
             std::fs::create_dir_all(&files)?;
             unpack_publish_tar(sent, &files)?;
             publish_or_hold(ctx, job, publish.unwrap(), &files, log_path)?;
@@ -4164,6 +4165,15 @@ fn spawn_box_result(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, _timeout: D
         }
         ci_spawn::Ended::TimedOut => Outcome::TimedOut,
     })
+}
+
+/// Replay from the immutable upload, not any partial extraction the old server left.
+fn reset_unpack(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("clearing upload scratch {}", dir.display())),
+    }
 }
 
 /// What a job whose box waits for its turn with no thread (mf-8o9.3.2) does with the box's end:
@@ -9104,10 +9114,9 @@ exit 55
 
     #[test]
     fn a_box_that_ended_before_the_restart_with_its_exit_reported_gives_the_job_its_verdict() {
-        // mf-hg1.1 case B: the old mf was up when its box posted exit 0, and stopped before it
-        // saved the verdict. wicket's children still reports the ended box and its exit, so the
-        // restarted mf passes run 42 without starting another box or repeating the suite.
-        let (f, holder, _children, record, sha, _feed) = ended_box_case_when("echo ended-before-the-restart\nexit 0\n", ci_spawn::RestartEnd::Succeeded, "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n", true);
+        // The old mf accepted the feed's exit 0, then stopped before writing the note. The feed
+        // remains authoritative on restart, even if wicket's report would say exit 7.
+        let (f, holder, children, record, sha, _feed) = ended_box_case_when("echo ended-before-the-restart\nexit 0\n", ci_spawn::RestartEnd::Failed(7), "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n", true);
         let forge = Arc::new(Forge::new(f.forge.root.clone()));
         recover(&forge, chrono::Utc::now());
         let note = wait_for_ended_note(&f, &sha);
@@ -9115,9 +9124,8 @@ exit 55
         assert_eq!(note.jobs[0].summary.as_deref(), Some("exit 0"), "{note:?}");
         let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
         assert!(log.contains("ended-before-the-restart"), "{log}");
-        assert!(log.contains("ended while mf was away") && log.contains(&record.run_id) && log.contains("exit 0") && log.contains("wicket's children report"), "{log}");
-        assert_eq!(log.matches("ended while mf was away").count(), 1, "children and held message give one verdict line: {log}");
-        assert!(!log.contains("run_finished message"), "the children report is the source when both name the end: {log}");
+        assert!(log.contains(&record.run_id) && log.contains("exit 0") && log.contains("the previous server's record"), "{log}");
+        assert_eq!(std::fs::read_to_string(children.path().join(".spawn-count")).unwrap(), "spawn\n");
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "the ended box's record goes");
         assert_eq!(crate::store::spool_waiting(&c).unwrap().len(), 0, "the run's spool row goes, not queued again");
@@ -9138,6 +9146,118 @@ exit 55
         let c = crate::store::open(&f.forge.root.dir).unwrap();
         assert!(crate::store::spawn_boxes(&c).unwrap().is_empty() && crate::store::spool_waiting(&c).unwrap().is_empty());
         drop(holder);
+    }
+
+    #[test]
+    fn a_restart_after_consuming_the_box_end_can_finish_the_same_job() {
+        let (f, holder, children, b, sha, _feed) = ended_box_message_case(
+            "exit 0\n", ci_spawn::RestartEnd::Succeeded,
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'false'\n", ci_spawn::AwaitReply::Real,
+        );
+        let out = end_test_upload(&f, holder.path(), &b);
+        // The first server consumed the one-shot message, but has not touched the files.
+        let (first, _) = adopt_boxes(&f.forge, &[]);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].resume.ends.contains_key("ci/test"));
+        assert!(out.is_file());
+        drop(first);
+        assert_kept_box_end(&f, &sha, &b.log);
+        assert_eq!(std::fs::read_to_string(children.path().join(".spawn-count")).unwrap(), "spawn\n");
+    }
+
+    #[test]
+    fn a_restart_after_keeping_the_box_files_can_finish_the_same_job() {
+        let (f, holder, children, b, sha, _feed) = ended_box_case(
+            "exit 0\n", ci_spawn::RestartEnd::Succeeded,
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'false'\n",
+        );
+        let upload = end_test_upload(&f, holder.path(), &b);
+        let (mut first, _) = adopt_boxes(&f.forge, &[]);
+        assert_eq!(first.len(), 1);
+        let a = first.pop().unwrap();
+        let stop = Path::new(&b.log).with_extension("stop-after-files");
+        std::fs::write(&stop, "").unwrap();
+        let job = Job { repo: a.repo, git_ref: a.resume.note.git_ref.clone(), sha: sha.clone(), pushed_by: "mf".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        let run = plan_run(&f.forge, &job, a.resume.spool, Some(a.resume), Box::new(|| {})).unwrap().unwrap();
+        run.start();
+        wait_for("the server to stop after keeping the job's files", || (!stop.exists()).then_some(()));
+        assert_eq!(std::fs::read_to_string(out_dir(Path::new(&b.log)).join("result.txt")).unwrap(), "kept\n");
+        assert_eq!(f.forge.ci_note(&f.bare, &sha).unwrap().unwrap().jobs[0].status, "running");
+        drop(run);
+        // Reconstruct from the upload, even if the previous extraction left scratch behind.
+        std::fs::write(upload.with_extension("unpacked").join("incomplete"), "").unwrap();
+        assert_kept_box_end(&f, &sha, &b.log);
+        assert_eq!(std::fs::read_to_string(children.path().join(".spawn-count")).unwrap(), "spawn\n");
+    }
+
+    #[test]
+    fn a_restart_after_immediate_publication_does_not_upload_again() {
+        let f = crate::testfx::fx();
+        let feed = ci_spawn::Feed::shared(0).unwrap();
+        let (gateway, asks) = ci_spawn::box_gateway(feed, f.d.path().join("boxes-publish"), [whole_box("local"), whole_box("local")]);
+        std::fs::write(&f.forge.root.config, format!(
+            "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gateway}\"\nfeed_port = {}\nstart_timeout_s = 60\n", feed.port,
+        )).unwrap();
+        // The unsigned package publishes immediately because the next job needs this one.
+        let workflow = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: echo published-by-original-box > file.txt\n    publish:\n      package: p\n      version: ${MF_SHA}\n      files: [file.txt]\n  next:\n    needs: [test]\n    runs-on: default\n    steps:\n      - run: 'true'\n";
+        let base = f.commit_file("main", None, ".mf/workflows/ci.yml", workflow);
+        let sha = f.commit_file("main", None, "change.txt", "trigger\n");
+        git::update_ref(&f.bare, &crate::ci_publish::base_ref(&sha), &base, git::ZERO, "test").unwrap();
+        let job = Job { repo: "r".into(), git_ref: MAIN.into(), sha: sha.clone(), pushed_by: "mf".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        let run = plan_run(&f.forge, &job, None, None, Box::new(|| {})).unwrap().unwrap();
+        let number = run.run;
+        let log = log_file(&run.logs, number, Some("ci/test"));
+        let stop = log.with_extension("stop-after-files");
+        std::fs::write(&stop, "").unwrap();
+        run.start();
+        wait_for("the server to stop after publishing the job's files", || (!stop.exists()).then_some(()));
+        let package = f.forge.package_version("r", "p", &sha).unwrap();
+        assert!(!package.unfinished);
+        assert_eq!(package.run, Some(number));
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!(note.jobs.iter().find(|j| j.job == "ci/test").unwrap().status, "running");
+        assert_eq!(asks.lock().unwrap().len(), 1);
+        let mut record = wait_for_record(&f.forge.root.dir, &sha);
+        update_old_box(&f.forge.root.dir, &mut record, "old:gone", None);
+        drop(run);
+
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let (mut adopted, _) = adopt_boxes(&forge, &[]);
+        assert_eq!(adopted.len(), 1);
+        let a = adopted.pop().unwrap();
+        assert!(a.resume.ends.contains_key("ci/test"));
+        resume_run(&forge, &a.repo, &sha, a.resume).unwrap();
+        let note = wait_for_ended_note(&f, &sha);
+        assert_eq!((note.run, note.status.as_str()), (number, "pass"), "{note:?}");
+        assert_eq!(asks.lock().unwrap().len(), 2, "only the dependent job gets another box");
+        let package = f.forge.package_version("r", "p", &sha).unwrap();
+        assert_eq!(package.files.len(), 1);
+        assert_eq!(package.run, Some(number));
+        let log = std::fs::read_to_string(log).unwrap();
+        assert_eq!(log.matches(&format!("published p {sha}: file.txt")).count(), 1, "{log}");
+        assert!(crate::store::spawn_boxes(&crate::store::open(&f.forge.root.dir).unwrap()).unwrap().is_empty());
+    }
+
+    // The fixture runs a script directly, without the BOOT job script's $MF_OUT step.
+    fn end_test_upload(f: &crate::testfx::Fx, dir: &Path, b: &crate::store::SpawnBox) -> PathBuf {
+        let out = dir.join("out.tar");
+        std::fs::write(dir.join("result.txt"), "kept\n").unwrap();
+        assert!(Command::new("tar").arg("-cf").arg(&out).arg("-C").arg(dir).arg("result.txt").status().unwrap().success());
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(c.execute("UPDATE spawn_boxes SET out = ?1 WHERE secret = ?2", rusqlite::params![out.to_str(), b.secret]).unwrap(), 1);
+        out
+    }
+
+    fn assert_kept_box_end(f: &crate::testfx::Fx, sha: &str, log: &str) {
+        let forge = Arc::new(Forge::new(f.forge.root.clone()));
+        let (mut second, _) = adopt_boxes(&forge, &[]);
+        assert_eq!(second.len(), 1, "restart must adopt the completed job, not queue another box");
+        let a = second.pop().unwrap();
+        assert!(a.resume.ends.contains_key("ci/test"));
+        resume_run(&forge, &a.repo, sha, a.resume).unwrap();
+        let note = wait_for_ended_note(f, sha);
+        assert_eq!((note.run, note.status.as_str(), note.jobs[0].summary.as_deref()), (42, "pass", Some("exit 0")), "{note:?}");
+        assert_eq!(std::fs::read_to_string(out_dir(Path::new(log)).join("result.txt")).unwrap(), "kept\n");
     }
 
     #[test]
@@ -9337,7 +9457,8 @@ exit 55
     fn a_box_without_its_recorded_run_id_is_judged_from_the_sender_name() {
         let (f, holder, _children, record, sha, _feed) = ended_box_message_case("echo named-message-verdict\nexit 0\n", ci_spawn::RestartEnd::Succeeded, "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n", ci_spawn::AwaitReply::Real);
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        c.execute("UPDATE spawn_boxes SET run_id = '', name = ?1 WHERE secret = ?2", rusqlite::params!["mf-ci-test", record.secret]).unwrap();
+        assert!(!record.run_id.is_empty());
+        c.execute("UPDATE spawn_boxes SET run_id = '', name = ?1 WHERE secret = ?2", rusqlite::params![format!("mf-ci-{}", record.run_id), record.secret]).unwrap();
         drop(c);
         let forge = Arc::new(Forge::new(f.forge.root.clone()));
         recover(&forge, chrono::Utc::now());
@@ -9445,6 +9566,9 @@ exit 55
         let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", workflow);
         if crash_at_exit {
             ci_spawn::crash_next_exit(&sha);
+        } else {
+            // The test's old runner stopped, but the in-process HTTP fixture is still up.
+            std::fs::write(children.path().join(".lose-exit"), "").unwrap();
         }
         let (holder, old) = old_box_with(&f, feed, &gw, &sha, 42, children.path(), script, !crash_at_exit);
         assert!(old.join().is_err(), "the old worker stopped after its box's spawn or exit");
@@ -9473,6 +9597,8 @@ exit 55
         )
         .unwrap();
         let sha = f.commit_file("agent/mf-vgm", Some("main"), ".mf/workflows/ci.yml", workflow);
+        // The test's old runner stopped, but the in-process HTTP fixture is still up.
+        std::fs::write(children.path().join(".lose-exit"), "").unwrap();
         let (holder, old) = old_box_with(&f, feed, &gw, &sha, 42, children.path(), script, true);
         assert!(old.join().is_err(), "the old worker stopped after its box's spawn");
         let mut record = wait_for_record(&f.forge.root.dir, &sha);
@@ -9524,7 +9650,8 @@ exit 55
                         std::fs::create_dir_all(&dir).unwrap();
                         args[4] = dir.display().to_string();
                         sp.lock().unwrap().push(r.clone());
-                        let mut child = Command::new("bash").arg("-c").arg(ci_spawn::BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let boot = if std::fs::remove_file(base.join(".lose-exit")).is_ok() { boot_without_exit() } else { ci_spawn::BOOT.into() };
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
                         let d = d.clone();
                         std::thread::spawn(move || {
                             child.wait().unwrap();
@@ -9573,6 +9700,7 @@ exit 55
         )
         .unwrap();
         let sha = f.commit_file("agent/mf-hg1.1-held-end", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        std::fs::write(children.path().join(".lose-exit"), "").unwrap();
         let (holder, old) = old_box_with(&f, feed, &gw.url, &sha, 42, children.path(), &script, true);
         assert!(old.join().is_err(), "the old worker stopped after spawning its box");
         let mut record = wait_for_record(&f.forge.root.dir, &sha);
@@ -10203,6 +10331,7 @@ exit 55
         )
         .unwrap();
         let sha = f.commit_file("agent/mf-vgm-ended", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+        std::fs::write(children.path().join(".lose-exit"), "").unwrap();
         let (holder, old) = old_box(&f, feed, &gw, &sha, 43, children.path(), "echo ended-before-the-restart\nexit 0\n");
         assert!(old.join().is_err(), "the old worker stopped after spawning its box");
         let mut record = wait_for_record(&f.forge.root.dir, &sha);
@@ -10372,6 +10501,12 @@ exit 55
         (format!("http://127.0.0.1:{port}/mcp"), spawns)
     }
 
+    fn boot_without_exit() -> String {
+        let boot = ci_spawn::BOOT.replace("curl -sSf --max-time 5 --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+        assert_ne!(boot, ci_spawn::BOOT);
+        boot
+    }
+
     /// A restart gateway for a run with more than one box, whose ended children report today's
     /// wicket shape (exit as a JSON string, state succeeded) and whose await_message reports each
     /// ended box once: the two ways wicket says a box ended. Returns spawns as (run, name) and how
@@ -10410,7 +10545,9 @@ exit 55
                         args[4] = dir.display().to_string();
                         let idx = i;
                         i += 1;
-                        let mut child = Command::new("bash").arg("-c").arg(ci_spawn::BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        // The first box ends while mf is down; only wicket reports that exit.
+                        let boot = if idx == 0 { boot_without_exit() } else { ci_spawn::BOOT.into() };
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
                         let dn = dn.clone();
                         std::thread::spawn(move || {
                             child.wait().unwrap();
@@ -10962,7 +11099,7 @@ exit 55
             retry_of: None,
         };
         let c = crate::store::open(&f.forge.root.dir).unwrap();
-        crate::store::spawn_box_add(&c, &mk("old", "run_old_ended", "mf-ci-old", 1)).unwrap();
+        crate::store::spawn_box_add_with_exit(&c, &mk("old", "run_old_ended", "mf-ci-old", 1), Some(0)).unwrap();
         crate::store::spawn_box_add(&c, &mk("new", "run_new_up", "mf-ci-new", 2)).unwrap();
         drop(c);
         let (adoptions, _) = adopt_boxes(&f.forge, &[]);
