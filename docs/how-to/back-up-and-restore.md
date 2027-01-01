@@ -9,7 +9,11 @@ There are two ways to back up an mf server:
 - **A host runs `deploy/backup.sh` on a timer** and can copy each tarball elsewhere with rsync
   ([Back up on a host](#back-up-on-a-host), [Restore a host backup](#restore-a-host-backup)).
 
-The commands below run on the server's machine.
+The commands below run on the server's machine. Every command here that takes `--root <data root>`
+(or reads `MF_ROOT`) opens that data root directly: run it inside mf's box, on a restored root nobody
+serves, or with mf stopped. Given the data root of a live mf serve from outside its box it refuses,
+because opening `mf.db` there can crash mf with
+[SIGBUS](../incidents/2026-12-23-host-reader-sigbus.md).
 
 ## What a backup holds
 
@@ -93,6 +97,8 @@ mf backup list --root "$HOME/.microforge"      # the tarballs in the store
 mf backup status --root "$HOME/.microforge"    # the schedule, the last upload and the last scrub
 ```
 
+These three open the data root directly, so run them inside mf's box (or with mf stopped).
+
 Without `--root` (and `MF_ROOT`), `mf backup status` asks the server (`GET /api/backup/status`), so
 you can see from your own machine whether the last backup worked. It says when one last succeeded and
 when the next is due, whether one is running or the last one failed or was cut off, and whether mf has
@@ -111,9 +117,8 @@ make a token with it, and an agent that signs in with an OIDC token needs its id
 first (`mf identity add watcher wicket spiffe://…/a/watcher`). What already has the name keeps it, so
 look before you add it: `mf identity list watcher` and `env -u MF_ROOT mf token list`. Both ask the
 server; the second shows only your own person's tokens, so have each person with tokens look, or
-[list everyone's from a copy of `mf.db`](keep-a-read-only-copy.md#register-one). Don't point
-`mf token list --root` at the data root of a running mf from outside its box: opening `mf.db` there
-can crash it.
+[list everyone's from a copy of `mf.db`](keep-a-read-only-copy.md#register-one). `mf token list
+--root` refuses the data root of a live mf from outside its box: opening `mf.db` there can crash it.
 
 ### Full and daily backups, and what is kept
 
@@ -164,6 +169,8 @@ Once a week `mf serve` runs `mf backup scrub`, which you can also run by hand:
 ```sh
 mf backup scrub --root "$HOME/.microforge"
 ```
+
+Run it inside mf's box (or with mf stopped), like the other direct `--root` commands above.
 
 It picks the newest tarball that has a signed manifest, re-checks the manifest's signature, every
 file it lists (its tarball, every package file in the store, every CI log object and the restore

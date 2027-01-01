@@ -5089,6 +5089,94 @@ fn hold_write_lock(root: &Path) -> rusqlite::Connection {
 }
 
 #[test]
+fn every_command_that_opens_a_data_root_refuses_a_root_served_from_elsewhere() {
+    // mf-b3xx: opening mf.db while mf serve runs in another box or machine can crash it with
+    // SIGBUS (docs/incidents/2026-12-23-host-reader-sigbus.md). Every command that opens a data
+    // root directly (--root or MF_ROOT), except serve itself (which takes serve.lock before
+    // opening mf.db), reads serve.lock first and refuses a live holder elsewhere.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    token(&root, "alex", "owner"); // a fresh root nobody serves: allowed
+    let link = root.join("serve.lock");
+    let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    let host = host.trim();
+    let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+
+    let root_s = root.to_string_lossy().into_owned();
+    let out_s = tmp.path().join("out").to_string_lossy().into_owned();
+    let from_s = tmp.path().join("snapshot.git").to_string_lossy().into_owned();
+    let refs_s = tmp.path().join("demo.refs").to_string_lossy().into_owned();
+    let copy_s = tmp.path().join("copy.db").to_string_lossy().into_owned();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["backup", "now", "--root", &root_s],
+        vec!["backup", "list", "--root", &root_s],
+        vec!["backup", "scrub", "--root", &root_s],
+        vec!["backup", "status", "--root", &root_s],
+        vec!["backup", "fetch", "--root", &root_s, "--into", &out_s],
+        vec!["mirror", "push", "--root", &root_s],
+        vec!["mirror", "status", "--root", &root_s],
+        vec!["lfs", "gc", "--root", &root_s],
+        vec!["lfs", "gc-check", "--root", &root_s],
+        vec!["lfs", "status", "--root", &root_s],
+        vec!["lfs", "download", "pl", "0123456789abcdef", "--out", &out_s, "--root", &root_s],
+        vec!["orphans", "--root", &root_s],
+        vec!["archive", "--root", &root_s],
+        vec!["db", "snapshot", &copy_s, "--root", &root_s],
+        vec!["token", "add", "--root", &root_s, "--user", "alex", "--role", "agent", "--agent", "t"],
+        vec!["token", "list", "--root", &root_s],
+        vec!["token", "revoke", "deadbeef", "--root", &root_s],
+        vec!["person", "list", "--root", &root_s],
+        vec!["repo", "register-archive", "demo", "--root", &root_s, "--from", &from_s, "--refs", &refs_s, "--owner", "person:alex"],
+        vec!["repo", "check-archives", "--root", &root_s],
+        vec!["audit", "history-rewrite", "--root", &root_s, "--repo-name", "demo", "--old-main", "0000000000000000000000000000000000000000", "--new-main", "1111111111111111111111111111111111111111", "--map-package", "map", "--map-version", "1", "--archive", &out_s],
+    ];
+    for args in &cases {
+        std::fs::write(&link, format!("{host}-elsewhere:1:ab\n{}\n", now_ms())).unwrap();
+        let o = Command::new(MF).args(args).env_remove("MF_ROOT").env_remove("MF_CONFIG").env_remove("MF_URL").env_remove("MF_TOKEN").output().unwrap();
+        assert!(!o.status.success(), "{args:?} must refuse a root served from another box: {o:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("SIGBUS") && err.contains("another box") && err.contains("inside mf's box") && err.contains("stop mf first"),
+            "{args:?} must name the safe ways: {err}"
+        );
+    }
+    // Inside mf's own box (a live process on this host whose argv names `mf serve`) is allowed.
+    use std::os::unix::process::CommandExt;
+    let mut serve = Command::new("sh")
+        .args(["-c", "sleep 30; exit 0", "mf", "serve"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let t0 = Instant::now();
+    let argv = loop {
+        let argv = std::fs::read(format!("/proc/{}/cmdline", serve.id())).unwrap_or_default();
+        if !argv.is_empty() || t0.elapsed() > Duration::from_secs(10) {
+            break argv;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let stand_in_ok = argv.split(|b| *b == 0).any(|a| a == b"serve");
+    std::fs::write(&link, format!("{host}:{}:ab\n{}\n", serve.id(), now_ms())).unwrap();
+    let inside = Command::new(MF).args(["person", "list", "--root", &root_s]).output().unwrap();
+    let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", serve.id())]).status();
+    serve.wait().ok();
+    assert!(stand_in_ok, "the stand-in's argv names serve: {:?}", String::from_utf8_lossy(&argv));
+    ok(&inside);
+    // A stopped mf (a fresh stamp from this machine with no such process) is allowed, as is a
+    // stale holder and a root nobody serves.
+    std::fs::write(&link, format!("{host}:4294967295:ab\n{}\n", now_ms())).unwrap();
+    let o = Command::new(MF).args(["db", "snapshot"]).arg(&copy_s).arg("--root").arg(&root).output().unwrap();
+    ok(&o);
+    std::fs::write(&link, format!("{host}-elsewhere:1:ab\n{}\n", now_ms() - 10_000)).unwrap();
+    let o = Command::new(MF).args(["token", "list", "--root", &root_s]).output().unwrap();
+    ok(&o);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("alex"), "{:?}", String::from_utf8_lossy(&o.stdout));
+}
+
+#[test]
 fn an_up_to_date_database_opens_while_another_process_holds_the_write_lock() {
     // mf-zz6b: every new process (each push's hook) sets the schema up again, and that must take
     // no write lock when there is nothing to change. `mf db snapshot` opens the database in a

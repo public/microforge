@@ -1704,6 +1704,15 @@ fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
     Ok(config::Root::new(dir))
 }
 
+/// The data root of a command that opens it directly, from --root or MF_ROOT: refused while another
+/// box or machine serves it, as `mf db snapshot` is (mf-b3xx). Use default_root only for `serve`,
+/// which takes the lock itself.
+fn command_root(root: Option<PathBuf>) -> Result<config::Root> {
+    let root = default_root(root)?;
+    serve_lock::refuse_outside_reader(&root.dir, serve_lock::timing())?;
+    Ok(root)
+}
+
 fn main() {
     let matches = cli_command().get_matches();
     let repo_from_cli = matches.value_source("repo") == Some(ValueSource::CommandLine);
@@ -1872,12 +1881,11 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             server::serve(forge, &listen, tls, file.timeouts())?;
         }
         Cmd::Db { cmd: DbCmd::Snapshot { out, root } } => {
-            let root = default_root(root.clone())?;
-            serve_lock::refuse_outside_reader(&root.dir, serve_lock::timing())?;
+            let root = command_root(root.clone())?;
             store::snapshot(&root.dir, out)?;
         }
         Cmd::Backup { cmd: BackupCmd::Now { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -1885,7 +1893,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             println!("{}", backup::run_once(&root, &b)?);
         }
         Cmd::Orphans { root, config } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -1897,7 +1905,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 if *yes {
                     bail!("--yes needs --in-main");
                 }
-                let mut root = default_root(root.clone())?;
+                let mut root = command_root(root.clone())?;
                 if let Some(c) = config {
                     root.config = c.clone();
                 }
@@ -2003,7 +2011,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Backup { cmd: BackupCmd::Fetch { into, name, logs, key_fingerprint, root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2025,7 +2033,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Backup { cmd: BackupCmd::List { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2033,7 +2041,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             print!("{}", backup::list(&b)?);
         }
         Cmd::Backup { cmd: BackupCmd::Scrub { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2050,7 +2058,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
         }
         Cmd::Backup { cmd: BackupCmd::Status { root: None, config: None } } => client()?.backup_status()?,
         Cmd::Backup { cmd: BackupCmd::Status { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2063,7 +2071,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Mirror { cmd: MirrorCmd::Push { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2093,7 +2101,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Mirror { cmd: MirrorCmd::Status { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2116,7 +2124,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Lfs { cmd: LfsCmd::Gc { dry_run, root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2128,7 +2136,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Lfs { cmd: LfsCmd::GcCheck { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2143,7 +2151,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Lfs { cmd: LfsCmd::Status { root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2155,7 +2163,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Lfs { cmd: LfsCmd::Download { repo, oid, out, root, config } } => {
-            let mut root = default_root(root.clone())?;
+            let mut root = command_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
             }
@@ -2224,7 +2232,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
             let Some(role) = config::Role::parse(role) else { bail!("role must be owner, agent or reader") };
             let user = user.as_deref().context("--user is required with --root")?;
-            let root = default_root(Some(root.clone()))?;
+            let root = command_root(Some(root.clone()))?;
             // --user names a person mf holds (mf-spl.7.3), unless --new-person makes one.
             match people::get(&store::open(&root.dir)?, user)? {
                 Some(p) if p.state == "active" && p.handle == user => {}
@@ -2256,7 +2264,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             println!("{token}");
         }
         Cmd::Token { cmd: TokenCmd::List { root: Some(root) } } => {
-            let root = default_root(Some(root.clone()))?;
+            let root = command_root(Some(root.clone()))?;
             let users = root.users()?;
             let used = token_renewal::last_used(&store::open(&root.dir)?)?;
             let now = chrono::Utc::now();
@@ -2289,14 +2297,14 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             }
         }
         Cmd::Token { cmd: TokenCmd::Revoke { id, root: Some(root) } } => {
-            let root = default_root(Some(root.clone()))?;
+            let root = command_root(Some(root.clone()))?;
             let gone = root.revoke_token(id)?;
             let details = serde_json::json!({ "token": gone.id(), "user": gone.user, "role": gone.role.to_string(), "agent": gone.agent });
             audit::append_file(&root.audit_path(), &config::shell_actor(), "token_revoke", details)?;
             println!("revoked {} ({} {})", gone.id(), gone.user, gone.role);
         }
         Cmd::Person { cmd: PersonCmd::List { root } } => {
-            let root = default_root(root.clone())?;
+            let root = command_root(root.clone())?;
             let v = people::list_json(&store::open(&root.dir)?)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -2322,13 +2330,13 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
         Cmd::Repo { cmd: RepoCmd::Create { name } } => client()?.repo_create(name)?,
         Cmd::Repo { cmd: RepoCmd::Import { name, from, branches } } => client()?.repo_import(name, from, branches)?,
         Cmd::Repo { cmd: RepoCmd::RegisterArchive { name, root, from, refs, owner, readers } } => {
-            let root = default_root(root.clone())?;
+            let root = command_root(root.clone())?;
             let m = archived_repo::register(&root, &archived_repo::Register { name, from, refs, owner, readers })?;
             println!("{name} is an archived repository: read only, for {}{}\nits refs' sha256: {}", m.owner, m.readers.iter().map(|r| format!(", {r}")).collect::<String>(), m.refs_sha256);
         }
         Cmd::Repo { cmd: RepoCmd::CheckArchives { root } } => {
             let mut bad = 0;
-            for (name, found) in archived_repo::check(&default_root(root.clone())?)? {
+            for (name, found) in archived_repo::check(&command_root(root.clone())?)? {
                 match found {
                     Ok((m, refs)) => println!("{name} {} {refs}", m.owner),
                     Err(e) => {
@@ -2353,7 +2361,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             println!("audit log verifies: {} line(s), head {}\nkeep the head; --expect {} checks no line before it changed", c.lines, c.head, &c.head[..16]);
         }
         Cmd::Audit { cmd: AuditCmd::HistoryRewrite { root, repo_name, old_main, new_main, map_package, map_version, map_file, map_sha256, archive } } => {
-            let root = default_root(root.clone())?;
+            let root = command_root(root.clone())?;
             let w = audit_map::Rewrite { repo_name, old_main, new_main, package: map_package, version: map_version, file: map_file, sha256: map_sha256.as_deref(), archive };
             let line = audit_map::record(&root, &w)?;
             println!("recorded: {line}\nreaders now translate {repo_name}'s older audit lines through {map_package} {map_version}; mf audit verify still checks the raw lines");
