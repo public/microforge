@@ -232,6 +232,8 @@ pub(super) struct Run {
     /// Jobs whose adopted box reached its time limit, to run once more as new ones (mf-9sp4).
     again: Mutex<HashMap<usize, ci_spawn::LimitRetry>>,
     pub(super) t0: Instant,
+    /// When this run started, in unix milliseconds (mf-v7q1).
+    pub(super) started_ms: i64,
     /// Run once the verdict is written and the spool row released (a test holds it there).
     pub(super) after_verdict: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     st: Mutex<State>,
@@ -271,6 +273,7 @@ pub(super) struct Planned {
     pub(super) resume_ends: HashMap<String, ci_spawn::BoxEnd>,
     pub(super) cancelled: Option<String>,
     pub(super) t0: Instant,
+    pub(super) started_ms: i64,
     pub(super) note: CiNote,
     pub(super) after_verdict: Box<dyn FnOnce() + Send>,
 }
@@ -346,6 +349,7 @@ impl Run {
             resume_ends: p.resume_ends,
             again: Mutex::default(),
             t0: p.t0,
+            started_ms: p.started_ms,
             after_verdict: Mutex::new(Some(p.after_verdict)),
             st: Mutex::new(State { note: p.note, machine, released: false, releasing: false, concluded: false, deferred: false, publish_failed: None, unread_since: None, said_at: None, waiting: HashMap::new() }),
             live: Mutex::new(None),
@@ -540,7 +544,7 @@ impl Run {
         };
         let log = log_file(&self.logs, run, Some(&pj.id));
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge: &self.forge, job, run, pj, log: &log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, Err(anyhow::anyhow!("{}", ci_spawn::STOPPED)), None);
+        let verdict = judge_job(&JobEnd { forge: &self.forge, job, run, pj, log: &log, timeout, repo: &self.repo, run_started_ms: self.started_ms, queue_run: self.queue_run, stop: &self.stop, stopped_summary: &stopped_summary }, Err(anyhow::anyhow!("{}", ci_spawn::STOPPED)), None);
         self.job_ended(i, verdict, queued_at, None);
     }
 
@@ -988,7 +992,7 @@ impl Run {
             Err(e) => (Err(e), None),
         };
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, bwrap_hint);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log: &log, timeout, repo, run_started_ms: self.started_ms, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, bwrap_hint);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(line_slot);
         drop(thread_slot);
@@ -1050,7 +1054,7 @@ impl Run {
         // When its box started running, under the old server.
         let box_started = chrono::DateTime::from_timestamp(b.started, 0).map(|t| t.to_rfc3339());
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, run_started_ms: self.started_ms, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
         // Forget the row before writing the verdict: if mf dies between the two, the note still
         // says running with no row, so the next restart queues the commit again (the job repeats;
         // it is never lost, and no pass exists without the note's own verdict).
@@ -1097,7 +1101,7 @@ impl Run {
         drop(kept);
         let box_started = take_box_started(&job.repo, run, &pj.id);
         let stopped_summary = || self.stopped_summary();
-        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
+        let verdict = judge_job(&JobEnd { forge, job, run, pj, log, timeout, repo: &self.repo, run_started_ms: self.started_ms, queue_run: self.queue_run, stop: self.box_stop(i), stopped_summary: &stopped_summary }, outcome, None);
         // The verdict's bookkeeping (concluding the run) is not this job's to hold a slot for.
         drop(slot);
         self.job_ended(i, verdict, jt, box_started);

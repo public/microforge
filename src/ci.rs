@@ -501,6 +501,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
     let logs = forge.root.logs_dir().join(&job.repo);
     std::fs::create_dir_all(&logs)?;
     let write = |n: &CiNote| crate::forge::InProcess::new(forge).post_result(&job.repo, n);
+    let mut run_started_ms = chrono::Utc::now().timestamp_millis();
     // The commit's note before this run's (read once, before this run writes its own over it):
     // what passed is kept and each job's attempt counts on from it. None when resuming.
     let mut before: Option<(Option<CiNote>, Vec<JobResult>)> = None;
@@ -511,6 +512,9 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
     let (run, mut note, resume_boxes, resume_ends, resume_cancelled, t0) = match resume {
         Some(r) => {
             let note = r.note;
+            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&note.started) {
+                run_started_ms = t.timestamp_millis();
+            }
             // The run's time began with the old server: its duration is the whole run's, not this
             // process's part of it.
             let started = match chrono::DateTime::parse_from_rfc3339(&note.started) {
@@ -545,6 +549,16 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
             unread = std::mem::take(&mut kept.unread);
             rebuilds = kept.lost && prior.as_ref().is_some_and(|n| n.status == "pass");
             let kept = kept.jobs;
+            // Main took over a branch's or queue candidate's passing note on its head (mf-v7q1):
+            // lift the quarantine of tests its taken-over runs and jobs passed cleanly.
+            if job.git_ref == MAIN
+                && let Some(n) = prior.as_ref()
+                && n.git_ref != MAIN
+                && n.status == "pass"
+            {
+                let taken: Vec<(String, u64)> = kept.iter().filter(|j| j.status == "pass").filter_map(|j| j.run.map(|r| (j.job.clone(), r))).collect();
+                lift_taken_passes(forge, &repo, &job.repo, &job.sha, &taken);
+            }
             // Only a commit that passed can have nothing to run. A store that can't be read
             // doesn't turn it red (a red main stops the merge queue): the next run looks again.
             if !runs_anything(&repo, job, prior.as_ref(), &kept) {
@@ -779,6 +793,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
         resume_ends,
         cancelled: resume_cancelled,
         t0,
+        started_ms: run_started_ms,
         note,
         after_verdict,
     })))
@@ -1695,6 +1710,48 @@ fn main_failure_over_quarantine_ceiling(failed: usize, tests_run: Option<u64>, p
 /// is off, mf's own marks (source "main") are ignored; an owner's manual mark still counts.
 pub(crate) fn quarantine_counts(q: &crate::store::QuarantinedTest, auto_quarantine: bool) -> bool {
     auto_quarantine || q.source != "main"
+}
+
+/// The tree of commit `sha`, for keying clean passes of quarantined tests (mf-v7q1).
+fn commit_tree_sha(repo: &Path, sha: &str) -> Result<String> {
+    let o = Command::new("git").arg("--git-dir").arg(repo).args(["rev-parse", "--verify", &format!("{sha}^{{tree}}")]).output().context("reading a commit's tree")?;
+    if !o.status.success() {
+        bail!("git rev-parse {}: {}", &format!("{sha}^{{tree}}"), String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Main takes over the passing jobs a branch or queue candidate passed (mf-v7q1): lift the
+/// quarantine of every test whose clean pass was in one of those runs and jobs, and whose mark was
+/// set before that run started. Same issue comment as a pass on main itself.
+fn lift_taken_passes(forge: &Forge, repo: &Path, name: &str, sha: &str, taken: &[(String, u64)]) {
+    if taken.is_empty() {
+        return;
+    }
+    let short = &sha[..12.min(sha.len())];
+    let c = match crate::store::open(&forge.root.dir) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mf ci: {name}@{short}: opening the store to lift quarantined tests: {e:#}");
+            return;
+        }
+    };
+    let tree = match commit_tree_sha(repo, sha) {
+        Ok(tree) => tree,
+        Err(e) => {
+            eprintln!("mf ci: {name}@{short}: lifting quarantined tests: {e:#}");
+            return;
+        }
+    };
+    for (job, run) in taken {
+        match crate::store::clean_pass_lift(&c, name, &tree, *run, job) {
+            Ok(lifted) if !lifted.is_empty() => {
+                crate::issues::main_tests_finished(&forge.root, name, sha, *run, job, vec![], vec![], lifted);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("mf ci: {name}@{short}: lifting quarantined tests from run {run} job {job}: {e:#}"),
+        }
+    }
 }
 
 /// How many jobs share the suite this one runs a part of: N of its `MF_TEST_PART=K/N`, else 1.
@@ -3440,6 +3497,9 @@ struct JobEnd<'a> {
     log: &'a Path,
     timeout: Duration,
     repo: &'a Path,
+    /// When this run started, in unix milliseconds (mf-v7q1): a taken-over clean pass lifts only
+    /// a quarantine mark set before it.
+    run_started_ms: i64,
     queue_run: bool,
     stop: &'a std::sync::atomic::AtomicBool,
     stopped_summary: &'a dyn Fn() -> String,
@@ -3537,7 +3597,7 @@ fn junit_time_s(text: &str) -> Option<f64> {
 /// flaky and quarantined tests, a merge queue run's stop), with what that records in mf's store and
 /// says in the job's log along the way. No note is written here: the caller records the verdict.
 fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -> JobVerdict {
-    let JobEnd { forge, job, run, pj, log, timeout, repo, queue_run, stop, stopped_summary } = *e;
+    let JobEnd { forge, job, run, pj, log, timeout, repo, run_started_ms, queue_run, stop, stopped_summary } = *e;
     // mf's own setup failing is mf's, never the job's (mf-cgr): its summary says
     // so, and the note keeps it for the queue to test the candidate again.
     let mf_setup = matches!(&outcome, Err(e) if ci_spawn::is_setup_failure(e));
@@ -3716,33 +3776,53 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -
                         }
                     }
                 }
-            } else if tests_can_quarantine && status == "fail" && !failed.is_empty() {
-                let mut all = true;
-                for f in &failed {
-                    match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
-                        Ok(Some(q)) if quarantine_counts(&q, auto_quarantine) => {
-                            let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
-                            quarantined_warnings.push(JobWarning {
-                                kind: "quarantined".into(),
-                                test: f.test.clone(),
-                                classname: f.classname.clone(),
-                                file: f.file.clone().or(q.file),
-                                line: f.line.or(q.line),
-                                retries: 0,
-                                count: Some(q.count),
-                            });
-                            quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+            } else {
+                // A branch's or merge-queue candidate's clean pass of a quarantined test is kept
+                // for the run and job main may take over (mf-v7q1): only when that pass is taken
+                // over does it lift the mark, and only a mark set before the run started.
+                if !passed.is_empty() {
+                    let marked: Vec<TestId> = passed.iter().filter(|p| matches!(crate::store::quarantine_get(&c, &job.repo, p.0.as_deref(), &p.1), Ok(Some(_)))).cloned().collect();
+                    if !marked.is_empty() {
+                        match commit_tree_sha(repo, &job.sha) {
+                            Ok(tree) => {
+                                for p in &marked {
+                                    if let Err(e) = crate::store::clean_pass_add(&c, &job.repo, &tree, run, &pj.id, p.0.as_deref(), &p.1, run_started_ms, at) {
+                                        said.push(format!("microforge: recording clean pass of {}: {e:#}", p.1));
+                                    }
+                                }
+                            }
+                            Err(e) => said.push(format!("microforge: reading {}'s tree for clean passes: {e:#}", &job.sha[..12.min(job.sha.len())])),
                         }
-                        _ => all = false,
                     }
                 }
-                if all {
-                    if let Some(why) = &tests_short {
-                        conversion_refused_short = Some(why.clone());
-                        said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
-                    } else {
-                        status = "pass";
-                        converted_from_fail = true;
+                if tests_can_quarantine && status == "fail" && !failed.is_empty() {
+                    let mut all = true;
+                    for f in &failed {
+                        match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
+                            Ok(Some(q)) if quarantine_counts(&q, auto_quarantine) => {
+                                let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
+                                quarantined_warnings.push(JobWarning {
+                                    kind: "quarantined".into(),
+                                    test: f.test.clone(),
+                                    classname: f.classname.clone(),
+                                    file: f.file.clone().or(q.file),
+                                    line: f.line.or(q.line),
+                                    retries: 0,
+                                    count: Some(q.count),
+                                });
+                                quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                            }
+                            _ => all = false,
+                        }
+                    }
+                    if all {
+                        if let Some(why) = &tests_short {
+                            conversion_refused_short = Some(why.clone());
+                            said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                        } else {
+                            status = "pass";
+                            converted_from_fail = true;
+                        }
                     }
                 }
             }
@@ -12180,7 +12260,7 @@ test -z "$(git ls-remote origin)"
         let pj = job("ci/test");
         let stop = std::sync::atomic::AtomicBool::new(false);
         let stopped = || "stopped: its merge queue run had already failed".to_string();
-        let end = |queue_run: bool| JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, queue_run, stop: &stop, stopped_summary: &stopped };
+        let end = |queue_run: bool| JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, run_started_ms: 0, queue_run, stop: &stop, stopped_summary: &stopped };
         let verdict = |queue_run: bool, o: Result<Outcome>| {
             let v = judge_job(&end(queue_run), o, None);
             (v.status, v.summary, v.mf_setup)
@@ -12221,7 +12301,7 @@ test -z "$(git ls-remote origin)"
         let pj = job("ci/test");
         let stop = std::sync::atomic::AtomicBool::new(false);
         let stopped = || "stopped".to_string();
-        let end = JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, queue_run: false, stop: &stop, stopped_summary: &stopped };
+        let end = JobEnd { forge: &f.forge, job: &run_job, run: 9, pj: &pj, log: &log, timeout: Duration::from_secs(60), repo: &f.bare, run_started_ms: 0, queue_run: false, stop: &stop, stopped_summary: &stopped };
         let v = judge_job(&end, Ok(Outcome::Exited(1)), None);
         assert_eq!((v.status, v.summary.as_str()), ("fail", "exit 1"), "the stale file changes nothing");
         // The hint comes with this job's outcome, in memory, and never changes its status.
@@ -13719,6 +13799,183 @@ test -z "$(git ls-remote origin)"
         let b = f.forge.ci_note(&f.bare, &new_branch).unwrap().unwrap();
         assert_eq!((b.status.as_str(), b.jobs[0].status.as_str()), ("fail", "fail"), "a new failure still fails a branch: {b:?}");
         assert!(b.jobs[0].warnings.is_empty(), "{:?}", b.jobs[0].warnings);
+    }
+
+    #[test]
+    fn a_clean_candidate_pass_lifts_quarantine_when_main_takes_over_its_run() {
+        // mf-v7q1: a test failed on main and was quarantined; a queue candidate passed it cleanly,
+        // then main fast-forwards to the candidate and takes over its passing job without running
+        // it. The candidate's clean pass lifts the mark (automatic or owner's); the record is used once.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let failing = |tag: &str, test: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"{test}\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let passing = |tag: &str, tests: &[&str]| {
+            let cases: String = tests.iter().map(|t| format!(r#"<testcase name="{t}" classname="pkg" file="src/lib.rs" line="8"/>"#)).collect();
+            format!(
+                "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n"
+            )
+        };
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &failing("main", "tests::slow"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &main_sha).unwrap().unwrap();
+        assert_eq!(note.jobs[0].warnings[0].kind, "quarantined", "{note:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = 1 WHERE repo = 'r'", []).unwrap();
+        crate::store::quarantine_add(&c, "r", Some("pkg"), "tests::manual", Some("src/lib.rs"), Some(8), "owner", Some("known"), Some("alex"), None, None, 10).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = 1 WHERE repo = 'r' AND test = 'tests::manual'", []).unwrap();
+        let branch = "agent/mf-v7q1-cand";
+        let cand_sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &passing("cand", &["tests::slow", "tests::manual"]));
+        let cand = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: cand_sha.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &cand, None).unwrap();
+        let cand_note = f.forge.ci_note(&f.bare, &cand_sha).unwrap().unwrap();
+        assert_eq!(cand_note.status, "pass", "{cand_note:?}");
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().is_some(), "a candidate pass alone lifts nothing yet");
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::manual").unwrap().is_some());
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 2, "both clean passes are recorded for the candidate's run");
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--ff-only", branch]);
+        assert_eq!(f.publish("main"), cand_sha);
+        let main = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: cand_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &main, None).unwrap();
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().is_none(), "main taking over the candidate's pass lifts its mark");
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::manual").unwrap().is_none(), "an owner's mark lifts the same way");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "records are removed when used");
+        let after = f.forge.ci_note(&f.bare, &cand_sha).unwrap().unwrap();
+        assert_eq!(after.git_ref, format!("refs/heads/{branch}"), "main ran nothing and kept the candidate's note: {after:?}");
+    }
+
+    #[test]
+    fn a_candidate_failing_the_same_test_again_keeps_its_mark_when_main_takes_over() {
+        // mf-v7q1: the candidate failed the quarantined test again (it warns and counts on the
+        // candidate), so its report records no clean pass: main taking over its passing note keeps
+        // the mark and its new count.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let failing = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &failing("main"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = 1 WHERE repo = 'r'", []).unwrap();
+        let branch = "agent/mf-v7q1-fail-again";
+        let cand_sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &failing("cand"));
+        let cand = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: cand_sha.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &cand, None).unwrap();
+        let cand_note = f.forge.ci_note(&f.bare, &cand_sha).unwrap().unwrap();
+        assert_eq!((cand_note.status.as_str(), cand_note.jobs[0].warnings[0].kind.as_str(), cand_note.jobs[0].warnings[0].count), ("pass", "quarantined", Some(2)), "{cand_note:?}");
+        let q = crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().unwrap();
+        assert_eq!(q.count, 2, "the candidate's failure is counted and the mark kept: {q:?}");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "a failing test is no clean pass record");
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--ff-only", branch]);
+        assert_eq!(f.publish("main"), cand_sha);
+        let main = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: cand_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &main, None).unwrap();
+        let q = crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().unwrap();
+        assert_eq!((q.count, q.source.as_str()), (2, "main"), "main's takeover keeps the mark: {q:?}");
+    }
+
+    #[test]
+    fn an_old_pass_does_not_lift_a_quarantine_mark_set_after_its_run_started() {
+        // mf-v7q1: the clean pass must have come from a run that started after the mark was set.
+        // A pass recorded before the mark was lifted and set again lifts nothing.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let failing = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let passing = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n"
+        );
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &failing("main"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = 1 WHERE repo = 'r'", []).unwrap();
+        let branch = "agent/mf-v7q1-old-pass";
+        let cand_sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &passing("cand"));
+        let cand = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: cand_sha.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &cand, None).unwrap();
+        let started_ms: i64 = c.query_row("SELECT started_ms FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert!(crate::store::quarantine_remove(&c, "r", Some("pkg"), "tests::slow").unwrap());
+        crate::store::quarantine_add(&c, "r", Some("pkg"), "tests::slow", Some("src/lib.rs"), Some(8), "main", None, None, Some(1), Some("ci/test"), 10).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = ?1 WHERE repo = 'r' AND test = 'tests::slow'", [started_ms + 1000]).unwrap();
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--ff-only", branch]);
+        assert_eq!(f.publish("main"), cand_sha);
+        let main = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: cand_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &main, None).unwrap();
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().is_some(), "an old pass never lifts a newer mark");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the taken-over pass record is removed even when it lifts nothing");
+    }
+
+    #[test]
+    fn main_taking_over_a_different_run_of_the_same_tree_lifts_nothing() {
+        // mf-v7q1: the record is tied to the run and job main takes over, not the tree alone.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let failing = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let passing = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"/></testsuite>' > \"$MF_OUT/junit.xml\"\n"
+        );
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &failing("main"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = 1 WHERE repo = 'r'", []).unwrap();
+        let branch = "agent/mf-v7q1-other-run";
+        let cand_sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &passing("cand"));
+        let cand = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: cand_sha.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &cand, None).unwrap();
+        // The same tree passed in another run, one main doesn't take over.
+        c.execute("UPDATE clean_passes SET run = run + 100", []).unwrap();
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--ff-only", branch]);
+        assert_eq!(f.publish("main"), cand_sha);
+        let main = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: cand_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &main, None).unwrap();
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().is_some(), "another run of the same tree main doesn't use lifts nothing");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "the other run's unused record is left for retention");
+    }
+
+    #[test]
+    fn a_test_passing_only_on_retry_is_not_a_clean_pass_and_lifts_nothing() {
+        // mf-v7q1: clean means passed without a retry; a flaky pass on a candidate leaves the mark.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        let failing = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # main\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\" file=\"src/lib.rs\" line=\"8\"><failure>boom</failure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n";
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", failing);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        c.execute("UPDATE quarantined_tests SET since_ms = 1 WHERE repo = 'r'", []).unwrap();
+        let flaky = "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # cand\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\"><testcase name=\"tests::slow\" classname=\"pkg\"><flakyFailure message=\"panicked\">first try</flakyFailure></testcase></testsuite>' > \"$MF_OUT/junit.xml\"\n";
+        let branch = "agent/mf-v7q1-retry";
+        let cand_sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", flaky);
+        let cand = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: cand_sha.clone(), pushed_by: "mf-queue".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &cand, None).unwrap();
+        let cand_note = f.forge.ci_note(&f.bare, &cand_sha).unwrap().unwrap();
+        assert_eq!((cand_note.status.as_str(), cand_note.jobs[0].warnings[0].kind.as_str()), ("pass", "flaky"), "{cand_note:?}");
+        let rows: i64 = c.query_row("SELECT COUNT(*) FROM clean_passes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "passed only on retry is not a clean pass");
+        f.git(&["checkout", "-q", "main"]);
+        f.git(&["merge", "-q", "--ff-only", branch]);
+        assert_eq!(f.publish("main"), cand_sha);
+        let main = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: cand_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &main, None).unwrap();
+        assert!(crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().is_some(), "a retry pass lifts nothing");
     }
 
     #[test]

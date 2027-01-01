@@ -269,6 +269,12 @@ pub fn open(root: &Path) -> Result<Connection> {
     // JUnit classname (nextest's binary/crate: test names repeat across binaries), with since-when,
     // how often and where it last failed, why, and the Beads issue that tracks it.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS quarantined_tests (repo TEXT NOT NULL, test TEXT NOT NULL, classname TEXT NOT NULL DEFAULT '', file TEXT, line INTEGER, since INTEGER NOT NULL, last_at INTEGER NOT NULL, count INTEGER NOT NULL DEFAULT 0, last_run INTEGER, last_job TEXT, source TEXT NOT NULL, reason TEXT, issue TEXT, actor TEXT, PRIMARY KEY (repo, classname, test))")).with_context(|| format!("setting up {}", path.display()))?;
+    // When a mark was set in milliseconds (mf-v7q1): a taken-over pass lifts a mark only if its
+    // run started after the mark was set; older rows fall back to since * 1000.
+    retry_busy(|| add_column(&c, "quarantined_tests", "since_ms", "INTEGER")).with_context(|| format!("setting up {}", path.display()))?;
+    // Clean passes of quarantined tests by a branch or queue candidate's run (mf-v7q1), keyed by
+    // the tree and tied to the run and job main takes over; used or pruned with the run's logs.
+    retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS clean_passes (repo TEXT NOT NULL, tree TEXT NOT NULL, run INTEGER NOT NULL, job TEXT NOT NULL, classname TEXT NOT NULL DEFAULT '', test TEXT NOT NULL, started_ms INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, tree, run, job, classname, test))")).with_context(|| format!("setting up {}", path.display()))?;
     // The number of tests last reported by a passing main run of each job (mf-wqy.2 review):
     // a truncated report (fail-fast) may not convert quarantined failures to a pass.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS main_test_counts (repo TEXT NOT NULL, job TEXT NOT NULL, tests INTEGER NOT NULL, run INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (repo, job))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -1717,9 +1723,10 @@ pub fn quarantine_add(c: &Connection, repo: &str, classname: Option<&str>, test:
     let cn = classname_key(classname);
     let was = quarantine_get(c, repo, classname, test)?.is_some();
     let failures = i64::from(run.is_some());
+    let since_ms = chrono::Utc::now().timestamp_millis();
     c.execute(
-        "INSERT INTO quarantined_tests (repo, test, classname, file, line, since, last_at, count, last_run, last_job, source, reason, issue, actor)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12)
+        "INSERT INTO quarantined_tests (repo, test, classname, file, line, since, last_at, count, last_run, last_job, source, reason, issue, actor, since_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, ?13)
          ON CONFLICT(repo, classname, test) DO UPDATE SET
            file = COALESCE(excluded.file, quarantined_tests.file),
            line = COALESCE(excluded.line, quarantined_tests.line),
@@ -1730,7 +1737,7 @@ pub fn quarantine_add(c: &Connection, repo: &str, classname: Option<&str>, test:
            reason = CASE WHEN quarantined_tests.reason IS NULL OR excluded.source = 'owner' THEN COALESCE(excluded.reason, quarantined_tests.reason) ELSE quarantined_tests.reason END,
            source = CASE WHEN quarantined_tests.source = 'owner' THEN 'owner' ELSE excluded.source END,
            actor = COALESCE(excluded.actor, quarantined_tests.actor)",
-        params![repo, test, cn, file, line.map(|l| l as i64), at, failures, run.map(|r| r as i64), job, source, reason, actor],
+        params![repo, test, cn, file, line.map(|l| l as i64), at, failures, run.map(|r| r as i64), job, source, reason, actor, since_ms],
     )?;
     Ok((quarantine_get(c, repo, classname, test)?.expect("just inserted"), !was))
 }
@@ -1765,6 +1772,53 @@ pub fn quarantine_remove(c: &Connection, repo: &str, classname: Option<&str>, te
         "DELETE FROM quarantined_tests WHERE repo = ?1 AND classname = ?2 AND test = ?3",
         params![repo, classname_key(classname), test],
     )? > 0)
+}
+
+/// Record that job `job` of run `run` passed `test` cleanly (without a retry) on `tree` (mf-v7q1):
+/// a branch or queue candidate's report main may take over. `started_ms` is when the run started;
+/// a taken-over pass lifts only marks set before that.
+#[allow(clippy::too_many_arguments)]
+pub fn clean_pass_add(c: &Connection, repo: &str, tree: &str, run: u64, job: &str, classname: Option<&str>, test: &str, started_ms: i64, at: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO clean_passes (repo, tree, run, job, classname, test, started_ms, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(repo, tree, run, job, classname, test) DO UPDATE SET started_ms = excluded.started_ms, at = excluded.at",
+        params![repo, tree, run as i64, job, classname_key(classname), test, started_ms, at],
+    )?;
+    Ok(())
+}
+
+/// Lifts the quarantine marks a taken-over pass proves fixed (mf-v7q1): clean passes of job `job`
+/// of run `run` on `tree` whose run started after the mark was set. Removes those marks and every
+/// clean-pass record for this run, job and tree (a record is used once, and old passes lift nothing).
+pub fn clean_pass_lift(c: &Connection, repo: &str, tree: &str, run: u64, job: &str) -> Result<Vec<(Option<String>, String)>> {
+    let mut st = c.prepare(
+        "SELECT p.classname, p.test FROM clean_passes p JOIN quarantined_tests q
+           ON q.repo = p.repo AND q.classname = p.classname AND q.test = p.test
+         WHERE p.repo = ?1 AND p.tree = ?2 AND p.run = ?3 AND p.job = ?4
+           AND p.started_ms > COALESCE(q.since_ms, q.since * 1000)",
+    )?;
+    let lifted: Vec<(Option<String>, String)> = st
+        .query_map(params![repo, tree, run as i64, job], |r| {
+            let cn: String = r.get(0)?;
+            Ok(((!cn.is_empty()).then_some(cn), r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (classname, test) in &lifted {
+        c.execute(
+            "DELETE FROM quarantined_tests WHERE repo = ?1 AND classname = ?2 AND test = ?3",
+            params![repo, classname_key(classname.as_deref()), test],
+        )?;
+    }
+    c.execute(
+        "DELETE FROM clean_passes WHERE repo = ?1 AND tree = ?2 AND run = ?3 AND job = ?4",
+        params![repo, tree, run as i64, job],
+    )?;
+    Ok(lifted)
+}
+
+/// Removes clean-pass records older than `before` (unix seconds), with the run's expired logs.
+pub fn clean_passes_prune(c: &Connection, before: i64) -> Result<usize> {
+    Ok(c.execute("DELETE FROM clean_passes WHERE at < ?1", params![before])?)
 }
 
 /// The number of tests in the last passing main run of `job` for `repo`, if one was recorded.

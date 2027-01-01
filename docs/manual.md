@@ -461,7 +461,9 @@ only the notes.
   fail-fast makes it) never converts quarantined failures to a pass. Quarantine is keyed by the
   test's JUnit classname and name, so same-named tests in different binaries stay apart. A test
   still runs while quarantined and its failures are counted; `mf ci tests` shows each quarantined
-  test's count and last failure. A pass on `main` lifts the quarantine. An owner may mark or lift
+  test's count and last failure. A pass on `main` lifts the quarantine; so does a clean pass
+  (passed without a retry) by a branch or merge-queue candidate whose passing job main takes over,
+  if that run started after the mark was set. An owner may mark or lift
   one with `mf ci quarantine <test> [--classname <crate>] [-m why]` / `mf ci unquarantine <test>
   [--classname <crate>]`. `mf ci tests` lists the repo's quarantined and flaky tests with
   since-when, where they last failed and their issue. Setting `auto_quarantine = false` in

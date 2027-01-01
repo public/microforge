@@ -96,6 +96,13 @@ pub fn run_once(forge: &Forge, c: &RetentionConfig, now: SystemTime) -> Result<S
             }
         }
     }
+    // Clean-pass records older than the logs they belong to go with them (mf-v7q1).
+    let cutoff_s = cutoff.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if let Ok(c) = crate::store::open(&forge.root.dir)
+        && let Err(e) = crate::store::clean_passes_prune(&c, cutoff_s)
+    {
+        eprintln!("mf retention: pruning clean-pass records: {e:#}");
+    }
     // Package versions.
     let fetch_cutoff = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) - (c.fetch_days * 86400) as i64;
     let who = retention_principal();
@@ -181,11 +188,18 @@ mod tests {
         // An old job's $MF_OUT goes with its log.
         std::fs::create_dir_all(logs.join("1-ci_test.out/x")).unwrap();
         std::fs::File::open(logs.join("1-ci_test.out")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
+        // Clean-pass records age out with the run's logs (mf-v7q1).
+        let c = crate::store::open(d.path()).unwrap();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+        crate::store::clean_pass_add(&c, "proj", "tree1", 1, "ci/test", None, "old", 1, now - 10 * 86400).unwrap();
+        crate::store::clean_pass_add(&c, "proj", "tree2", 2, "ci/test", None, "new", 2, now - 86400).unwrap();
         let c = RetentionConfig { log_days: 7, versions: 2, fetch_days: 30 };
         let said = run_once(&forge, &c, SystemTime::now()).unwrap();
         assert!(said.contains("removed 1 CI log") && said.contains("expired 1 package version(s): proj/builds v2"), "{said}");
         assert!(!logs.join("1-ci_test.log").exists() && logs.join("2-ci_test.log").exists());
         assert!(!logs.join("1-ci_test.out").exists());
+        let kept: i64 = crate::store::open(d.path()).unwrap().query_row("SELECT COUNT(*) FROM clean_passes WHERE test = 'new'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "an old clean pass goes with the logs, a recent one stays");
         let left: Vec<_> = forge.package_versions("proj", "builds").unwrap().into_iter().map(|v| v.version).collect();
         assert_eq!(left, ["v4", "v3", "v1"]);
         // Its files are listed for the backup to remove from the store, and the expiry is audited.
