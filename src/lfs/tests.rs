@@ -1958,7 +1958,9 @@
     }
 
     #[test]
-    fn maintenance_runs_the_second_way_check_after_a_complete_list_pass() {
+    fn maintenance_runs_a_list_pass_without_the_second_way_check() {
+        // mf-mj7p: the scheduled list pass no longer runs the check (mf-8zv8 gives it a memory
+        // bound); the manual command still runs it.
         let f = crate::testfx::fx();
         let s3 = crate::testfx::fake_s3();
         let l = lfs_in_gc(&f, &s3, GcMode::List);
@@ -1968,6 +1970,16 @@
         set_added(&f, &oid, &old_at());
         let said = crate::maintenance::run_once(&f.forge.root, &crate::maintenance::MaintenanceConfig { every_hours: 24, prune_hours: None, prune_days: Some(0) }).unwrap();
         assert!(said.contains("lfs: list only: would remove"), "{said}");
+        let list = std::fs::read_to_string(f.forge.root.dir.join(GC_LIST_FILE)).unwrap();
+        assert!(list.contains("# complete: true") && list.contains(&oid), "{list}");
+        assert!(!f.forge.root.dir.join(GC_CHECK_FILE).exists(), "the scheduled list pass did not run the check");
+        let st = status_pass(&f.forge.root).unwrap().unwrap();
+        assert!(st.last_gc_check.is_none(), "{:?}", st.last_gc_check);
+        assert!(st.text().contains("gc check: never"), "{}", st.text());
+
+        // The manual command still works and writes the result.
+        let c = gc_check(&f.forge.root).unwrap();
+        assert!(c.clean(), "{}", c.text());
         let result = std::fs::read_to_string(f.forge.root.dir.join(GC_CHECK_FILE)).unwrap();
         assert_eq!(result.lines().last(), Some("result: clean"), "{result}");
         assert!(result.contains("list started:") && result.contains("list finished:"), "{result}");

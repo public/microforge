@@ -2089,6 +2089,8 @@ impl GcCheck {
 /// `mf lfs gc-check`: check the list a `[lfs] gc = "list"` pass saved against every repo's refs
 /// and the manifests they name (mf-757z). Refuses a saved list that is missing, incomplete or
 /// does not match its own counts. Writes the full result beside the list, `lfs/gc-check.txt`.
+/// Run by hand until mf-8zv8 gives its scan a memory bound (mf-mj7p): it keeps every commit's
+/// diff-tree output in memory, so it needs that memory and not in a box with a small limit.
 pub fn gc_check(root: &crate::config::Root) -> anyhow::Result<GcCheck> {
     let lfs = Lfs::for_root(root).map_err(|e| anyhow::anyhow!("{e}"))?.ok_or_else(|| anyhow::anyhow!("mf.toml has no [lfs]"))?;
     Ok(lfs.gc_check())

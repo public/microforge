@@ -175,10 +175,13 @@ check result first, then writes `# complete: false` (and status records it unfin
 stopped, killed part way, or unable to write the list leaves no old complete list standing, and
 such a list is no ground for deleting anything.
 
-After a list pass that finished completely, mf serve (and `mf lfs gc-check`) runs a second-way
-check itself and writes the result beside the list as `MF_ROOT/lfs/gc-check.txt`; `mf lfs status`
-shows its result, naming the list it belongs to (the list file and its started and finished
-times), and the log gets one line. It needs no git-lfs: using git only, independently of the
+After a list pass that finished completely, run the second-way check by hand with
+`mf lfs gc-check`; it writes the result beside the list as `MF_ROOT/lfs/gc-check.txt`. mf serve's
+scheduled pass does not run it until mf-8zv8 gives its scan a memory bound (mf-mj7p): it keeps
+every commit's `diff-tree` output in memory (about 1.5 GB on a large mirror), so by hand it needs
+that memory and does not belong in a box with a small limit. `mf lfs status` shows the result,
+naming the list it belongs to (the list file and its started and finished times), and the log
+gets one line. It needs no git-lfs: using git only, independently of the
 pass's scan, with replacement objects disabled and git grep's line-number, column and color
 output turned off, it reads every ref of every repository (branches, tags, `refs/mf/*` and
 `refs/notes/*`, including a ref that points at a tree or a blob) and searches the pointers in the
