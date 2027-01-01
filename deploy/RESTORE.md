@@ -248,7 +248,21 @@ printf '[serve]\nlisten = "127.0.0.1:47760"\n[ci]\nsandbox = "off"\njobs = 1\nti
 if command -v sqlite3 >/dev/null; then sqlite3 root/mf.db 'pragma integrity_check'; fi   # ok
 ./mf token add --user restore-check --new-person --role reader --read-only --expires 1h --root ./root | tail -1 > tok
 ./mf serve --root ./root --config verify.toml > serve.log 2>&1 & echo $! > serve.pid
-sleep 2; curl -fsS http://127.0.0.1:47760/healthz && echo
+# Wait for it to answer, up to 60 s; a server that exited or never answered says so.
+# In a subshell, so pasting this into an interactive shell doesn't end it; sh -eu stops on it.
+(
+  deadline=$(($(date +%s) + 60))
+  until curl -fsS --max-time 1 http://127.0.0.1:47760/healthz >/dev/null 2>&1; do
+    if ! kill -0 "$(cat serve.pid)" 2>/dev/null; then
+      echo "mf serve exited before answering /healthz; see serve.log" >&2; exit 1
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "mf serve did not answer /healthz within 60 s; see serve.log" >&2; exit 1
+    fi
+    sleep 1
+  done
+)
+curl -fsS http://127.0.0.1:47760/healthz && echo
 for r in root/repos/*.git; do
   n=$(basename "$r" .git)
   echo "$n: served $(git -c credential.helper= ls-remote "http://x:$(cat tok)@127.0.0.1:47760/git/$n.git" | wc -l) refs, on disk $(git --git-dir="$r" for-each-ref | wc -l)"

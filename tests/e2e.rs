@@ -7635,6 +7635,37 @@ fn the_stores_restore_guide_leads_from_a_backup_to_a_served_forge() {
     assert!(out.contains(&format!("bk: served {} refs, on disk {n}", n + 1)), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// mf-y6m1: step 4 of the restore guide waits for /healthz instead of sleeping a fixed 2 s, so a
+/// server that takes longer than that on a loaded box still passes, and a dead or silent one is
+/// said with a limit.
+#[test]
+fn the_restore_guides_server_check_waits_for_a_slow_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("root/repos")).unwrap();
+    let o = Command::new("git").args(["init", "-q", "--bare"]).arg(dir.join("root/repos/bk.git")).output().unwrap();
+    assert!(o.status.success());
+    let mf = dir.join("mf");
+    std::fs::write(&mf, "#!/bin/sh\ncase \"$1\" in\n  config) exit 0 ;;\n  token) echo tok ;;\n  serve) exec sleep 30 ;;\n  *) exit 1 ;;\nesac\n").unwrap();
+    std::fs::set_permissions(&mf, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let server = tiny_http::Server::http(("127.0.0.1", port)).unwrap();
+        for req in server.incoming_requests().take(2) {
+            assert_eq!(req.url(), "/healthz");
+            req.respond(tiny_http::Response::from_string("{\"ok\":true}\n")).unwrap();
+        }
+    });
+    let guide = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/RESTORE.md")).unwrap();
+    let step4 = guide.split("\n## 4. ").nth(1).unwrap().split("\n```sh\n").nth(1).unwrap().split("\n```").next().unwrap().replace("47760", &port.to_string());
+    let script = format!("trap 'kill $(cat serve.pid 2>/dev/null) 2>/dev/null || true' EXIT\n{step4}");
+    let o = Command::new("sh").args(["-eu", "-c", &script]).current_dir(dir).output().unwrap();
+    assert!(o.status.success(), "step 4 failed while the server started after 3 s:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("{\"ok\":true}"), "{}", String::from_utf8_lossy(&o.stdout));
+    h.join().unwrap();
+}
+
 /// mf-pgco: the restore rehearsal fetches and restores the newest backup's whole chain (or the
 /// one --name gives), says which backup and how many layers it restored, and compares each repo's
 /// refs with that newest layer's repos/<repo>.refs. A chain of a full and two dailies moves one
