@@ -98,12 +98,16 @@ impl Default for Limits {
     }
 }
 
+/// Default `[serve] io_timeout_s`: the longest a request body may stall either way. The clone
+/// slot wait uses the same bound (mf-u7x9), so a clone waits no longer than a request may stall.
+pub(crate) const DEFAULT_IO_TIMEOUT_S: u64 = 300;
+
 impl Serve {
     fn default_header_timeout() -> u64 {
         30
     }
     fn default_io_timeout() -> u64 {
-        300
+        DEFAULT_IO_TIMEOUT_S
     }
     fn default_max_conns() -> usize {
         512

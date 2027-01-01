@@ -1846,8 +1846,10 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                     eprintln!("mf serve: repo {} loses: {}", r.repo, r.losses.join(", "));
                 }
             }
+            let timeouts = file.timeouts();
             let mut forge = forge::Forge::new(root);
             forge.limits = file.limits();
+            forge.upload_wait = timeouts.io;
             let forge = Arc::new(forge);
             match retention::RetentionConfig::load(&forge.root)? {
                 Some(r) => {
@@ -1882,7 +1884,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 Some((tl, c, k)) => Some((tl, tls::config(&c, &k)?)),
                 None => None,
             };
-            server::serve(forge, &listen, tls, file.timeouts())?;
+            server::serve(forge, &listen, tls, timeouts)?;
         }
         Cmd::Db { cmd: DbCmd::Snapshot { out, root } } => {
             let root = command_root(root.clone())?;

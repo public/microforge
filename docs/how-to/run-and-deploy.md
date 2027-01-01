@@ -45,12 +45,15 @@ mf token revoke 3f2a9c01
 The server's config is `MF_ROOT/mf.toml` (or `mf serve --config FILE`): `[serve]` (where it
 listens, optional TLS, and caps on what it takes on: requests at once, push size, tokens per
 person and mints per hour, and how long a client may take: `header_timeout_s` to send a
-request's headers, `io_timeout_s` for a body to stall either way) and `[ci]` (sandbox, jobs at once, timeouts, env, profiles). Only
-`[serve]`'s caps have built-in defaults, and mf serve refuses to start without the file. `mf config example --for
-host|box` prints a complete one; `mf config check --config FILE` checks one. A data
-root from before mf.toml gets one written once, by its first `mf serve --listen ADDR`, from
-its `ci.toml` and that address, with the values that server ran with spelled out; `ci.toml`
-becomes `ci.toml.migrated`.
+request's headers, `io_timeout_s` for a body to stall either way) and `[ci]` (sandbox, jobs at
+once, timeouts, env, profiles). `[serve]`'s caps have built-in defaults, and mf serve refuses to
+start without the file. At most six full git clones (`git-upload-pack` POSTs) run at once;
+another waits up to `io_timeout_s` for a slot and then gets 503 with `Retry-After`, while pushes,
+the web pages and the API are not held up by them. Each runs with one pack thread and a 16 MiB
+delta base cache. `mf config example --for host|box` prints a complete one; `mf config check
+--config FILE` checks one. A data root from before mf.toml gets one written once, by its first
+`mf serve --listen ADDR`, from its `ci.toml` and that address, with the values that server ran
+with spelled out; `ci.toml` becomes `ci.toml.migrated`.
 
 ## Builds for installations
 

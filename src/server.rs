@@ -1522,6 +1522,85 @@ fn lfs_route(forge: &Forge, p: &Principal, req: &mut Request, path: &str, query:
     Some(r.unwrap_or_else(lfs_error))
 }
 
+/// A git-upload-pack response body that keeps the clone slot and the git process until the body
+/// ends or is dropped (client gone, git failed): then the process group is killed if it still
+/// runs, and the slot freed (mf-u7x9).
+struct UploadBody {
+    out: BufReader<std::process::ChildStdout>,
+    child: std::process::Child,
+    _slot: crate::forge::CloneSlot,
+    eof: bool,
+}
+
+impl Read for UploadBody {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.out.read(buf)?;
+        if n == 0 {
+            self.eof = true;
+        }
+        Ok(n)
+    }
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn kill_process_group(child: &mut std::process::Child) {
+    let pid = child.id() as i32;
+    // SAFETY: kill(2) with a negative pid signals the child's own process group (it leads one:
+    // process_group(0)); no memory is shared.
+    if unsafe { kill(-pid, 9) } != 0 {
+        eprintln!("mf: killing a clone's git process group: {}", std::io::Error::last_os_error());
+    }
+    if let Err(e) = child.wait() {
+        eprintln!("mf: waiting for a killed clone's git: {e}");
+    }
+}
+
+impl Drop for UploadBody {
+    fn drop(&mut self) {
+        if self.eof {
+            if let Err(e) = self.child.wait() {
+                eprintln!("mf: waiting for git http-backend: {e}");
+            }
+        } else {
+            kill_process_group(&mut self.child);
+        }
+    }
+}
+
+/// Read a CGI response's headers and blank line from `git http-backend` (a Status header becomes
+/// the code, or 200 when absent).
+fn read_cgi_headers(out: &mut BufReader<std::process::ChildStdout>) -> Result<(u16, Vec<(String, String)>), Error> {
+    let mut code = 200u16;
+    let mut headers = vec![];
+    loop {
+        let mut line = String::new();
+        if out.read_line(&mut line)? == 0 {
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("Status") {
+                code = v.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(500);
+            } else {
+                headers.push(header(k.trim(), v));
+            }
+        }
+    }
+    Ok((code, headers))
+}
+
+/// The clean 503 for a clone that waited its bound for one of the six upload-pack slots (mf-u7x9).
+fn clone_busy() -> Resp {
+    text_resp(503, "mf is busy: six full clones are running at once; try again shortly\n".into()).with_header("Retry-After", "5")
+}
+
 /// Hand the request to `git http-backend` as CGI. The body is spooled to a
 /// temp file first, so the backend can never block us writing its stdin
 /// while we wait on its stdout.
@@ -1531,6 +1610,9 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .strip_suffix(".git")
         .ok_or_else(|| Error::NotFound("git URLs look like /git/<repo>.git".into()))?;
     forge.repo(name)?;
+    // Only POST git-upload-pack clones take the clone gate (mf-u7x9): pushes, info/refs, pages
+    // and the API never wait on it.
+    let upload = *req.method() == Method::Post && rest.ends_with("/git-upload-pack");
 
     // Spooled under the data root, beside CI's work (mf-gah.4): /tmp may be a small RAM disk.
     // Capped at [serve] max_push_mib, by what's declared and by what actually arrives.
@@ -1555,6 +1637,29 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     }
     use std::io::Seek;
     body.rewind()?;
+    // Wait for one of the six clone slots before starting git. The wait is bounded by [serve]
+    // io_timeout_s (300 s by default), the longest a request body may stall either way: waiting
+    // longer would be a longer stall than the server's own request timeout.
+    let slot = if upload {
+        // Waiting for a clone slot must not hold a request slot: pushes, pages and the API need
+        // those while clones queue (mf-u7x9). Put the request's slot back before returning.
+        struct Paused<'a>(&'a Forge);
+        impl Drop for Paused<'_> {
+            fn drop(&mut self) {
+                self.0.busy.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        forge.busy.fetch_sub(1, Ordering::SeqCst);
+        let paused = Paused(forge);
+        let slot = forge.clones.acquire(forge.upload_wait);
+        drop(paused);
+        match slot {
+            Some(s) => Some(s),
+            None => return Ok(clone_busy()),
+        }
+    } else {
+        None
+    };
 
     let hdr = |n: &str| req.header(n).map(str::to_string);
     let exe = std::env::current_exe().context("finding mf binary")?;
@@ -1588,9 +1693,15 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
         .env("MF_NO_MERGE", if p.no_merge { "1" } else { "" })
         .env("MF_CALLER", crate::caller::current().map(|c| c.principal).unwrap_or_default())
         .env("MF_CALLER_SESSION", crate::caller::current().and_then(|c| c.session).unwrap_or_default())
-        .env("GIT_CONFIG_COUNT", "1")
+        // One pack thread and a 16 MiB delta base cache keep a clone's memory small (mf-u7x9):
+        // full clones had taken the box past 2 GiB. Same config count covers the hooks path.
+        .env("GIT_CONFIG_COUNT", "3")
         .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-        .env("GIT_CONFIG_VALUE_0", &hooks);
+        .env("GIT_CONFIG_VALUE_0", &hooks)
+        .env("GIT_CONFIG_KEY_1", "pack.threads")
+        .env("GIT_CONFIG_VALUE_1", "1")
+        .env("GIT_CONFIG_KEY_2", "core.deltaBaseCacheLimit")
+        .env("GIT_CONFIG_VALUE_2", "16m");
     if let Some(v) = hdr("Content-Type") {
         cmd.env("CONTENT_TYPE", v);
     }
@@ -1603,6 +1714,11 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     if let Some(v) = hdr("Git-Protocol") {
         cmd.env("GIT_PROTOCOL", v);
     }
+    if upload {
+        // Its own process group: git http-backend starts upload-pack, which starts pack-objects,
+        // and a client that goes away or a failed git must not leave them running (mf-u7x9).
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
     let mut child = cmd
         .stdin(Stdio::from(body))
         .stdout(Stdio::piped())
@@ -1612,28 +1728,23 @@ fn git_cgi(forge: &Forge, p: &Principal, req: &mut Request, rest: &str, query: &
     let mut out = BufReader::new(child.stdout.take().unwrap());
 
     // CGI response: headers, a blank line, then the body.
-    let mut code = 200u16;
-    let mut headers = vec![];
-    loop {
-        let mut line = String::new();
-        if out.read_line(&mut line)? == 0 {
-            break;
-        }
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("Status") {
-                code = v.split_whitespace().next().and_then(|c| c.parse().ok()).unwrap_or(500);
-            } else {
-                headers.push(header(k.trim(), v));
+    let (code, headers) = match read_cgi_headers(&mut out) {
+        Ok(v) => v,
+        Err(e) => {
+            if upload {
+                kill_process_group(&mut child);
             }
+            return Err(e);
         }
+    };
+    // A clone keeps its child and slot in the response body: when the body ends, or the client
+    // goes away and the body is dropped, the process group is killed if still running and the
+    // slot freed. A push's refs are set when its child ends: its repo's waiters look again
+    // (mf-i3lj; the post-receive hook marks it dirty from its own process).
+    if let Some(slot) = slot {
+        let body: Box<dyn Read + Send> = Box::new(UploadBody { out, child, _slot: slot, eof: false });
+        return Ok(Response::new(code, headers, body, None));
     }
-    // Reap the child once the body has been streamed. A push's refs are set by then: its repo's
-    // waiters look again (mf-i3lj; the post-receive hook marks it dirty from its own process).
     let pushed = rest.ends_with("/git-receive-pack").then(|| repo_seg.strip_suffix(".git").unwrap_or(repo_seg).to_string());
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -1978,11 +2089,15 @@ mod tests {
     }
 
     fn serve_for_test(forge: Arc<Forge>) -> crate::http::Server {
+        serve_for_test_io(forge, Duration::from_secs(5))
+    }
+
+    fn serve_for_test_io(forge: Arc<Forge>, io: Duration) -> crate::http::Server {
         let f = forge.clone();
         crate::http::serve(
             "127.0.0.1:0",
             None,
-            crate::http::Timeouts { header: Duration::from_secs(5), io: Duration::from_secs(5), max_conns: 16, anon_per_ip: crate::http::ANON_PER_IP },
+            crate::http::Timeouts { header: Duration::from_secs(5), io, max_conns: 16, anon_per_ip: crate::http::ANON_PER_IP },
             Arc::new(move |req| dispatch(&f, req)),
         )
         .unwrap()
@@ -2494,5 +2609,194 @@ mod tests {
         // The owner still owns what is left.
         let (code, body) = own(&owner_tok, "agent/other");
         assert_eq!(code, 200, "{body}");
+    }
+
+    /// A `git-upload-pack` POST body asking for `sha`, then done (protocol v0 stateless RPC).
+    fn upload_body(sha: &str) -> String {
+        let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+        format!("{}0000{}", pkt(&format!("want {sha}\n")), pkt("done\n"))
+    }
+
+    /// A raw POST to `/git/r.git/git-upload-pack` over a socket the test can hold or drop.
+    fn upload_request(addr: std::net::SocketAddr, token: &str, body: &str) -> std::net::TcpStream {
+        use std::io::Write as _;
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            c,
+            "POST /git/r.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        c.flush().unwrap();
+        c
+    }
+
+    fn read_upload(mut c: std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read as _;
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out);
+        out
+    }
+
+    fn upload_ok(out: &[u8]) -> bool {
+        out.starts_with(b"HTTP/1.1 200")
+    }
+
+    fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A commit on main with an 8 MiB incompressible blob: its pack is larger than the server's
+    /// response channel and the socket buffer, so an unread clone keeps upload-pack running.
+    fn add_big_blob(f: &crate::testfx::Fx) -> String {
+        let path = f.d.path().join("w/big.bin");
+        let mut bytes = Vec::with_capacity(8 * 1024 * 1024);
+        let mut x = 0x9e3779b97f4a7c15u64;
+        for _ in 0..8 * 1024 * 1024 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            bytes.push((x >> 33) as u8);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "big"]);
+        f.publish("main")
+    }
+
+    fn forge_with_upload_wait(f: crate::testfx::Fx, wait: Duration) -> (tempfile::TempDir, Arc<Forge>) {
+        let mut forge = Arc::into_inner(f.forge).unwrap();
+        forge.upload_wait = wait;
+        (f.d, Arc::new(forge))
+    }
+
+    #[test]
+    fn a_seventh_clone_waits_for_a_slot_and_then_succeeds() {
+        let f = crate::testfx::fx();
+        let sha = add_big_blob(&f);
+        let token = f.forge.root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let (_d, forge) = forge_with_upload_wait(f, Duration::from_secs(10));
+        let srv = serve_for_test_io(forge.clone(), Duration::from_secs(30));
+        let body = upload_body(&sha);
+        let mut held: Vec<_> = (0..6).map(|_| upload_request(srv.addr, &token, &body)).collect();
+        wait_until("six clones running", || forge.clones.active() == 6);
+        let mut seventh = upload_request(srv.addr, &token, &body);
+        wait_until("seventh clone waiting for a slot", || forge.clones.waiting() == 1);
+        assert_eq!(forge.clones.active(), 6);
+        // No response headers have reached the seventh client while it waits.
+        use std::io::Read as _;
+        seventh.set_nonblocking(true).unwrap();
+        let mut b = [0u8; 1];
+        let r = seventh.read(&mut b);
+        assert!(matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock), "seventh answered while six clones ran: {r:?}");
+        seventh.set_nonblocking(false).unwrap();
+        // Taking one clone's response ends it and frees its slot; the seventh then runs and succeeds.
+        let one = held.pop().unwrap();
+        let out = read_upload(one);
+        assert!(upload_ok(&out), "first clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        assert!(out.len() > 1_000_000, "full pack came back: {}", out.len());
+        wait_until("seventh clone got a slot", || forge.clones.waiting() == 0 && forge.clones.active() == 6);
+        let out = read_upload(seventh);
+        assert!(upload_ok(&out), "seventh clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        assert!(out.len() > 1_000_000, "seventh clone got its pack: {}", out.len());
+        for c in held {
+            let out = read_upload(c);
+            assert!(upload_ok(&out), "held clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        }
+        wait_until("slots freed", || forge.clones.active() == 0);
+    }
+
+    #[test]
+    fn a_clone_past_the_wait_bound_gets_a_503_with_retry_after() {
+        let f = crate::testfx::fx();
+        let sha = add_big_blob(&f);
+        let token = f.forge.root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let (_d, forge) = forge_with_upload_wait(f, Duration::from_millis(300));
+        let srv = serve_for_test_io(forge.clone(), Duration::from_secs(30));
+        let body = upload_body(&sha);
+        let held: Vec<_> = (0..6).map(|_| upload_request(srv.addr, &token, &body)).collect();
+        wait_until("six clones running", || forge.clones.active() == 6);
+        let started = std::time::Instant::now();
+        let r = ureq::post(&format!("http://{}/git/r.git/git-upload-pack", srv.addr))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("content-type", "application/x-git-upload-pack-request")
+            .send_string(&body);
+        match r {
+            Err(ureq::Error::Status(503, resp)) => {
+                assert_eq!(resp.header("Retry-After"), Some("5"));
+                let text = resp.into_string().unwrap();
+                assert!(text.contains("six full clones"), "{text}");
+            }
+            Ok(resp) => panic!("seventh clone answered {}: {}", resp.status(), resp.into_string().unwrap_or_default()),
+            Err(e) => panic!("seventh clone failed: {e}"),
+        }
+        assert!(started.elapsed() >= Duration::from_millis(200), "clone was refused before its wait bound: {:?}", started.elapsed());
+        assert_eq!(forge.clones.active(), 6, "a refused clone takes no slot");
+        for c in held {
+            let out = read_upload(c);
+            assert!(upload_ok(&out), "held clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        }
+        wait_until("slots freed", || forge.clones.active() == 0);
+    }
+
+    #[test]
+    fn a_client_that_goes_away_frees_its_clone_slot() {
+        let f = crate::testfx::fx();
+        let sha = add_big_blob(&f);
+        let token = f.forge.root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let (_d, forge) = forge_with_upload_wait(f, Duration::from_secs(10));
+        let srv = serve_for_test_io(forge.clone(), Duration::from_secs(30));
+        let body = upload_body(&sha);
+        let mut held: Vec<_> = (0..6).map(|_| upload_request(srv.addr, &token, &body)).collect();
+        wait_until("six clones running", || forge.clones.active() == 6);
+        let seventh = upload_request(srv.addr, &token, &body);
+        wait_until("seventh clone waiting for a slot", || forge.clones.waiting() == 1);
+        // One client goes away without reading its response.
+        drop(held.pop().unwrap());
+        wait_until("seventh clone got the gone client's slot", || forge.clones.waiting() == 0 && forge.clones.active() == 6);
+        let out = read_upload(seventh);
+        assert!(upload_ok(&out), "seventh clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        assert!(out.len() > 1_000_000, "seventh clone got its pack: {}", out.len());
+        for c in held {
+            let out = read_upload(c);
+            assert!(upload_ok(&out), "held clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        }
+        wait_until("slots freed", || forge.clones.active() == 0);
+    }
+
+    #[test]
+    fn clones_waiting_for_a_slot_do_not_hold_request_slots() {
+        let f = crate::testfx::fx();
+        let sha = add_big_blob(&f);
+        let token = f.forge.root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let mut forge = Arc::into_inner(f.forge).unwrap();
+        forge.upload_wait = Duration::from_secs(10);
+        forge.limits.max_requests = 1;
+        let d = f.d;
+        let forge = Arc::new(forge);
+        let srv = serve_for_test_io(forge.clone(), Duration::from_secs(30));
+        let body = upload_body(&sha);
+        let mut held = Vec::new();
+        for i in 1..=6 {
+            held.push(upload_request(srv.addr, &token, &body));
+            wait_until("clone running", || forge.clones.active() == i);
+            wait_until("upload handler released its request slot", || forge.busy.load(Ordering::SeqCst) == 0);
+        }
+        // With one request slot, a waiting clone must not hold it: two can queue and /healthz works.
+        let one = upload_request(srv.addr, &token, &body);
+        wait_until("first waiting clone", || forge.clones.waiting() == 1);
+        let two = upload_request(srv.addr, &token, &body);
+        wait_until("second waiting clone", || forge.clones.waiting() == 2);
+        assert_eq!(http_get(srv.addr, "/healthz"), (200, "ok\n".into()), "API not held up by waiting clones");
+        drop((one, two));
+        for c in held {
+            let out = read_upload(c);
+            assert!(upload_ok(&out), "held clone answered: {}", String::from_utf8_lossy(&out[..out.len().min(200)]));
+        }
+        wait_until("clones and waiters done", || forge.clones.active() == 0 && forge.clones.waiting() == 0);
+        drop(d);
     }
 }

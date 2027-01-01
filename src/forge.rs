@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// What `run_artifact` found: a listing, or one file and its size.
 pub enum ArtifactAnswer {
@@ -549,6 +549,78 @@ struct Request {
     note: Option<String>,
 }
 
+/// How many git-upload-pack POSTs may run at once (mf-u7x9): each full clone's pack-objects
+/// memory, with one pack thread and a 16m delta base cache, stays within mf's box.
+pub(crate) const CLONE_SLOTS: usize = 6;
+
+/// The clone gate: at most [`CLONE_SLOTS`] git-upload-pack POSTs run at once. Another waits for a
+/// slot, up to the caller's bound; pushes, pages and the API never take it.
+pub(crate) struct CloneGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// A held clone slot: dropping it frees the slot for the next waiting clone.
+pub(crate) struct CloneSlot {
+    gate: Arc<CloneGate>,
+}
+
+struct CloneWaiting<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for CloneWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl CloneGate {
+    fn new() -> Self {
+        CloneGate { active: Mutex::new(0), cv: Condvar::new(), waiting: Default::default() }
+    }
+
+    /// Take a slot, waiting at most `wait`; None if all six stayed busy for the whole wait.
+    pub(crate) fn acquire(self: &Arc<Self>, wait: Duration) -> Option<CloneSlot> {
+        let deadline = Instant::now() + wait;
+        let mut n = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *n >= CLONE_SLOTS {
+            self.waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _waiting = CloneWaiting(&self.waiting);
+            while *n >= CLONE_SLOTS {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
+                }
+                let (guard, timeout) = self.cv.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner());
+                n = guard;
+                if timeout.timed_out() && *n >= CLONE_SLOTS {
+                    return None;
+                }
+            }
+        }
+        *n += 1;
+        Some(CloneSlot { gate: self.clone() })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for CloneSlot {
+    fn drop(&mut self) {
+        let mut n = self.gate.active.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        self.gate.cv.notify_one();
+    }
+}
+
 pub struct Forge {
     pub root: Root,
     /// Where package files and version records live (mf-chb.6): the local directory under
@@ -569,6 +641,11 @@ pub struct Forge {
     pub limits: crate::config::serve::Limits,
     /// Requests being handled now, against `limits.max_requests`.
     pub(crate) busy: std::sync::atomic::AtomicUsize,
+    /// git-upload-pack POSTs running now (mf-u7x9), at most [`CLONE_SLOTS`] at once.
+    pub(crate) clones: Arc<CloneGate>,
+    /// How long a git-upload-pack POST waits for a clone slot before a 503: `[serve]
+    /// io_timeout_s` (300 s by default), the longest a request body may stall either way.
+    pub(crate) upload_wait: Duration,
 }
 
 
@@ -591,13 +668,13 @@ struct TagRelease {
 impl Forge {
     pub fn new(root: Root) -> Forge {
         let packages = Arc::new(crate::package_store::LocalPackageStore::new(&root.dir));
-        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), store_patience: STORE_PATIENCE, limits: Default::default(), busy: Default::default() }
+        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), store_patience: STORE_PATIENCE, limits: Default::default(), busy: Default::default(), clones: Arc::new(CloneGate::new()), upload_wait: Duration::from_secs(crate::config::serve::DEFAULT_IO_TIMEOUT_S) }
     }
 
     /// A Forge on `root` with a store other than the local directory, for tests of the seam (mf-chb.6).
     #[cfg(test)]
     pub(crate) fn with_package_store(root: Root, packages: Arc<dyn crate::package_store::PackageStore>) -> Forge {
-        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), store_patience: STORE_PATIENCE, limits: Default::default(), busy: Default::default() }
+        Forge { root, packages, write: Mutex::new(()), releasing: Default::default(), publish_unread: Default::default(), publish_later: later_waits(), store_patience: STORE_PATIENCE, limits: Default::default(), busy: Default::default(), clones: Arc::new(CloneGate::new()), upload_wait: Duration::from_secs(crate::config::serve::DEFAULT_IO_TIMEOUT_S) }
     }
 
     pub fn repo(&self, name: &str) -> Result<PathBuf> {
@@ -1620,7 +1697,7 @@ impl Forge {
     /// A detached handle for a background board build: shares the data root, not this `Forge`'s
     /// write lock or request counter.
     fn detached(&self) -> Forge {
-        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), releasing: self.releasing.clone(), publish_unread: Default::default(), publish_later: self.publish_later.clone(), store_patience: self.store_patience, limits: self.limits, busy: Default::default() }
+        Forge { root: Root { dir: self.root.dir.clone(), config: self.root.config.clone() }, packages: self.packages.clone(), write: Mutex::new(()), releasing: self.releasing.clone(), publish_unread: Default::default(), publish_later: self.publish_later.clone(), store_patience: self.store_patience, limits: self.limits, busy: Default::default(), clones: self.clones.clone(), upload_wait: self.upload_wait }
     }
 
     /// Builds one repo's whole board into its cache. Takes its dirty mark before building so a
