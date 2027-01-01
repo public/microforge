@@ -1612,6 +1612,9 @@ fn execute_remote(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, profile_name:
     if job.publish.is_some() && ctx.may_publish {
         bail!("publish: a runner's job can't publish (yet): its files would come from outside mf's sandbox");
     }
+    if job.lfs {
+        bail!("job {}: lfs: true: a runner's job can't get LFS files from mf; run it as a home job or drop lfs: true", job.id);
+    }
     let mut env = profile.env.clone();
     env.insert("MF_SHA".into(), ctx.sha.into());
     env.insert("MF_REF".into(), ctx.git_ref.into());
@@ -13947,6 +13950,45 @@ test -z "$(git ls-remote origin)"
         assert_eq!(note.status, "error", "{note:?}");
         let summary = note.jobs[0].summary.as_deref().unwrap_or_default();
         assert!(summary.contains("LFS isn't enabled on this server"), "{summary}");
+    }
+
+    #[test]
+    fn a_runners_job_with_lfs_true_fails_before_it_is_queued() {
+        let f = crate::testfx::fx();
+        moved_on_config(&f);
+        let workflow = "on:\n  push:\n    branches: [main]\njobs:\n  suite:\n    runs-on: host\n    lfs: true\n    steps:\n      - run: 'true'\n";
+        let sha = f.commit_file("main", Some("main"), ".mf/workflows/e2e.yml", workflow);
+        let (forge, job) = (f.forge.clone(), push_job(MAIN, &sha));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let r = run_commit(&forge, &job, None);
+            let _ = tx.send(());
+            r
+        });
+        // With the refusal the run ends at once; without it the job waits hours for a runner.
+        let mut finished = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        if !finished {
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            let t0 = Instant::now();
+            while !finished && t0.elapsed() < Duration::from_secs(5) {
+                let _ = c.execute("UPDATE remote_jobs SET state = 'done', why = 'test cleanup' WHERE state IN ('queued', 'claimed')", []);
+                finished = rx.recv_timeout(Duration::from_millis(50)).is_ok();
+            }
+        }
+        assert!(finished, "a runner job with lfs: true was queued instead of failing at once");
+        t.join().unwrap().unwrap();
+        let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+        assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("error", "error"), "{note:?}");
+        let summary = note.jobs[0].summary.as_deref().unwrap_or_default();
+        assert!(
+            summary.contains("e2e/suite") && summary.contains("lfs: true") && summary.contains("runner") && summary.contains("home job") && summary.contains("drop lfs: true"),
+            "the failure names the job and what to do: {summary}"
+        );
+        assert_eq!(note.jobs[0].cause.as_deref(), Some(crate::ci_causes::ERROR), "its own configuration error, not the infrastructure's: {note:?}");
+        assert_eq!(note.jobs[0].infra, None, "not retried as infrastructure: {note:?}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let queued: i64 = c.query_row("SELECT COUNT(*) FROM remote_jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 0, "no runner job is queued for it");
     }
 
     #[test]

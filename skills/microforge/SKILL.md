@@ -178,7 +178,9 @@ it, naming the file and saying `run git lfs push --all origin <branch>`. Run tha
 branch again. Never put an LFS object in a commit directly, or in an artifact or package.
 
 A CI job that reads LFS files says `lfs: true` in its workflow. mf replaces the checkout's
-pointers with the real files before the job starts, so the job needs no git-lfs and no network:
+pointers with the real files before the job starts, so the job needs no git-lfs and no network.
+A runner's job (`runs-on` a runner profile) can't get LFS files from mf yet: `lfs: true` fails
+it at its start, and the job should run as a home job or drop `lfs: true`.
 
 ```yaml
 jobs:

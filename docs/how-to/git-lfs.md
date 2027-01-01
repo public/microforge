@@ -45,7 +45,8 @@ CI doesn't need git-lfs. A job that needs the real files says `lfs: true` and mf
 replaces its checkout's pointers with the store's objects before the job starts, with
 no network and no git-lfs inside the job; without it the job sees pointers. A missing object
 fails the job before it runs, naming the file, and a server without `[lfs]` fails it saying LFS
-is not enabled. `lfs: true` does nothing for a runner's job: it sees pointers, with no error.
+is not enabled. `lfs: true` on a runner's job fails it before it runs: a runner can't get LFS
+files from mf. Run the job as a home job, or drop `lfs: true` and let it read the pointers.
 
 ```yaml
 jobs:
