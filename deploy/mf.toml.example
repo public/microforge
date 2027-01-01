@@ -111,6 +111,7 @@ HOME = "/tmp"
 #
 # [wake]
 # owners = ["you"]
+# backup_readers = ["watcher"]                 # who besides an owner may ask for mf backup status
 # gateway = "http://wicket.internal:8081/mcp"   # only when mf doesn't run in a wicket box: in one,
 #                                              # [ci.spawn]'s gateway sends them
 # follow_up_s = 3600                           # how long a red main waits for an owner before mf asks again

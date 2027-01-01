@@ -321,6 +321,32 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_readers_name_is_reserved() {
+        use crate::reserved_names::{Caller, refused};
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        root.ensure().unwrap();
+        root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        std::fs::write(&root.config, "[wake]\nbackup_readers = [\"watcher\"]\n").unwrap();
+        let caps = config::serve::Limits::default();
+        let body = json!({ "agent": "watcher", "expires": "1d" });
+        let owner = Principal { role: Role::Owner, agent: None, ..who(None, None) };
+        let other = Principal { agent: Some("other".into()), ..who(None, None) };
+        for p in [&who(None, None), &other] {
+            assert!(matches!(mint(&root, &caps, p, "tok", &body), Err(Error::Forbidden(m)) if m.contains("a reader of the backup status")), "{p:?}");
+        }
+        for p in [&owner, &Principal { agent: Some("watcher".into()), ..who(None, None) }] {
+            let made = mint(&root, &caps, p, "tok", &body);
+            assert!(made.is_ok(), "{p:?}: {:?}", made.err());
+        }
+        // Signing in with an OIDC token asks the same.
+        let (sub, c) = ("spiffe://forge.example.com/a/watcher", crate::store::open(&root.dir).unwrap());
+        assert!(refused(&root, "watcher", &Caller::SignsIn(sub)).unwrap().is_some());
+        crate::store::identity_set(&c, "watcher", crate::wake::WICKET, sub).unwrap();
+        assert!(refused(&root, "watcher", &Caller::SignsIn(sub)).unwrap().is_none());
+    }
+
+    #[test]
     fn mint_refuses_a_name_a_repo_lists_as_a_reviewer() {
         let f = crate::testfx::fx();
         f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"rev-bot\"]\n");

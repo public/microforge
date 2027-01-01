@@ -257,7 +257,9 @@ enum BackupCmd {
     },
     /// Show the backup schedule and last results
     ///
-    /// Reports the schedule, the last upload and the last scrub's result.
+    /// Reports the schedule, the last upload, a backup that is running or failed, and the last
+    /// scrub's result. Asks the server, which answers an owner's own token and whoever `[wake]
+    /// backup_readers` in its mf.toml names; with --root, reads that data root.
     Status {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
@@ -2046,6 +2048,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
                 bail!("scrub found {} failure(s)", report.failures.len());
             }
         }
+        Cmd::Backup { cmd: BackupCmd::Status { root: None, config: None } } => client()?.backup_status()?,
         Cmd::Backup { cmd: BackupCmd::Status { root, config } } => {
             let mut root = default_root(root.clone())?;
             if let Some(c) = config {
@@ -2189,6 +2192,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             retention::RetentionConfig::load(&root)?;
             passkeys::WebConfig::load(&root)?;
             oidc::load(&root)?;
+            scrub::backup_readers(&root)?;
             // [release], in release.toml beside it or in it (both is refused).
             release::ReleaseConfig::load(&root)?;
             let repo_adapters = adapters::load(&root, &adapters::Catalog::mf())?;

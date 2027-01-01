@@ -133,6 +133,9 @@ routes! {
     ArchiveInMainApply: Post "/api/repos/{r}/archive/in-main" => RepoWrite,
     ArchiveReplaced: Get "/api/repos/{r}/archive/replaced" => RepoRead,
     Ci: Get "/api/repos/{r}/ci" => RepoRead,
+    // An owner's, and whoever `[wake] backup_readers` names: the handler checks it, as the list is
+    // in mf.toml (scrub::may_read_status).
+    BackupStatus: Get "/api/backup/status" => Token,
     DrainView: Get "/api/ci/drain" => Token,
     DrainSet: Post "/api/ci/drain" => PersonOwner,
     CiRun: Post "/api/repos/{r}/ci/run" => RepoRun,
@@ -457,6 +460,64 @@ mod tests {
         let other = f.forge.root.add_token("alex", crate::config::Role::Agent, &crate::config::NewToken { agent: Some("dev2".into()), repos: Some(vec!["other".into()]), ..Default::default() }).unwrap();
         let (code, body) = call(&url, &other, Verb::Get, "/api/ci/causes");
         assert_eq!((code, body.as_str()), (200, "[]"));
+    }
+
+    #[test]
+    fn the_backup_status_is_for_owners_and_named_readers_alone() {
+        let (f, url, owner, agent) = serve();
+        let root = &f.forge.root;
+        let path = "/api/backup/status";
+        let token = |role, o| root.add_token("alex", role, &o).unwrap();
+        let read_only = token(crate::config::Role::Owner, crate::config::NewToken { read_only: true, ..Default::default() });
+        let reader = token(crate::config::Role::Agent, crate::config::NewToken { agent: Some("watcher".into()), no_merge: true, ..Default::default() });
+        std::fs::write(&root.config, "").unwrap();
+        // Without [backup] only who may read it learns so.
+        let (code, body) = call(&url, &owner, Verb::Get, path);
+        assert!(code == 404 && body.contains("no [backup]"), "{code} {body}");
+        assert_eq!(call(&url, &agent, Verb::Get, path).0, 403);
+
+        let dir = f.d.path().join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("last-uploaded"), "2026-12-30T22:10:00Z").unwrap();
+        std::fs::write(
+            &root.config,
+            format!(
+                "[wake]\nbackup_readers = [\"watcher\"]\n[backup]\nevery_hours = 24\nat = \"22:00\"\nscript = \"b.sh\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 7\nsigning_key_file = \"/keys/signing-key-file\"\n[backup.s3]\nendpoint = \"https://s3.test\"\nbucket = \"b\"\nregion = \"r\"\nprefix = \"mf/\"\naccess_key_id = \"the-key-id\"\nsecret_file = \"/keys/the-secret-file\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        for (who, t) in [("an agent", &agent), ("a read-only token of the owner's", &read_only)] {
+            let (code, body) = call(&url, t, Verb::Get, path);
+            assert!(code == 403 && !body.contains("2026-12-30"), "{who}: {code} {body}");
+            assert_eq!(body.contains("this token is read-only"), t == &read_only, "{who}: {body}");
+        }
+        for (who, t) in [("the owner", &owner), ("a named reader", &reader)] {
+            let (code, body) = call(&url, t, Verb::Get, path);
+            assert_eq!(code, 200, "{who}: {body}");
+            for secret in ["the-key-id", "secret-file", "signing-key-file"] {
+                assert!(!body.contains(secret), "{who}: {body}");
+            }
+        }
+        // A note of a run begun before the last success is an old one; a later run's counts, and
+        // one a full disk left empty has the file's time. One of the same second counts too.
+        std::fs::write(dir.join(".backup-lock"), "").unwrap();
+        for (note, failed) in [("2026-12-29T22:00:00Z", false), ("2099-01-01T00:00:00Z", true), ("", true)] {
+            std::fs::write(dir.join(".backup-begun"), note).unwrap();
+            if note.is_empty() {
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(4070908800);
+                std::fs::File::options().write(true).open(dir.join(".backup-begun")).unwrap().set_modified(at).unwrap();
+            }
+            let (_, body) = call(&url, &owner, Verb::Get, path);
+            assert_eq!(body.contains("2099-01-01T00:00:00Z"), failed, "{note:?}: {body}");
+        }
+        std::fs::write(dir.join(".backup-begun"), "2026-12-30T22:10:00Z").unwrap();
+        let (_, body) = call(&url, &owner, Verb::Get, path);
+        assert!(body.contains("\"begun\": \"2026-12-30T22:10:00Z\""), "{body}");
+        // What the client makes of it is what the server's own machine prints.
+        let st = crate::client::Client { url: url.clone(), token: Some(owner), json: false }.backup_status_text().unwrap();
+        assert!(st.contains("last uploaded: 2026-12-30T22:10:00Z\n") && st.contains("next backup due: ") && st.contains("last scrub: never\n"), "{st}");
+        assert!(st.contains("no agent is messaged about a failed backup or scrub (notify.toml's command, if any, hears of a failed scrub only)"), "{st}");
     }
 
     #[test]

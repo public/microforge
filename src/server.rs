@@ -1220,6 +1220,14 @@ fn api(forge: &Forge, p: &Principal, own_token: &str, route: Route, args: &[&str
             let v = json!({ "sha": st["sha"], "ref": st["ref"], "ci": ci, "waiting": waiting, "typical": typical_json(typical) });
             json_resp(200, &with_github_runs(forge, r, v))
         }
+        (Route::BackupStatus, []) => {
+            if !crate::scrub::may_read_status(&forge.root, p)? {
+                let why = if p.read_only { "; this token is read-only, and even an owner's read-only token counts as anyone's" } else { "" };
+                return Err(Error::Forbidden(format!("the backup status is for an owner, with their own full token, and for whom [wake] backup_readers in mf.toml names{why}")));
+            }
+            let c = crate::backup::BackupConfig::load(&forge.root)?.ok_or_else(|| Error::NotFound("mf.toml has no [backup]".into()))?;
+            json_resp(200, &json!(crate::scrub::status(&forge.root, &c)?))
+        }
         (Route::DrainView, []) | (Route::DrainSet, []) => {
             if *method == Post && !p.is_person_owner() {
                 return Err(Error::Forbidden("only an owner's own token may start or stop a drain".into()));

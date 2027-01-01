@@ -190,6 +190,11 @@ fn an_id_token_has_a_readers_name_only_as_its_registered_identity() {
     // Any other name signs in as before, and reads no archive.
     let mut p = sign_in("other", "spiffe://forge.example.com/a/other").unwrap().unwrap();
     assert!(resolve(root, &mut p, NAME).is_err());
+    // A record that can't be read stops a name with no identity registered, and no other.
+    c.execute("UPDATE archived_repos SET marker = '{'", []).unwrap();
+    assert!(sign_in("reader", sub).unwrap().is_some());
+    let e = sign_in("fresh", "spiffe://forge.example.com/a/fresh").unwrap_err();
+    assert!(e.status == 503 && e.why.contains("the marker of old in mf.db"), "{}", e.why);
 }
 
 #[test]

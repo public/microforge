@@ -122,14 +122,26 @@ fn owners(root: &crate::config::Root) -> Vec<String> {
 /// had anyone to tell (no gateway, or no owner with a linked identity: nobody), so a caller that
 /// remembers when it last told its owner knows when that was.
 pub fn tell_owner(root: &crate::config::Root, kind: &str, body: serde_json::Value) -> bool {
-    let Some(gateway) = gateway_for_root(root) else { return false };
+    match owner_inboxes(root) {
+        Ok((gateway, to)) => {
+            send_each(&gateway, kind, to.into_iter().map(|t| (t, body.clone())).collect());
+            true
+        }
+        Err(why) => {
+            eprintln!("mf: nobody to tell {kind}: {why}");
+            false
+        }
+    }
+}
+
+/// The gateway and the owners `tell_owner` sends to, or why it can tell nobody.
+pub fn owner_inboxes(root: &crate::config::Root) -> Result<(String, Vec<String>), &'static str> {
+    let gateway = gateway_for_root(root).ok_or("mf has no wicket gateway")?;
     let to = owners(root);
     if to.is_empty() {
-        eprintln!("mf: nobody to tell {kind}: mf.toml has no [wake] owners with a linked identity");
-        return false;
+        return Err("mf.toml has no [wake] owners with a linked identity");
     }
-    send_each(&gateway, kind, to.into_iter().map(|t| (t, body.clone())).collect());
-    true
+    Ok((gateway, to))
 }
 
 /// What `tell_person` could do.

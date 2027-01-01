@@ -93,6 +93,28 @@ mf backup list --root "$HOME/.microforge"      # the tarballs in the store
 mf backup status --root "$HOME/.microforge"    # the schedule, the last upload and the last scrub
 ```
 
+Without `--root` (and `MF_ROOT`), `mf backup status` asks the server (`GET /api/backup/status`), so
+you can see from your own machine whether the last backup worked. It says when one last succeeded and
+when the next is due, whether one is running or the last one failed or was cut off, and whether mf has
+no agent to message about a failure. The server answers an owner's own token with the admin role on
+every repo; a read-only one is refused. To let someone else read it, such as an agent that watches
+the backups, name them in mf.toml as their grants do (an agent's name, or `person:<name>`):
+
+```toml
+[wake]
+backup_readers = ["watcher"]
+```
+
+`person:<name>` lets in all of that person's tokens, read-only ones too, and their signed-in page.
+An agent's name is reserved once it is in the list: only an owner's own token or the agent's own can
+make a token with it, and an agent that signs in with an OIDC token needs its identity registered
+first (`mf identity add watcher wicket spiffe://…/a/watcher`). What already has the name keeps it, so
+look before you add it: `mf identity list watcher` and `env -u MF_ROOT mf token list`. Both ask the
+server; the second shows only your own person's tokens, so have each person with tokens look, or
+[list everyone's from a copy of `mf.db`](keep-a-read-only-copy.md#register-one). Don't point
+`mf token list --root` at the data root of a running mf from outside its box: opening `mf.db` there
+can crash it.
+
 ### Full and daily backups, and what is kept
 
 mf serve makes a full backup every seven days and a daily incremental one in between, relative to

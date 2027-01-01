@@ -3050,8 +3050,12 @@ fn a_pinned_version_is_listed_and_kept_from_deletion_until_unpinned() {
     ok(&mf(&s, &owner, &["-R", "proj", "package", "delete", "builds", "v1"]));
     // mf.toml's [retention] is checked like the rest, and named at start.
     let conf = root.join("mf.toml");
-    std::fs::write(&conf, format!("{}\n[retention]\nlog_days = 14\n", std::fs::read_to_string(&conf).unwrap())).unwrap();
+    let was = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(&conf, format!("{was}\n[retention]\nlog_days = 14\n")).unwrap();
     refused_says(&Command::new(MF).args(["config", "check", "--config"]).arg(&conf).output().unwrap(), "versions");
+    // So is who may read the backup status.
+    std::fs::write(&conf, format!("{was}\n[wake]\nbackup_readers = \"watcher\"\n")).unwrap();
+    refused_says(&Command::new(MF).args(["config", "check", "--config"]).arg(&conf).output().unwrap(), "[wake] backup_readers");
 }
 
 #[test]

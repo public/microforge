@@ -184,7 +184,7 @@ impl ScrubReport {
 
 /// What `mf backup status` says: the backup schedule and store, the last upload stamp, and the last
 /// scrub's report (also in `mf lfs status`).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupStatus {
     pub every_hours: u64,
     /// `[backup] at` (UTC HH:MM), when the daily time is set (mf-g6fs).
@@ -196,6 +196,11 @@ pub struct BackupStatus {
     pub bucket: String,
     pub prefix: String,
     pub last_uploaded: Option<String>,
+    /// The last run, when it is going on, failed or was cut off.
+    pub unfinished_run: Option<backup::BackupRun>,
+    /// Why mf can message no `[wake] owners` about a failed backup or scrub, if so. The command in
+    /// `notify.toml`, which this doesn't look at, hears of a failed scrub only.
+    pub owner_untold: Option<String>,
     /// Warnings from the last backup's CI log pass (unsafe/unreadable logs skipped, a stopped
     /// pass, or a refused mass deletion); none when the last log pass was clean.
     pub last_log_warnings: Option<String>,
@@ -222,6 +227,11 @@ impl BackupStatus {
             Some(t) => out.push_str(&format!("last uploaded: {t}\n")),
             None => out.push_str("last uploaded: never\n"),
         }
+        match &self.unfinished_run {
+            Some(r) if r.running => out.push_str(&format!("a backup is running since {}\n", r.begun)),
+            Some(r) => out.push_str(&format!("the last backup, begun at {}, FAILED or was cut off\n", r.begun)),
+            None => {}
+        }
         if let Some(t) = &self.next_due {
             out.push_str(&format!("next backup due: {t}\n"));
         }
@@ -234,6 +244,9 @@ impl BackupStatus {
         }
         if let Some(u) = &self.unfinished_scrub {
             out.push_str(&format!("unfinished scrub: {u}\n"));
+        }
+        if let Some(why) = &self.owner_untold {
+            out.push_str(&format!("no agent is messaged about a failed backup or scrub (notify.toml's command, if any, hears of a failed scrub only): {why}\n"));
         }
         out
     }
@@ -465,6 +478,33 @@ pub fn spawn(root: Root, c: BackupConfig) {
     });
 }
 
+/// Whom `[wake] backup_readers` in mf.toml names: agents, or `person:<name>`. Not in `[backup]`,
+/// where an older mf refuses a key it doesn't know.
+pub fn backup_readers(root: &Root) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Readers {
+        #[serde(default)]
+        backup_readers: Vec<String>,
+    }
+    if !root.config.exists() {
+        return Ok(vec![]);
+    }
+    let Some(v) = crate::config::serve::optional_section(&root.config, "wake")? else { return Ok(vec![]) };
+    let named: Readers = v.try_into().with_context(|| format!("{}: [wake] backup_readers", root.config.display()))?;
+    Ok(named.backup_readers)
+}
+
+/// Whether `p` may read the backup status over the API: an owner with their own token, or a token
+/// of someone `backup_readers` names.
+pub fn may_read_status(root: &Root, p: &crate::config::Principal) -> Result<bool> {
+    Ok(p.is_person_owner() || backup_readers(root)?.contains(&crate::grants::key_of(p)))
+}
+
+/// Whether `backup_readers` names `agent`: its name is reserved then, like a reviewer's.
+pub fn status_read_by_agent(root: &Root, agent: &str) -> Result<bool> {
+    Ok(backup_readers(root)?.iter().any(|r| r == agent))
+}
+
 /// `mf backup status`: the backup store's schedule and last upload, and the last scrub report.
 pub fn status(root: &Root, c: &BackupConfig) -> Result<BackupStatus> {
     let db = crate::store::open(&root.dir)?;
@@ -481,6 +521,10 @@ pub fn status(root: &Root, c: &BackupConfig) -> Result<BackupStatus> {
         bucket: c.s3.bucket.clone(),
         prefix: c.s3.prefix.clone(),
         last_uploaded,
+        // A note older than the last success is left from before an older mf ran here. Both are in
+        // whole seconds, and a run that succeeds removes its note: one of the same second failed.
+        unfinished_run: backup::unfinished_run(c)?.filter(|r| r.running || last.is_none_or(|l| chrono::DateTime::parse_from_rfc3339(&r.begun).map_or(true, |b| b >= l))),
+        owner_untold: crate::wake::owner_inboxes(root).err().map(str::to_string),
         last_log_warnings,
         last_scrub_at: crate::store::meta_get(&db, META_LAST)?.map(|s| s.trim().to_string()),
         last_scrub: stored(&db)?,

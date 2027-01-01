@@ -64,17 +64,19 @@ OIDC token ([credentials](../reference/credentials.md)) has the name only as the
 for it. What already has the name keeps it, so look before you register the archive:
 
 ```sh
-mf token list                         # a token that already names the agent can read the archive
+env -u MF_ROOT mf token list          # a token that already names the agent can read the archive
 mf identity list demo-reader          # the identity that may sign in as it: none, or the right one
 mf identity add demo-reader wicket spiffe://forge.example.com/a/demo-reader   # before its first OIDC sign-in
 ```
 
-These ask the server, which is always safe. `mf token list` shows only your own person's tokens, so
-have each person with tokens look. Or list everyone's from a copy of `mf.db`. Make the copy where mf
-serve runs, or with mf stopped:
+`mf identity add` needs a person's own owner token. These commands ask the server, which is always
+safe. With `MF_ROOT` set, `mf token list` would open that data root's `mf.db` instead, as with
+`--root`. From the server it shows only your own person's tokens, so have each person with tokens
+look. Or list everyone's from a copy of `mf.db`. Make the copy where mf serve runs, or with mf
+stopped, in a directory only you can read, as it holds the tokens' hashes:
 
 ```sh
-mkdir copy && mf db snapshot copy/mf.db --root <data root>
+mkdir -m 700 copy && mf db snapshot copy/mf.db --root <data root>
 mf token list --root copy             # delete the copy afterwards
 ```
 

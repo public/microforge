@@ -479,7 +479,10 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     // chosen by whoever spawns the agent, so only the identity registered for such a name has it.
     if let Some((p, sub)) = &got
         && let Some(a) = p.agent.as_deref()
-        && let Some(why) = crate::reserved_names::refused(root, a, &crate::reserved_names::Caller::SignsIn(sub)).map_err(|e| no(503, format!("reading whose name {a} is: {e:#}")))?
+        && let Some(why) = crate::reserved_names::refused(root, a, &crate::reserved_names::Caller::SignsIn(sub)).map_err(|e| {
+            eprintln!("mf: {sub} can't sign in as {a}: reading whose name that is: {e:#}");
+            no(503, format!("reading whose name {a} is: {e:#}"))
+        })?
     {
         return Err(no(403, why));
     }

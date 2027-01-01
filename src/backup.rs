@@ -1312,7 +1312,59 @@ fn run_once_using(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> Re
     // One run at a time on this host: `mf backup now` and serve's schedule must not overlap, or a
     // run's sweep could take what the other has put and not yet listed (mf-92ie).
     std::fs::create_dir_all(&c.dir)?;
-    crate::store::with_file_lock(&c.dir.join(".backup-lock"), || run_once_locked(root, c, store))
+    crate::store::with_file_lock(&c.dir.join(LOCK), || {
+        // Gone again only once this run has succeeded: a run that is killed says nothing itself.
+        let begun = c.dir.join(BEGUN);
+        if let Err(e) = std::fs::write(&begun, stamp_now()) {
+            eprintln!("mf backup: noting the run's beginning in {}: {e}", begun.display());
+        }
+        let done = run_once_locked(root, c, store)?;
+        match std::fs::remove_file(&begun) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("mf backup: removing {}: {e}", begun.display()),
+            _ => {}
+        }
+        Ok(done)
+    })
+}
+
+/// Held by a run for as long as it lasts.
+const LOCK: &str = ".backup-lock";
+/// When the last run began, until it succeeds.
+const BEGUN: &str = ".backup-begun";
+
+/// A backup run that has not succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackupRun {
+    /// When it began (RFC 3339 UTC).
+    pub begun: String,
+    /// Whether it is going on now; otherwise it failed or was cut off.
+    pub running: bool,
+}
+
+/// The last run, unless it succeeded. Changes nothing, and waits for no run.
+pub fn unfinished_run(c: &BackupConfig) -> Result<Option<BackupRun>> {
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let lock = match std::fs::File::open(c.dir.join(LOCK)) {
+        Ok(f) => f,
+        Err(e) if missing(&e) => return Ok(None),
+        Err(e) => return Err(e).context("opening the backup lock"),
+    };
+    // While this holds the lock no run begins or ends, so what the file says is settled.
+    let running = match lock.try_lock_shared() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).context("asking for the backup lock"),
+    };
+    match std::fs::read_to_string(c.dir.join(BEGUN)) {
+        // A full disk leaves the note empty: the file's own time says it then.
+        Ok(s) if s.trim().is_empty() => {
+            let at = std::fs::metadata(c.dir.join(BEGUN)).and_then(|m| m.modified()).context("reading when the last backup began")?;
+            Ok(Some(BackupRun { begun: chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true), running }))
+        }
+        Ok(s) => Ok(Some(BackupRun { begun: s.trim().to_string(), running })),
+        Err(e) if missing(&e) => Ok(None),
+        Err(e) => Err(e).context("reading when the last backup began"),
+    }
 }
 
 /// How old an object that no manifest lists must be before a run takes it for what a failed run
@@ -2824,8 +2876,17 @@ mod tests {
         let c = a_config(d.path(), endpoint);
         std::fs::write(&c.script, "echo 'mf backup: No space left on device' >&2\nexit 1\n").unwrap();
         let alert = c.dir.join(ALERTED);
+        assert_eq!(unfinished_run(&c).unwrap(), None, "no run yet");
 
         attempt(&root, &c);
+        let failed = unfinished_run(&c).unwrap().expect("the failed run stays noted");
+        assert!(!failed.running);
+        // The same note while a run holds the lock is that run's.
+        crate::store::with_file_lock(&c.dir.join(LOCK), || {
+            assert_eq!(unfinished_run(&c)?, Some(BackupRun { running: true, ..failed.clone() }));
+            Ok(())
+        })
+        .unwrap();
         let sent = crate::testfx::messages(&got, 1);
         assert_eq!(sent.len(), 1, "the first failure is told: {sent:?}");
         assert_eq!(sent[0]["to"], "spiffe://t/z/mf/a/alex");
@@ -2857,6 +2918,7 @@ mod tests {
         assert_eq!(sent.len(), 3, "a backup that works again ends the streak it told of: {sent:?}");
         assert_eq!(sent[2]["body"]["kind"], "backup_ok");
         assert!(!alert.exists(), "the notice is spent");
+        assert_eq!(unfinished_run(&c).unwrap(), None, "a run that succeeds leaves no note");
         attempt(&root, &c);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(got.lock().unwrap().len(), 3, "and a working backup tells nobody");
