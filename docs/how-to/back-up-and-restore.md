@@ -114,7 +114,8 @@ backup_readers = ["watcher"]
 `person:<name>` lets in all of that person's tokens, read-only ones too, and their signed-in page.
 An agent's name is reserved once it is in the list: only an owner's own token or the agent's own can
 make a token with it, and an agent that signs in with an OIDC token needs its identity registered
-first (`mf identity add watcher wicket spiffe://…/a/watcher`). What already has the name keeps it, so
+first (`mf identity add watcher wicket spiffe://…/a/watcher`), also when `mf identity list` shows one
+marked as first use. Tokens that already have the name keep it, and so does an unmarked identity, so
 look before you add it: `mf identity list watcher` and `env -u MF_ROOT mf token list`. Both ask the
 server; the second shows only your own person's tokens, so have each person with tokens look, or
 [list everyone's from a copy of `mf.db`](keep-a-read-only-copy.md#register-one). `mf token list

@@ -198,6 +198,20 @@ fn an_id_token_has_a_readers_name_only_as_its_registered_identity() {
 }
 
 #[test]
+fn an_archives_config_that_does_not_parse_holds_nothing_up() {
+    let s = snap();
+    s.f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\n");
+    std::fs::remove_dir_all(&s.bare).unwrap();
+    git(&["clone", "-q", "--mirror", s.f.bare.to_str().unwrap(), s.bare.to_str().unwrap()]);
+    std::fs::write(&s.refs, listing(&s.bare)).unwrap();
+    s.register(&[]).unwrap();
+    let broken = || crate::token_api::Reviewers::read(&s.f.forge.root).unwrap().broken;
+    assert_eq!(broken(), ["r"]);
+    s.f.commit_file("main", Some("main"), ".mf/config.toml", "");
+    assert!(broken().is_empty());
+}
+
+#[test]
 fn background_work_leaves_an_archive_alone() {
     let s = snap();
     s.register(&[]).unwrap();

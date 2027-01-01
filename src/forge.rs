@@ -677,10 +677,17 @@ impl Forge {
         if path.exists() {
             return Err(Error::BadRequest(format!("repo {name:?} already exists")));
         }
-        git::init_bare(&path)?;
+        // Made out of sight, then moved into place, so that no one finds it half made.
+        let tmp = tempfile::Builder::new().prefix(&format!(".create-{name}-")).tempdir_in(self.root.repos_dir()).map_err(|e| Error::Internal(e.into()))?;
+        let made = tmp.path().join("new.git");
+        git::init_bare(&made)?;
         // Reviews start on review refs: there are no notes to copy (mf-t50.2).
-        crate::review::migrate(&path).map_err(Error::Internal)?;
-        crate::hooks::install(&path)?;
+        crate::review::migrate(&made).map_err(Error::Internal)?;
+        crate::hooks::install(&made)?;
+        std::fs::rename(&made, &path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::AlreadyExists => Error::BadRequest(format!("repo {name:?} already exists")),
+            _ => Error::Internal(anyhow::Error::from(e).context(format!("moving the new repo to {}", path.display()))),
+        })?;
         let _g = self.write.lock().unwrap();
         let audit = self.audit(&path, p, "repo_create", json!({ "repo": name }));
         Ok(json!({ "name": name, "created": true, "audit": audit }))

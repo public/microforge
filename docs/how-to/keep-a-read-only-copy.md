@@ -60,12 +60,14 @@ repository: one limited to other repositories does not.
 
 Registering an agent as a reader reserves its name, as a reviewer's is. From then on only an owner's
 own token or the agent's own can make a token with that name, and an agent that signs in with an
-OIDC token ([credentials](../reference/credentials.md)) has the name only as the identity registered
-for it. What already has the name keeps it, so look before you register the archive:
+OIDC token ([credentials](../reference/credentials.md)) has the name only as the identity you
+register for it: one that mf recorded at its first sign-in, which `mf identity list` marks, is not
+enough. Tokens that already have the name keep it, and so does an unmarked identity, so look before you
+register the archive:
 
 ```sh
 env -u MF_ROOT mf token list          # a token that already names the agent can read the archive
-mf identity list demo-reader          # the identity that may sign in as it: none, or the right one
+mf identity list demo-reader          # the identity linked to it: none, or the right one
 mf identity add demo-reader wicket spiffe://forge.example.com/a/demo-reader   # before its first OIDC sign-in
 ```
 

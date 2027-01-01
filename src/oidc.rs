@@ -415,6 +415,11 @@ pub fn verify(issuers: &[Issuer], token: &str, now: i64) -> Result<Option<(Princ
     // The actor: the agent claim when it is a plain name, else the sub.
     let name_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let actor = claims["agent"].as_str().filter(|a| name_ok(a)).unwrap_or(sub).to_string();
+    // Grants and archives know a person by this prefix. Any other sub with a colon is a name like
+    // any (spiffe://..., repo:..., system:serviceaccount:...).
+    if actor.get(..crate::grants::PERSON.len()).is_some_and(|s| s.eq_ignore_ascii_case(crate::grants::PERSON)) {
+        return Err(no(403, format!("an OIDC actor may not be named {actor}: {} names a person (have the issuer send an agent claim)", crate::grants::PERSON)));
+    }
     if actor.starts_with("runner.") {
         return Err(no(403, "an OIDC actor may not be named runner.*: that is the runner API's"));
     }
@@ -448,8 +453,9 @@ pub fn record_identity(root: &Root, p: &Principal, sub: &str) {
         return;
     }
     let Ok(c) = crate::store::open(&root.dir) else { return };
+    // Asked first: a write on every request would make them wait for each other.
     if matches!(crate::store::identity(&c, &actor, crate::wake::WICKET), Ok(None)) {
-        let _ = crate::store::identity_set(&c, &actor, crate::wake::WICKET, sub);
+        let _ = crate::store::identity_first_use(&c, &actor, crate::wake::WICKET, sub);
     }
 }
 
@@ -460,18 +466,22 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     }
     let issuers = load(root).map_err(|e| no(401, format!("the server's [auth] is broken: {e:#}")))?;
     let got = verify(&issuers, token, chrono::Utc::now().timestamp())?;
+    // Whose a name is must be known before it is given: unread, the sign-in waits.
+    let unread = |a: &str, sub: &str, e: anyhow::Error| {
+        eprintln!("mf: {sub} can't sign in as {a}: reading whose name that is: {e:#}");
+        no(503, format!("reading whose name {a} is: {e:#}"))
+    };
     // A person's name is theirs: an ID token's actor may not take it (records would name them).
-    if let Some((p, _)) = &got
+    if let Some((p, sub)) = &got
         && let Some(a) = p.agent.as_deref()
-        && let Ok(users) = root.users()
-        && users.tokens.iter().any(|t| t.user.eq_ignore_ascii_case(a))
+        && root.users().map_err(|e| unread(a, sub, e))?.tokens.iter().any(|t| t.user.eq_ignore_ascii_case(a))
     {
         return Err(no(403, format!("an OIDC actor may not be named {a}: that is a person's name")));
     }
     // Nor one mf's people hold, a person with no token or a former person (mf-spl.7.3).
-    if let Some((p, _)) = &got
+    if let Some((p, sub)) = &got
         && let Some(a) = p.agent.as_deref()
-        && let Some(why) = crate::store::open(&root.dir).ok().and_then(|c| crate::people::reserved_for_agent(&c, a).ok().flatten())
+        && let Some(why) = crate::store::open(&root.dir).and_then(|c| crate::people::reserved_for_agent(&c, a)).map_err(|e| unread(a, sub, e))?
     {
         return Err(no(403, format!("an OIDC actor may not be named {a}: {why}")));
     }
@@ -479,10 +489,7 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     // chosen by whoever spawns the agent, so only the identity registered for such a name has it.
     if let Some((p, sub)) = &got
         && let Some(a) = p.agent.as_deref()
-        && let Some(why) = crate::reserved_names::refused(root, a, &crate::reserved_names::Caller::SignsIn(sub)).map_err(|e| {
-            eprintln!("mf: {sub} can't sign in as {a}: reading whose name that is: {e:#}");
-            no(503, format!("reading whose name {a} is: {e:#}"))
-        })?
+        && let Some(why) = crate::reserved_names::refused(root, a, &crate::reserved_names::Caller::SignsIn(sub)).map_err(|e| unread(a, sub, e))?
     {
         return Err(no(403, why));
     }
@@ -658,6 +665,19 @@ role = "reader"
         let mut c = claims(&s.url, t);
         c.as_object_mut().unwrap().remove("agent");
         assert_eq!(ok(c).unwrap().unwrap().0.actor(), "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev1");
+        // Whatever form the issuer gives it, but for a person's grant key.
+        let as_sub = |sub: &str| {
+            let mut c = claims(&s.url, t);
+            c.as_object_mut().unwrap().remove("agent");
+            c["sub"] = sub.into();
+            ok(c)
+        };
+        for sub in ["repo:org/app:ref:refs/heads/main", "system:serviceaccount:ci:builder", "personal:x"] {
+            assert_eq!(as_sub(sub).unwrap().unwrap().0.actor(), sub);
+        }
+        for sub in ["person:alex", "Person:alex", "person:"] {
+            assert_eq!(as_sub(sub).unwrap_err().status, 403, "{sub}");
+        }
         // Refusals, each saying which.
         let why = |c: Value, status: u16| {
             let e = ok(c).unwrap_err();
@@ -780,6 +800,7 @@ role = "reader"
     fn a_jwt_naming_an_actor_its_sub_does_not_end_in_does_not_link_it() {
         let tmp = tempfile::tempdir().unwrap();
         let root = Root::new(tmp.path());
+        root.ensure().unwrap();
         let p = |agent: &str| Principal { user: "alex".into(), role: Role::Agent, agent: Some(agent.into()), repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
         let linked = |c: &rusqlite::Connection, a: &str| crate::store::identity(c, a, crate::wake::WICKET).unwrap();
         record_identity(&root, &p("victim"), "spiffe://t/z/wicket-dev/a/dev1");
@@ -820,6 +841,42 @@ role = "reader"
         crate::store::identity_set(&c, "dev1", crate::wake::WICKET, sub).unwrap();
         assert_eq!(authenticate(root, &tok("dev1", sub)).unwrap().unwrap().actor(), "dev1");
         assert!(authenticate(root, &tok("dev2", "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev2")).unwrap().is_some());
+        // While a repo's file doesn't parse, agents sign in; what that links registers nothing.
+        let linked = |a: &str| crate::store::identity(&c, a, crate::wake::WICKET).unwrap().is_some();
+        let dev3 = tok("dev3", "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev3");
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"dev3\"\n");
+        assert!(authenticate(root, &dev3).unwrap().is_some() && linked("dev3"));
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"dev3\"]\n");
+        assert_eq!(authenticate(root, &dev3).unwrap_err().status, 403);
+        f.commit_file("main", Some("main"), ".mf/config.toml", "");
+        assert!(authenticate(root, &dev3).unwrap().is_some());
+        // Named a reviewer after its first use: the same, until an owner registers it.
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"dev2\"]\n");
+        let (sub2, dev2) = ("spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev2", tok("dev2", "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev2"));
+        assert!(linked("dev2"));
+        assert_eq!(authenticate(root, &dev2).unwrap_err().status, 403);
+        crate::identity_api::add(root, &f.owner, &serde_json::json!({ "actor": "dev2", "provider": "wicket", "subject": sub2 })).unwrap();
+        assert!(authenticate(root, &dev2).unwrap().is_some());
+        // A first use never changes what is registered, to another subject or the same.
+        for s in ["spiffe://t/z/x/a/dev2", sub2] {
+            crate::store::identity_first_use(&c, "dev2", crate::wake::WICKET, s).unwrap();
+            assert!(crate::store::identity_registered(&c, "dev2", crate::wake::WICKET, sub2).unwrap(), "{s}");
+        }
+        // What an older mf linked counts as registered, so an update locks no one out.
+        c.execute("INSERT INTO identities (actor, provider, subject, added) VALUES ('old', 'wicket', 'spiffe://t/a/old', '')", []).unwrap();
+        assert!(crate::store::identity_registered(&c, "old", crate::wake::WICKET, "spiffe://t/a/old").unwrap());
+        // Repos, people or tokens that can't be read: only a 503, whoever it is.
+        let dev4 = tok("dev4", "spiffe://wicket.claude-box/t/t0/z/wicket-dev/a/dev4");
+        let (repos, aside) = (root.repos_dir(), root.dir.join("aside"));
+        std::fs::rename(&repos, &aside).unwrap();
+        assert_eq!(authenticate(root, &dev4).unwrap_err().status, 503);
+        std::fs::rename(&aside, &repos).unwrap();
+        for table in ["people", "tokens"] {
+            c.execute_batch(&format!("ALTER TABLE {table} RENAME TO aside; CREATE TABLE {table} (x)")).unwrap();
+            assert_eq!(authenticate(root, &dev4).unwrap_err().status, 503, "{table}");
+            c.execute_batch(&format!("DROP TABLE {table}; ALTER TABLE aside RENAME TO {table}")).unwrap();
+        }
+        assert!(authenticate(root, &dev4).unwrap().is_some());
     }
 
     #[test]
@@ -844,6 +901,9 @@ role = "reader"
         let e = authenticate(root, &tok(&k2, &s2.url, "dev7")).unwrap_err();
         assert!(e.status == 403 && e.why.contains("names that agent"), "{}", e.why);
         assert!(authenticate(root, &tok(&k2, &s2.url, "dev8")).unwrap().is_some(), "its own names are its");
+        // The guide's way to give a name to another issuer.
+        crate::store::open(&root.dir).unwrap().execute("DELETE FROM oidc_actors WHERE actor = 'dev7'", []).unwrap();
+        assert!(authenticate(root, &tok(&k2, &s2.url, "dev7")).unwrap().is_some(), "freed, it is the next issuer's");
         // A person with no token (a migrated passkey person, say) is still a person's name.
         crate::people::add(&crate::store::open(&root.dir).unwrap(), "pat", "t").unwrap();
         let e = authenticate(root, &tok(&k1, &s1.url, "pat")).unwrap_err();

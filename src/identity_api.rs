@@ -37,8 +37,7 @@ pub fn add(root: &Root, p: &Principal, body: &Value) -> Result<Value, Error> {
 /// `GET /api/identities[?actor=]`.
 pub fn list(root: &Root, actor: Option<&str>) -> Result<Value, Error> {
     let c = crate::store::open(&root.dir)?;
-    let v: Vec<Value> = crate::store::identities(&c, actor)?.into_iter().map(|(a, p, s, at)| json!({ "actor": a, "provider": p, "subject": s, "added": at })).collect();
-    Ok(json!(v))
+    Ok(json!(crate::store::identities(&c, actor)?))
 }
 
 /// `DELETE /api/identities/<actor>/<provider>`.

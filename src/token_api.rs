@@ -136,12 +136,62 @@ fn may_use_reserved(p: &Principal) -> bool {
     p.role == Role::Owner && p.agent.is_none() && !p.no_merge && !p.read_only
 }
 
-/// The first repo whose `.mf/config.toml` on main names `agent` a reviewer: a token minted with that
-/// name would be recorded and woken as the reviewer. Every repo counts, not only the new token's.
-pub(crate) fn reviewer_in(root: &Root, agent: &str) -> Option<String> {
-    let mut names: Vec<String> = std::fs::read_dir(root.repos_dir()).ok()?.filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".git").map(String::from)).collect();
-    names.sort();
-    names.into_iter().find(|n| root.repo_path(n).is_ok_and(|r| crate::repoconf::RepoConfig::load_or_default(&r).reviewers.iter().any(|a| a == agent)))
+/// The reviewers every repo's `.mf/config.toml` on main names.
+pub(crate) struct Reviewers {
+    /// Each repo and its reviewers, by the repo's name.
+    named: Vec<(String, Vec<String>)>,
+    /// The repos whose file doesn't parse, without the archived ones: they have no reviewers until
+    /// it is mended.
+    pub(crate) broken: Vec<String>,
+    /// The repos whose file, or whether they are archived, can't be read, and why.
+    pub(crate) unread: Vec<(String, anyhow::Error)>,
+}
+
+impl Reviewers {
+    /// An error when the repos can't be listed. A file that doesn't parse is kept apart from one
+    /// that can't be read: whoever lands on one repo's main can write the first.
+    pub(crate) fn read(root: &Root) -> anyhow::Result<Reviewers> {
+        use anyhow::Context;
+        let dir = root.repos_dir();
+        let mut names = vec![];
+        for e in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+            let name = e.with_context(|| format!("reading {}", dir.display()))?.file_name();
+            names.extend(name.to_str().and_then(|n| n.strip_suffix(".git")).map(String::from));
+        }
+        names.sort();
+        let mut all = Reviewers { named: vec![], broken: vec![], unread: vec![] };
+        for n in names {
+            let Ok(path) = root.repo_path(&n) else { continue };
+            let text = match crate::git::read_blob(&path, &format!("{}:{}", crate::base::MAIN, crate::repoconf::PATH)) {
+                Ok(t) => t.unwrap_or_default(),
+                // Removed since the directory was listed. Nothing less than absent will do: one that
+                // can't be reached still has its reviewers.
+                Err(_) if path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
+                Err(e) => {
+                    let e = e.context(format!("reading the reviewers of {n}"));
+                    all.unread.push((n, e));
+                    continue;
+                }
+            };
+            match crate::repoconf::RepoConfig::parse_lenient(&text) {
+                Ok((c, _)) => all.named.push((n, c.reviewers)),
+                Err(_) => match crate::archived_repo::marker(&root.dir, &n) {
+                    // No one reviews in an archived repository, and its file can't be mended. Its
+                    // readers are in its marker.
+                    Ok(Some(_)) => {}
+                    Ok(None) => all.broken.push(n),
+                    Err(e) => all.unread.push((n, e)),
+                },
+            }
+        }
+        Ok(all)
+    }
+
+    /// The first repo that names `agent` a reviewer: a token minted with that name would be
+    /// recorded and woken as the reviewer. Every repo counts, not only the new token's.
+    pub(crate) fn repo_of(&self, agent: &str) -> Option<&str> {
+        self.named.iter().find(|(_, r)| r.iter().any(|a| a == agent)).map(|(n, _)| n.as_str())
+    }
 }
 
 /// `POST /api/tokens`: the new token, once, with its id and limits.
@@ -344,6 +394,32 @@ mod tests {
         assert!(refused(&root, "watcher", &Caller::SignsIn(sub)).unwrap().is_some());
         crate::store::identity_set(&c, "watcher", crate::wake::WICKET, sub).unwrap();
         assert!(refused(&root, "watcher", &Caller::SignsIn(sub)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_name_waits_while_a_repos_reviewers_are_unknown() {
+        let f = crate::testfx::fx();
+        let root = &f.forge.root;
+        let caps = config::serve::Limits::default();
+        let owner = Principal { role: Role::Owner, agent: None, ..who(None, None) };
+        let asks = |p: &Principal, agent: &str| mint(root, &caps, p, "tok", &json!({ "agent": agent, "expires": "1d" }));
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"rev-bot\"\n");
+        assert!(matches!(asks(&who(None, None), "rev-bot"), Err(Error::Forbidden(m)) if m.contains("the reviewers of r are unknown")));
+        assert!(asks(&who(None, None), "lead").is_ok(), "its own name, for a renewal");
+        assert!(asks(&owner, "dev2").is_ok());
+        f.commit_file("main", Some("main"), ".mf/config.toml", "reviewers = [\"rev-bot\"]\n");
+        assert!(asks(&who(None, None), "dev2").is_ok());
+        // A repo that is there but can't be reached is not one that is gone.
+        let r = root.repo_path("far").unwrap();
+        std::os::unix::fs::symlink(root.dir.join("unmounted"), &r).unwrap();
+        assert!(matches!(asks(&who(None, None), "dev3"), Err(Error::Forbidden(m)) if m.contains("far")));
+        assert!(asks(&who(None, None), "lead").is_ok());
+        // The repo is named only to who may see it.
+        assert!(matches!(asks(&who(Some(vec!["r"]), None), "dev3"), Err(Error::Forbidden(m)) if m.contains("reserved") && !m.contains("far")));
+        let signs_in = || crate::reserved_names::refused(root, "dev3", &crate::reserved_names::Caller::SignsIn("x"));
+        assert!(signs_in().is_err_and(|e| format!("{e:#}").contains("the reviewers of far")));
+        std::fs::remove_file(&r).unwrap();
+        assert!(signs_in().unwrap().is_none());
     }
 
     #[test]

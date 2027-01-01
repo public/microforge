@@ -263,7 +263,13 @@ fn handle(forge: &Forge, mut req: Request) {
             },
             other => other,
         },
-        _ => crate::config::Lookup::Unknown,
+        // Not "unknown": the caller's token may be good.
+        (None, Some(_), Err(e)) => {
+            eprintln!("mf: {path}: a token can't be checked: {e:#}");
+            let _ = req.respond(json_resp(503, &json!({ "error": "mf can't read its tokens: try again shortly" })).with_header("Retry-After", "5"));
+            return;
+        }
+        (None, None, _) => crate::config::Lookup::Unknown,
     };
     let principal = match found {
         crate::config::Lookup::Valid(p) => p,
@@ -1950,6 +1956,25 @@ mod tests {
         let code = out.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
         (code, body)
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_checked_is_a_503_not_an_unknown_one() {
+        let f = crate::testfx::fx();
+        let tok = f.forge.root.add_token("alex", Role::Owner, &NewToken::default()).unwrap();
+        let srv = serve_for_test(f.forge.clone());
+        let code = |path: &str, auth: &str| match ureq::get(&format!("http://{}{path}", srv.addr)).set("Authorization", auth).call() {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(c, _)) => c,
+            Err(e) => panic!("{e}"),
+        };
+        let (good, jwt) = (format!("Bearer {tok}"), "Bearer e30.e30.e30");
+        assert_eq!((code("/api/repos", &good), code("/api/repos", jwt)), (200, 401));
+        crate::store::open(&f.forge.root.dir).unwrap().execute_batch("ALTER TABLE tokens RENAME TO aside; CREATE TABLE tokens (x)").unwrap();
+        for path in ["/api/repos", "/git/r.git/info/refs?service=git-upload-pack"] {
+            assert_eq!((code(path, &good), code(path, jwt)), (503, 503), "{path}");
+        }
+        assert_eq!(http_get(srv.addr, "/api/repos").0, 401, "no token at all is still that");
     }
 
     fn serve_for_test(forge: Arc<Forge>) -> crate::http::Server {

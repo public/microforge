@@ -61,7 +61,7 @@ impl Client {
             Some(a) => format!("/api/identities?actor={}", enc(a)),
             None => "/api/identities".into(),
         })?;
-        self.print(&v, |v| v.as_array().into_iter().flatten().map(|i| format!("{} {} {}", i["actor"].as_str().unwrap_or(""), i["provider"].as_str().unwrap_or(""), i["subject"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"));
+        self.print(&v, |v| v.as_array().into_iter().flatten().map(|i| format!("{} {} {}{}", i["actor"].as_str().unwrap_or(""), i["provider"].as_str().unwrap_or(""), i["subject"].as_str().unwrap_or(""), if i["first_use"] == true { " (first use, not registered)" } else { "" })).collect::<Vec<_>>().join("\n"));
         Ok(())
     }
 

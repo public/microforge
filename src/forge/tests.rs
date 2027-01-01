@@ -926,3 +926,38 @@ fn a_board_whose_rebuild_failed_says_on_each_row_since_when_it_is_old() {
     board_cache_failed(path);
     assert_eq!(rows()[0]["stale_since"], "2026-12-26T09:00:00Z");
 }
+
+#[test]
+fn a_new_repo_is_never_seen_half_made() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = crate::testfx::fx();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Whoever reads every repo, as an OIDC sign-in does, finds each one whole.
+        let reader = s.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                let all = crate::token_api::Reviewers::read(&f.forge.root)?;
+                anyhow::ensure!(all.unread.is_empty(), "{:?}", all.unread);
+            }
+            anyhow::Ok(())
+        });
+        let made: Vec<_> = (0..8).map(|i| f.forge.repo_create(&f.owner, &format!("n{i}"))).collect();
+        done.store(true, Ordering::SeqCst);
+        reader.join().unwrap().unwrap();
+        assert!(made.iter().all(|m| m.is_ok()), "{made:?}");
+    });
+    assert!(f.forge.repo_create(&f.owner, "n0").is_err());
+    // Of several at once, one makes it.
+    let won = std::thread::scope(|s| {
+        let all: Vec<_> = (0..4).map(|_| s.spawn(|| f.forge.repo_create(&f.owner, "same").is_ok())).collect();
+        all.into_iter().map(|t| t.join().unwrap()).filter(|ok| *ok).count()
+    });
+    assert_eq!(won, 1);
+    let hidden: Vec<_> = std::fs::read_dir(f.forge.root.repos_dir()).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
+    assert!(hidden.is_empty(), "{hidden:?}");
+    // What a crash leaves is neither listed nor served.
+    let before = f.forge.repo_list().unwrap();
+    crate::git::init_bare(&f.forge.root.repos_dir().join(".create-n9-x/new.git")).unwrap();
+    assert_eq!(f.forge.repo_list().unwrap(), before);
+    assert!([".create-n9-x", ".create-n9-x/new", "new"].iter().all(|n| f.forge.repo(n).is_err()));
+}

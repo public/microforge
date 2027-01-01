@@ -101,12 +101,31 @@ no_merge = true                          # also read_only = true, or role = "rea
 ES256, EdDSA and RS256 verify against the issuer's JWKS. `alg: none` and the rest are refused, as
 are a wrong issuer, audience, signature, an expired or not-yet-valid token, or one living longer
 than `max_lifetime_s`. The actor is the `agent` claim (a plain name, never `runner.*`), else the
-`sub`; it is audited as that, and the sub is recorded as its identity at the `wicket` provider on
-first use. It never replaces a link already there, and it is recorded only when the sub's last
-path segment is that name: the `agent` claim is the issuer's word, so a JWT cannot claim another
-actor's name for its sub. CI and review notices then reach it with no `mf identity add`. A name with
-a right of its own (a repo's reviewer, an agent that reads an archived repository or the backup status) is accepted only
-from the identity already registered for it, so register that first.
+`sub`, whatever its form (`spiffe://...`, `repo:...`), but never `person:...`: that is how mf names a
+person. It is audited as that, and the sub is recorded as its identity at the `wicket` provider on
+first use. It never replaces a link already there, and it is recorded only when the name is the whole
+sub or its last path segment: the `agent` claim is the issuer's word, so a JWT cannot claim another
+actor's name for its sub. CI and review notices then reach it with no `mf identity add`.
+
+A name with a right of its own (a repo's reviewer, an agent that reads an archived repository or the
+backup status) is accepted only from the identity an owner registered for it with `mf identity add`,
+so register that first. One recorded on first use, which `mf identity list` marks, doesn't count: add
+it to register it. Links that an mf before this distinction recorded are not marked and do count, so
+look at the name's link before you give the name a right. While mf can't read whose a name is, it
+answers 503.
+
+A repo whose `.mf/config.toml` doesn't parse on main has no reviewers until it is mended. Agents still
+sign in, but while such a file doesn't parse or can't be read, only an owner's own token can mint a
+token with a new agent name; any other token mints its own name only. mf's log names the repo. An
+archived repository's file doesn't count.
+
+With several issuers, an actor's name belongs to the first one that used it, and the others are
+refused it. To give it to another:
+
+1. Stop the old issuer from naming it (its rules in `mf.toml`), or it may take the name back first.
+2. Stop mf, run `sqlite3 <data root>/mf.db "DELETE FROM oidc_actors WHERE actor = '<name>'"` and start
+   mf again. A `'` in the name is written twice. The next issuer to use the name has it.
+3. The name's identity stays as it was. Link the new one: `mf identity add <name> wicket <sub>`.
 
 ## Who is calling: `Wicket-Caller`
 

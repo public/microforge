@@ -369,6 +369,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     // Identities (mf-7b2.4): a principal (an actor: an agent's name or a person) as known to another
     // provider, e.g. ("dev1", "wicket", "spiffe://…/a/dev1"); and who last pushed each branch.
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS identities (actor TEXT NOT NULL, provider TEXT NOT NULL, subject TEXT NOT NULL, added TEXT NOT NULL, PRIMARY KEY (actor, provider))")).with_context(|| format!("setting up {}", path.display()))?;
+    // Recorded at the actor's first OIDC sign-in, not registered by an owner. What an older mf wrote
+    // can't be told apart and counts as registered, as it did there.
+    retry_busy(|| add_column(&c, "identities", "first_use", "INTEGER NOT NULL DEFAULT 0")).with_context(|| format!("setting up {}", path.display()))?;
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS branch_owner (repo TEXT NOT NULL, git_ref TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY (repo, git_ref))")).with_context(|| format!("setting up {}", path.display()))?;
     // The verified wicket caller of a branch's pusher, review requester and reviewer (mf-dlf.7).
     retry_busy(|| c.execute_batch("CREATE TABLE IF NOT EXISTS branch_callers (repo TEXT NOT NULL, git_ref TEXT NOT NULL, role TEXT NOT NULL, principal TEXT NOT NULL, session TEXT, at TEXT NOT NULL, PRIMARY KEY (repo, git_ref, role))")).with_context(|| format!("setting up {}", path.display()))?;
@@ -2601,13 +2604,28 @@ pub fn watch_last_id(c: &Connection) -> Result<i64> {
 }
 
 /// The CI state mf last wrote on a branch's issue (mf-pvx.6): `pass` or `fail:<jobs>`.
-/// Links `actor` to its subject at `provider` (one per provider; a new one replaces it).
+/// Registers `actor`'s subject at `provider` (one per provider; a new one replaces it).
 pub fn identity_set(c: &Connection, actor: &str, provider: &str, subject: &str) -> Result<()> {
     c.execute(
-        "INSERT INTO identities (actor, provider, subject, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(actor, provider) DO UPDATE SET subject = excluded.subject, added = excluded.added",
+        "INSERT INTO identities (actor, provider, subject, added) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(actor, provider) DO UPDATE SET subject = excluded.subject, added = excluded.added, first_use = 0",
         params![actor, provider, subject, chrono::Utc::now().to_rfc3339()],
     )?;
     Ok(())
+}
+
+/// Records the subject `actor` first signed in with at `provider`, for its notices. A link already
+/// there stays, and this one never counts as registered ([`identity_registered`]).
+pub fn identity_first_use(c: &Connection, actor: &str, provider: &str, subject: &str) -> Result<()> {
+    c.execute(
+        "INSERT INTO identities (actor, provider, subject, added, first_use) VALUES (?1, ?2, ?3, ?4, 1) ON CONFLICT(actor, provider) DO NOTHING",
+        params![actor, provider, subject, chrono::Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// Whether an owner registered `subject` as `actor`'s at `provider`.
+pub fn identity_registered(c: &Connection, actor: &str, provider: &str, subject: &str) -> Result<bool> {
+    Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM identities WHERE actor = ?1 AND provider = ?2 AND subject = ?3 AND first_use = 0)", params![actor, provider, subject], |r| r.get(0))?)
 }
 
 /// Unlinks `actor` at `provider`: whether there was a link.
@@ -2615,10 +2633,21 @@ pub fn identity_remove(c: &Connection, actor: &str, provider: &str) -> Result<bo
     Ok(c.execute("DELETE FROM identities WHERE actor = ?1 AND provider = ?2", params![actor, provider])? > 0)
 }
 
-/// Every link, or `actor`'s: (actor, provider, subject, added), by actor then provider.
-pub fn identities(c: &Connection, actor: Option<&str>) -> Result<Vec<(String, String, String, String)>> {
-    let mut st = c.prepare("SELECT actor, provider, subject, added FROM identities WHERE ?1 IS NULL OR actor = ?1 ORDER BY actor, provider")?;
-    let rows = st.query_map(params![actor], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+/// A link, as `GET /api/identities` gives it.
+#[derive(serde::Serialize)]
+pub struct Identity {
+    pub actor: String,
+    pub provider: String,
+    pub subject: String,
+    pub added: String,
+    /// Recorded at the actor's first OIDC sign-in, not registered by an owner.
+    pub first_use: bool,
+}
+
+/// Every link, or `actor`'s, by actor then provider.
+pub fn identities(c: &Connection, actor: Option<&str>) -> Result<Vec<Identity>> {
+    let mut st = c.prepare("SELECT actor, provider, subject, added, first_use FROM identities WHERE ?1 IS NULL OR actor = ?1 ORDER BY actor, provider")?;
+    let rows = st.query_map(params![actor], |r| Ok(Identity { actor: r.get(0)?, provider: r.get(1)?, subject: r.get(2)?, added: r.get(3)?, first_use: r.get(4)? }))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
