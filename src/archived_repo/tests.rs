@@ -248,3 +248,45 @@ fn either_sign_refuses_and_one_that_cant_be_read_does_too() {
     assert!(!may(&s.f.owner) && refuse_write(&root.dir, NAME).is_err() && refuse_write(&root.dir, "r").is_err());
     assert!(leave_out(&root.dir, vec![NAME.into(), "r".into()]).is_empty());
 }
+
+#[test]
+fn the_check_names_an_archive_that_lacks_a_mark_or_has_other_refs() {
+    let s = snap();
+    s.register(&[]).unwrap();
+    let root = &s.f.forge.root;
+    let said = || match check(root).unwrap().remove(NAME).unwrap() {
+        Ok((m, refs)) => format!("{} {refs}", m.owner),
+        Err(e) => format!("{e:#}"),
+    };
+    let good = said();
+    assert!(good.starts_with("person:"), "{good}");
+    assert_eq!(check(root).unwrap().len(), 1, "ordinary repositories are not its business");
+
+    let (file, aside) = (s.path().join(FILE), s.f.d.path().join("aside"));
+    std::fs::rename(&file, &aside).unwrap();
+    assert!(said().contains("can't be read"), "{}", said());
+    std::fs::rename(&aside, &file).unwrap();
+
+    // A ref moved behind mf's back, as plain git can.
+    let plain = |args: &[&str]| assert!(std::process::Command::new("git").arg("--git-dir").arg(s.path()).args(args).status().unwrap().success());
+    plain(&["update-ref", "refs/heads/more", crate::base::MAIN]);
+    assert!(said().contains("are not those registered"), "{}", said());
+    plain(&["update-ref", "-d", "refs/heads/more"]);
+    assert_eq!(said(), good);
+
+    std::fs::rename(s.path(), &aside).unwrap();
+    assert!(said().contains("the repository is not there"), "{}", said());
+    std::fs::rename(&aside, s.path()).unwrap();
+    let c = crate::store::open(&root.dir).unwrap();
+    c.execute("UPDATE archived_repos SET marker = replace(marker, '[]', '[\"x\"]')", []).unwrap();
+    assert!(said().contains("differ"), "{}", said());
+    c.execute("DELETE FROM archived_repos", []).unwrap();
+    assert!(said().contains("mf.db is missing"), "{}", said());
+    c.execute("DROP TABLE archived_repos", []).unwrap();
+    assert!(said().contains("mf.db is missing"), "{}", said());
+
+    // It reads only: an mf.db that is missing stays so.
+    let bare = Root::new(s.f.d.path().join("no-db"));
+    std::fs::create_dir_all(bare.repos_dir()).unwrap();
+    assert!(check(&bare).is_err() && !bare.dir.join(crate::store::FILE).exists());
+}

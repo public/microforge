@@ -77,6 +77,16 @@ for rf in "$src"/repos/*.refs; do
 done
 [ "$repos_checked" -gt 0 ] || fail "newest layer: no repos/*.refs to check"
 for e in "$src"/repos/*.empty; do [ -f "$e" ] && echo "     $(basename "$e" .empty): empty repo, restored empty"; done
+# Archived repositories: both marks, the same, and the refs registered. Each mark the backup holds
+# must be back as it was.
+./mf repo check-archives --root "$R" >archives 2>archives.err && ok=1 || ok=
+while read -r repo owner nrefs; do pass "$repo: archive of $owner, both marks, its $nrefs refs as registered"; done < archives
+[ -n "$ok" ] || { fail "archived repositories"; cat archives.err; }
+for a in "$src"/repos/*.archived.json; do
+  [ -f "$a" ] || continue
+  repo=$(basename "$a" .archived.json)
+  cmp -s "$a" "$R/repos/$repo.git/mf-archived.json" || fail "$repo: its archive mark is not the newest layer's"
+done
 if [ -f "$R/audit.jsonl" ]; then
   if ./mf audit verify --file "$R/audit.jsonl" >a.out 2>&1; then pass "token log ($(tail -1 a.out))"; else fail "token log"; tail -3 a.out; fi
 fi
@@ -87,14 +97,28 @@ np=$(find "$R/packages" -type f | wc -l); nf=$(find f/packages -type f | wc -l)
 # Serve the restored root and clone each repo over HTTP at main.
 mv "$R/mf.toml" "$R/mf.toml.backup"
 printf '[serve]\nlisten = "127.0.0.1:%s"\n[ci]\nsandbox = "off"\njobs = 1\ntimeout_s = 60\n[ci.env]\nPATH = "/usr/bin:/bin"\nHOME = "/tmp"\n' "$port" > "$R/mf.toml"
-tok=$(./mf token add --root "$R" --user rehearsal --new-person --expires 1h 2>/dev/null | grep -Eo '[A-Za-z0-9_-]{32,}' | head -1)
+# These tokens are made in the restored copy, so they open nothing on the live forge.
+token() { ./mf token add --root "$R" --expires 1h "$@" 2>/dev/null </dev/null | grep -Eo '[A-Za-z0-9_-]{32,}' | head -1; }
+tok=$(token --user rehearsal --new-person)
+# An archive is read by its owner and the readers in its mark alone: clone it as its owner.
+while read -r repo owner _; do
+  token --user "${owner#person:}" > "tok-$repo"
+  [ -s "tok-$repo" ] || fail "$repo: its owner $owner can't be given a token, so nobody but its readers can read it"
+done < archives
 ./mf serve --root "$R" >serve.log 2>&1 & sp=$!
 for i in $(seq 50); do curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
 for rf in "$src"/repos/*.refs; do
   [ -f "$rf" ] || continue
   repo=$(basename "$rf" .refs); m=$(git --git-dir="$R/repos/$repo.git" rev-parse --verify -q refs/heads/main) || continue
-  if git -c "http.extraHeader=Authorization: Bearer $tok" clone -q "http://127.0.0.1:$port/git/$repo.git" "c-$repo" 2>clone.err && [ "$(git -C "c-$repo" rev-parse HEAD)" = "$m" ]; then
+  t=$tok; [ ! -f "tok-$repo" ] || t=$(cat "tok-$repo")
+  if git -c "http.extraHeader=Authorization: Bearer $t" clone -q "http://127.0.0.1:$port/git/$repo.git" "c-$repo" 2>clone.err && [ "$(git -C "c-$repo" rev-parse HEAD)" = "$m" ]; then
     pass "$repo: clones over HTTP at main ${m%"${m#????????????}"}"; else fail "$repo: clone over HTTP"; head -3 clone.err; fi
+  [ -f "tok-$repo" ] || continue
+  if git -C "c-$repo" -c "http.extraHeader=Authorization: Bearer $t" push -q origin HEAD:refs/heads/rehearsal >push.out 2>&1; then
+    fail "$repo: an archive took a push"
+  # git shows only the status of a refused push: ask for what it asked, to read the reason.
+  elif curl -s -H "Authorization: Bearer $t" "http://127.0.0.1:$port/git/$repo.git/info/refs?service=git-receive-pack" | grep -q 'is an archived repository'; then pass "$repo: refuses its owner's push"
+  else fail "$repo: a push failed, but not as one to an archive"; head -3 push.out; fi
 done
 kill $sp 2>/dev/null || true
 wait $sp 2>/dev/null || true

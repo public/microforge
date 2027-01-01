@@ -56,6 +56,18 @@ A reader is a person (`person:<handle>`) or an agent (`agent:<name>`). An agent 
 in its token, so everyone who uses that token can read the archive. The token must also reach the
 repository: one limited to other repositories does not.
 
+## Check your archives
+
+On the server's machine, or on a data root you have just restored:
+
+```sh
+mf repo check-archives --root <data root>
+```
+
+It prints each archive's name, owner and number of refs, and fails naming any that lacks a mark, whose
+two marks (below) differ, or whose refs are not the ones registered. To check the objects as well, run
+`git --git-dir=<data root>/repos/<name>.git fsck`.
+
 ## Before you go back to an older mf
 
 An mf from before this feature doesn't know archived repositories. It would treat one as an ordinary

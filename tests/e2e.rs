@@ -7716,6 +7716,11 @@ fn the_restore_rehearsal_takes_the_newest_backup_and_checks_the_newest_refs() {
     let _base = commit("main", None, "base");
     let _gone1 = commit("agent/gone", Some("main"), "gone");
     let _move1 = commit("agent/move", Some("main"), "move1");
+    // An archived repository, which only its owner may read.
+    let list = tmp.path().join("old.refs");
+    std::fs::write(&list, ok(&Command::new("git").arg("-C").arg(&work).args(["for-each-ref", "--format=%(objectname) %(refname)"]).output().unwrap())).unwrap();
+    gitw(&["checkout", "-q", "main"]);
+    ok(&Command::new(MF).args(["repo", "register-archive", "old", "--owner", "person:alex", "--root"]).arg(&root).arg("--from").arg(work.join(".git")).arg("--refs").arg(&list).output().unwrap());
     let now = || Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap();
     let o = now();
     let said = ok(&o);
@@ -7765,10 +7770,12 @@ fn the_restore_rehearsal_takes_the_newest_backup_and_checks_the_newest_refs() {
             let mut perm = std::fs::metadata(&wrapper).unwrap().permissions();
             perm.set_mode(0o755);
             std::fs::set_permissions(&wrapper, perm).unwrap();
+            // And its restore loses the archive's mark.
+            std::fs::write(wd.join("restore.sh"), format!("sh '{}' \"$@\" && rm restored/repos/old.git/mf-archived.json\n", restore.display())).unwrap();
         } else {
             symlink(mf_bin, wd.join("mf")).unwrap();
+            symlink(&restore, wd.join("restore.sh")).unwrap();
         }
-        symlink(&restore, wd.join("restore.sh")).unwrap();
         std::fs::write(wd.join("b2.toml"), &cfg).unwrap();
         wd
     };
@@ -7794,6 +7801,9 @@ fn the_restore_rehearsal_takes_the_newest_backup_and_checks_the_newest_refs() {
     assert!(out.contains(&format!("tarball {newest}")), "the rehearsal took the tarball fetch named: {out}");
     assert!(out.contains("--key-fingerprint") && out.contains("(not the pinned backup key)"), "a test key fingerprint is printed plainly: {out}");
     assert!(out.contains("refs match the newest layer's .refs"), "{out}");
+    for want in ["old: archive of person:alex, both marks, its 3 refs as registered", "old: clones over HTTP at main", "old: refuses its owner's push"] {
+        assert!(out.contains(&format!("PASS {want}")), "{want}: {out}");
+    }
     let refs = Command::new("git").arg("--git-dir").arg(wd.join("restored/repos/bk.git")).args(["for-each-ref", "--format=%(objectname) %(refname)"]).output().unwrap();
     assert!(refs.status.success(), "{}", String::from_utf8_lossy(&refs.stderr));
     let refs = String::from_utf8_lossy(&refs.stdout).to_string();
@@ -7814,12 +7824,13 @@ fn the_restore_rehearsal_takes_the_newest_backup_and_checks_the_newest_refs() {
     assert!(!refs.contains("refs/heads/agent/new"), "the later daily's branch is not in the named backup: {refs}");
 
     // Leaving out the newest daily (restoring only the full and the first daily) must fail the
-    // rehearsal's refs check, not pass on the older state.
+    // rehearsal's refs check, not pass on the older state. So must an archive without its mark.
     let wd = setup("rehearse left out", true);
     let o = run(&wd, true, None);
     let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(!o.status.success(), "a rehearsal that leaves out the newest daily must fail: {out}");
     assert!(out.contains("FAIL bk: refs differ from the newest layer's .refs"), "{out}");
+    assert!(out.contains("FAIL archived repositories\nold: its mark in the repository") && out.contains("FAIL old: its archive mark is not the newest layer's"), "{out}");
 }
 
 /// mf-9e8.3: `mf backup scrub` re-checks the newest backup's manifest and files and a sample of

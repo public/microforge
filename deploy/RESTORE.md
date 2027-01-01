@@ -270,6 +270,9 @@ sqlite3 root/mf.db "select marker from archived_repos where repo = '<repo>'" > r
 Without `sqlite3`, keep this `mf.db`: with a new one, or one from before the archive was registered,
 the archive would be an ordinary repository that can be written to.
 
+`./mf repo check-archives --root ./root` then checks every archive that has a row or a mark: both
+there, the same, and exactly the refs they name. It changes nothing. (An older mf has no such command.)
+
 The tokens people and agents had are in `mf.db` and work again once the forge serves.
 
 ## Git LFS

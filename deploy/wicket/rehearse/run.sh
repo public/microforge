@@ -2,7 +2,8 @@
 # Restore rehearsal from B2 (mf-7b2.8): sh deploy/wicket/rehearse/run.sh <mf binary>
 # Restores the newest backup in the store into a throwaway box (its /workspace, no kept
 # volume), then checks every repo's refs against its bundle, fsck, the audit chains, the token
-# log, the tokens and package files, and a clone over HTTP at main. Read-only on the store.
+# log, the tokens and package files, a clone over HTTP at main, and that each archived repository
+# has both its marks and refuses a push. Read-only on the store.
 # Needs a wicket operator (sg wicket-operators) and the vault secret backblaze-microforge.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

@@ -304,5 +304,51 @@ pub fn register(root: &Root, r: &Register) -> Result<Marker> {
     Ok(marker)
 }
 
+/// Whether every archived repository under the data root is as it was registered: both marks there and
+/// the same, and exactly the refs they name. In name order, each with its marker and how many refs it
+/// has, or what is wrong. Changes nothing; whether the objects are whole is git fsck's to say.
+pub fn check(root: &Root) -> Result<BTreeMap<String, Result<(Marker, usize)>>> {
+    // Read only: `store::open` would make an mf.db that is missing, and this is to say so.
+    let db = root.dir.join(crate::store::FILE);
+    let c = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| format!("opening {}", db.display()))?;
+    c.busy_timeout(std::time::Duration::from_secs(10))?;
+    // An mf.db from before archived repositories has no table for them.
+    let known: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'archived_repos')", [], |r| r.get(0))?;
+    let mut names = std::collections::BTreeSet::new();
+    if known {
+        let mut st = c.prepare("SELECT repo FROM archived_repos")?;
+        names = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<std::collections::BTreeSet<String>>>()?;
+    }
+    let dir = root.repos_dir();
+    for e in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let e = e?;
+        if let Some(n) = e.file_name().to_str().and_then(|n| n.strip_suffix(".git")).filter(|n| !n.starts_with('.'))
+            && e.path().join(FILE).symlink_metadata().is_ok()
+        {
+            names.insert(n.to_string());
+        }
+    }
+    let one = |repo: &str| -> Result<(Marker, usize)> {
+        let path = dir.join(format!("{repo}.git"));
+        if !path.is_dir() {
+            bail!("mf.db has its mark, but the repository is not there");
+        }
+        let text = std::fs::read_to_string(path.join(FILE)).with_context(|| format!("its mark in the repository, {FILE}, can't be read"))?;
+        let file: Marker = serde_json::from_str(&text).with_context(|| format!("its {FILE} doesn't parse"))?;
+        let row = if known { row(&c, repo)? } else { None };
+        let row = row.context("its mark in mf.db is missing")?;
+        if row != file {
+            bail!("its marks in mf.db and {FILE} differ");
+        }
+        let refs = refs_of(&path)?;
+        let now = digest(&refs);
+        if now != row.refs_sha256 {
+            bail!("its {} ref(s) are not those registered: their sha256 is {now}, not {}", refs.len(), row.refs_sha256);
+        }
+        Ok((row, refs.len()))
+    };
+    Ok(names.into_iter().map(|n| (n.clone(), one(&n))).collect())
+}
+
 #[cfg(test)]
 mod tests;

@@ -1019,6 +1019,15 @@ enum RepoCmd {
         #[arg(long = "reader")]
         readers: Vec<String>,
     },
+    /// Check that every archived repository is as it was registered
+    ///
+    /// Each must have both its marks, the same, and exactly the refs they name. Prints a line for
+    /// each that has, `<name> <owner> <number of refs>`, and fails naming each that has not.
+    /// Changes nothing. Runs on the server's machine, or on a restored data root.
+    CheckArchives {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2311,6 +2320,21 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             let root = default_root(root.clone())?;
             let m = archived_repo::register(&root, &archived_repo::Register { name, from, refs, owner, readers })?;
             println!("{name} is an archived repository: read only, for {}{}\nits refs' sha256: {}", m.owner, m.readers.iter().map(|r| format!(", {r}")).collect::<String>(), m.refs_sha256);
+        }
+        Cmd::Repo { cmd: RepoCmd::CheckArchives { root } } => {
+            let mut bad = 0;
+            for (name, found) in archived_repo::check(&default_root(root.clone())?)? {
+                match found {
+                    Ok((m, refs)) => println!("{name} {} {refs}", m.owner),
+                    Err(e) => {
+                        eprintln!("{name}: {e:#}");
+                        bad += 1;
+                    }
+                }
+            }
+            if bad > 0 {
+                bail!("{bad} archived repositories are not as registered");
+            }
         }
         Cmd::Status { branch } => client()?.status(&repo()?, branch)?,
         Cmd::Outcome { target, since } => client()?.outcome(&repo()?, target.as_deref(), since.as_deref())?,
