@@ -14,6 +14,10 @@ pub fn with_starts(root: &Path, local: Option<&str>, repo: &str, ci: &mut Value)
     let paused = crate::ci_drain::paused();
     for j in ci["jobs"].as_array_mut().into_iter().flatten() {
         let Some(job) = j["job"].as_str().map(str::to_string) else { continue };
+        // On GitHub, the box that waits for it there is not the job's (mf-91te).
+        if j["github"].is_object() && j["github"]["home"].is_null() {
+            continue;
+        }
         let attempts = attempts_json(root, repo, run, &job, local);
         if !attempts.is_empty() {
             j["attempts"] = json!(attempts);

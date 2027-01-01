@@ -555,6 +555,26 @@ impl Run {
         }
     }
 
+    /// What GitHub, or mf's sending of it there, says of job `i` (mf-91te), on its note. Nothing
+    /// once the job has ended.
+    fn github_said(&self, i: usize, said: crate::ci_github::Said) {
+        let (repo, run, job) = (&self.job.repo, self.run, &self.plan[i].id);
+        let mut st = self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = &mut st.note;
+        let heard = hear(n, i, said);
+        match heard.clock {
+            // Its own box starts its clock.
+            Clock::Keep => {}
+            Clock::Start => ci_spawn::box_started_for(repo, run, job),
+            Clock::Forget => drop(ci_spawn::take_box_started(repo, run, job)),
+        }
+        if heard.changed
+            && let Err(e) = self.write(n)
+        {
+            eprintln!("mf ci: {repo}@{}: writing what GitHub says of job {job}: {e:#}", &self.job.sha[..12.min(self.job.sha.len())]);
+        }
+    }
+
     /// Job `i`'s marker (mf-h97j), empty for none: fresh for each attempt and kept for its end and a
     /// restart's adoption; an adopted box's is the one its old server gave it. Its log is tailed for
     /// marks until its end.
@@ -624,14 +644,17 @@ impl Run {
             let total = jt.elapsed().as_secs();
             let (waited_s, ran_s) = split_seconds(total, n.jobs[i].started.as_deref(), box_started.as_deref());
             n.jobs[i].duration_s = Some(total);
-            n.jobs[i].waited_s = Some(waited_s);
-            n.jobs[i].ran_s = Some(ran_s);
+            // A GitHub job mf never saw start: how it split is unknown (mf-91te).
+            let unsplit = n.jobs[i].on_github().is_some() && box_started.is_none();
+            n.jobs[i].waited_s = (!unsplit).then_some(waited_s);
+            n.jobs[i].ran_s = (!unsplit).then_some(ran_s);
+            n.jobs[i].cut_off();
             n.jobs[i].box_started = box_started;
             // Where and how it ran (mf-ern9): its tests' time, and the rest of its running time.
             n.jobs[i].node = facts.node;
             n.jobs[i].warm = facts.warm.map(str::to_string);
             n.jobs[i].test_s = facts.test_s;
-            n.jobs[i].compile_s = facts.test_s.map(|t| ran_s.saturating_sub(t));
+            n.jobs[i].compile_s = facts.test_s.filter(|_| !unsplit).map(|t| ran_s.saturating_sub(t));
             if let Err(e) = self.write(n) {
                 eprintln!("mf ci: {}@{}: writing the CI note for job {}: {e}", self.job.repo, &self.job.sha[..12.min(self.job.sha.len())], self.plan[i].id);
             }
@@ -904,7 +927,13 @@ impl Run {
                     Sandbox::Spawn(r) => Some(r),
                     _ => None,
                 };
-                crate::ci_github::try_job(&ctx, pj, &log, timeout, sandbox, self.spool, &move || my_stop.load(SeqCst))
+                let weak = Arc::downgrade(&self);
+                let tell: crate::ci_github::Tell = Arc::new(move |said| {
+                    if let Some(r) = weak.upgrade() {
+                        r.github_said(i, said);
+                    }
+                });
+                crate::ci_github::try_job(&ctx, pj, &log, timeout, sandbox, self.spool, &move || my_stop.load(SeqCst), &tell)
             }
             _ => None,
         };
@@ -1238,6 +1267,95 @@ impl Run {
         }
         None
     }
+}
+
+/// `why` as one short line: without the address and body an error of GitHub's carries (the job's
+/// log has it whole).
+fn short_why(why: &str) -> String {
+    let line = why.lines().next().unwrap_or_default();
+    let end = ["http://", "https://", "{"].iter().filter_map(|m| line.find(m)).min().unwrap_or(line.len());
+    let said = line[..end].trim_end_matches([' ', ':']);
+    match said.char_indices().nth(80) {
+        Some((at, _)) => format!("{}\u{2026}", said[..at].rsplit_once(' ').map_or(&said[..at], |(a, _)| a)),
+        None => said.to_string(),
+    }
+}
+
+/// What `hear` made of a word from GitHub: whether the note changed, and what becomes of the
+/// job's clock.
+pub(super) struct Heard {
+    pub(super) changed: bool,
+    pub(super) clock: Clock,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Clock {
+    Keep,
+    /// A GitHub machine has it: it has waited until now.
+    Start,
+    /// It runs at mf's after all: its own box starts the clock.
+    Forget,
+}
+
+/// Job `i`'s note, told `said` of it on GitHub (mf-91te). Nothing once the job has ended.
+pub(super) fn hear(n: &mut CiNote, i: usize, said: crate::ci_github::Said) -> Heard {
+    use crate::ci_github::Said;
+    let mut heard = Heard { changed: false, clock: Clock::Keep };
+    if !matches!(n.jobs[i].status.as_str(), "queued" | "running") {
+        return heard;
+    }
+    let before = (n.jobs[i].github.clone(), n.jobs[i].status.clone());
+    let mut g = before.0.clone().unwrap_or_default();
+    let mut started = false;
+    match said {
+        Said::Sent => {
+            g = Default::default();
+            // Whatever the summary said of a box's place is not of this job now.
+            if n.status == "queued" {
+                n.summary = None;
+            }
+        }
+        // The box's result has spoken: no report changes that.
+        Said::There { .. } if g.state.as_deref() == Some("done") => return heard,
+        Said::There { runs, link, timed } => {
+            g.link = link.or(g.link);
+            // A job that had a machine doesn't go back to waiting for one.
+            if let Some(runs) = runs
+                && g.state.as_deref() != Some("running")
+            {
+                g.state = Some(if runs { "running" } else { "waiting" }.into());
+                started = runs;
+                if runs && timed {
+                    heard.clock = Clock::Start;
+                }
+            }
+        }
+        Said::Done { link } => {
+            // The result's run, whatever a report named. A report's link of that same run also
+            // names the attempt: kept.
+            if let Some(link) = link
+                && !g.link.as_ref().is_some_and(|said| said.starts_with(&format!("{link}/")))
+            {
+                g.link = Some(link);
+            }
+            g.state = Some("done".into());
+        }
+        Said::Home(why) => {
+            // It waits for a box of mf's again.
+            if g.state.as_deref() == Some("running") {
+                n.jobs[i].status = "queued".into();
+            }
+            g.state = None;
+            g.home = Some(short_why(&why));
+            heard.clock = Clock::Forget;
+        }
+    }
+    n.jobs[i].github = Some(g);
+    if started {
+        mark_box_started(n, i);
+    }
+    heard.changed = (n.jobs[i].github.clone(), n.jobs[i].status.clone()) != before;
+    heard
 }
 
 /// The job's box has started: it, and its run, are running (mf-8o9.2). True when the note changed.

@@ -7245,3 +7245,11 @@ fn a_refused_merge_is_said_in_words() {
         assert!(!["{", "Object", "String(", "Refused("].iter().any(|bad| got.contains(bad)), "{got}");
     }
 }
+
+/// mf-91te: a job on GitHub waits for no box of mf's, so no stall is read off it.
+#[test]
+fn a_job_on_github_is_never_queued_for_room() {
+    let note: CiNote = serde_json::from_value(json!({ "status": "queued", "run": 10780, "sha": "a", "ref": "refs/heads/x", "started": "2026-12-31T07:00:00Z", "log": "",
+        "jobs": [{ "job": "ci/test", "runs_on": "default", "status": "queued", "started": "2026-12-31T07:00:00Z", "github": { "state": "waiting" } }] })).unwrap();
+    assert_eq!(job_json("r", &note, &note.jobs[0])["state"], "waiting for GitHub");
+}

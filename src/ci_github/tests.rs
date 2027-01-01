@@ -83,6 +83,10 @@ impl Fake {
     }
 }
 
+fn quiet() -> Tell {
+    std::sync::Arc::new(|_| {})
+}
+
 fn git_in(repo: &Path, args: &[&str]) -> String {
     String::from_utf8(git_out(repo, args).unwrap()).unwrap().trim().to_string()
 }
@@ -891,7 +895,7 @@ fn box_says_nothing(_: &BoxRequest) -> String {
 fn send_as(t: &T, a: &Ask, r: Option<&crate::ci_spawn::SpawnRunner>, cmd: fn(&BoxRequest) -> String) -> Option<Result<Outcome>> {
     *BOX_COMMAND.lock().unwrap() = Some(cmd);
     let work = t.f.d.path().join("work");
-    send(a, &t.allowed(), &t.log, r, &never, &work)
+    send(a, &t.allowed(), &t.log, r, &never, &work, &quiet())
 }
 
 #[test]
@@ -1235,7 +1239,7 @@ fn only_the_requeued_spool_lineage_reuses_a_github_verdict_left_before_mfs_note(
     let (gw, asks) = github_gateway(t.f.d.path().join("boxes"), None);
     let runner = runner(gw);
     *BOX_COMMAND.lock().unwrap() = Some(box_passes);
-    let send_to = |a: &Ask, sandbox| send(a, &t.allowed(), &log(a.run), sandbox, &never, &t.f.d.path().join("work"));
+    let send_to = |a: &Ask, sandbox| send(a, &t.allowed(), &log(a.run), sandbox, &never, &t.f.d.path().join("work"), &quiet());
     assert!(matches!(send_to(&first, Some(&runner)), Some(Ok(Outcome::Exited(0)))));
     let old_out = crate::ci::out_dir(&log(first.run));
     std::fs::create_dir_all(&old_out).unwrap();
@@ -1373,7 +1377,7 @@ fn a_second_repo_naming_the_same_github_repo_sends_no_test_box_or_request() {
         queue_run: false,
         retry: None,
     };
-    assert!(try_job(&ctx, &t.job, &t.log, Duration::from_secs(60), Some(&r), None, &never).is_none());
+    assert!(try_job(&ctx, &t.job, &t.log, Duration::from_secs(60), Some(&r), None, &never, &quiet()).is_none());
     assert!(asks.lock().unwrap().is_empty(), "no box asked for: {:?}", asks.lock().unwrap());
     assert!(work.read_dir().is_err() || work.read_dir().unwrap().next().is_none(), "no request written");
     assert!(t.log().contains("other is not listed in github.toml"), "{}", t.log());
@@ -1888,4 +1892,171 @@ fn the_wrapper_uploads_what_mf_looks_for() {
     let action = upload["uses"].as_str().unwrap().strip_prefix("actions/upload-artifact@").unwrap();
     assert!(action.len() == 40 && action.chars().all(|c| c.is_ascii_hexdigit()), "pinned by commit: {action}");
     assert_eq!(upload["with"]["retention-days"].as_u64(), Some(1));
+}
+
+// mf-91te: the GitHub box's reports of its run.
+
+/// GitHub's answers for mf's push of `commit` to `branch`: the run, and its one job.
+fn facts(commit: &str, branch: &str, status: &str, job_status: &str) -> serde_json::Value {
+    let done = job_status == "completed";
+    serde_json::json!({
+        "run": { "id": 77, "run_attempt": 1, "head_sha": commit, "head_branch": branch, "event": "push", "path": WORKFLOW_PATH,
+            "repository": { "full_name": "public/microforge" }, "status": status, "conclusion": if done { Some("success") } else { None } },
+        "jobs": { "jobs": [{ "run_id": 77, "run_attempt": 1, "head_sha": commit, "name": "job", "status": job_status,
+            "conclusion": if done { Some("success") } else { None }, "created_at": "2099-01-01T00:00:00Z", "started_at": "2099-01-01T00:01:00Z",
+            "completed_at": if done { Some("2099-01-01T00:03:00Z") } else { None } }] },
+    })
+}
+
+static HOLD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// A box that reports a run of another commit, then its run running; then, once let go, passed.
+fn box_reports(r: &BoxRequest) -> String {
+    let dir = HOLD.lock().unwrap().clone().unwrap();
+    let say = |name: &str, v: serde_json::Value| format!("printf '%s' '{v}' | curl -sSf --max-time 5 --noproxy '*' --data-binary @- \"$MF_FEED/progress\" >/dev/null 2>&1 && echo '{name} taken' || echo '{name} refused'");
+    let wait = |f: &str| format!("for i in $(seq 600); do [ -e '{}' ] && break; sleep 0.05; done", dir.join(f).display());
+    [
+        say("other", facts(&"e".repeat(40), &r.branch, "in_progress", "in_progress")),
+        say("running", facts(&r.commit, &r.branch, "in_progress", "in_progress")),
+        wait("go"),
+        say("done", facts(&r.commit, &r.branch, "completed", "completed")),
+        box_passes(r),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn the_github_boxs_reports_reach_mf_mid_run_and_at_the_end() {
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let (gw, _) = github_gateway(t.f.d.path().join("boxes"), None);
+    let r = runner(gw);
+    let a = t.ask(&sha, "refs/heads/agent/x");
+    let hold = t.f.d.path().join("hold");
+    std::fs::create_dir_all(&hold).unwrap();
+    *HOLD.lock().unwrap() = Some(hold.clone());
+    let db_root = a.db_root.to_path_buf();
+    let mid = std::thread::spawn(move || {
+        let c = db(&db_root).unwrap();
+        let t0 = Instant::now();
+        let v = loop {
+            if let Ok(Some(v)) = progress::view(&c, "r", 5, "ci/test", 1) {
+                break Some(v);
+            }
+            if t0.elapsed() > Duration::from_secs(20) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let bound: Option<i64> = c.query_row("SELECT run_id FROM github_jobs", [], |r| r.get(0)).unwrap();
+        std::fs::write(hold.join("go"), "").unwrap();
+        (v, bound)
+    });
+    let got = send_as(&t, &a, Some(&r), box_reports).expect("a verdict").unwrap();
+    assert!(matches!(got, Outcome::Exited(0)), "{got:?}");
+    let (mid, bound) = mid.join().unwrap();
+    let mid = serde_json::to_value(mid.expect("a report while the box ran")).unwrap();
+    assert_eq!(bound, None, "a report never binds the run");
+    assert_eq!((mid["state"].as_str(), mid["ref"].as_str(), mid["sha"].as_str()), (Some("running"), Some("refs/heads/agent/x"), Some(sha.as_str())));
+    assert_eq!(mid["link"], "https://github.com/public/microforge/actions/runs/77/attempts/1");
+    assert_eq!(mid["started_at"], "2099-01-01T00:01:00Z");
+    assert!(mid.get("ran_s").is_none() && mid.get("completed_at").is_none() && mid.get("home").is_none(), "{mid}");
+
+    let log = t.log();
+    assert!(log.contains("other refused") && log.contains("running taken") && log.contains("done taken"), "{log}");
+    let c = db(a.db_root).unwrap();
+    let v = serde_json::to_value(progress::view(&c, "r", 5, "ci/test", 1).unwrap().unwrap()).unwrap();
+    assert_eq!((v["state"].as_str(), v["ran_s"].as_u64()), (Some("pass"), Some(120)), "{v}");
+    // The run is the result's.
+    assert_eq!(row(&c, &a).unwrap().unwrap().run_id, Some(77));
+    *BOX_COMMAND.lock().unwrap() = None;
+}
+
+/// A box whose run is queued on GitHub when it ends without a result.
+fn box_queues_and_goes(r: &BoxRequest) -> String {
+    format!("printf '%s' '{}' | curl -sSf --max-time 5 --noproxy '*' --data-binary @- \"$MF_FEED/progress\" >/dev/null", facts(&r.commit, &r.branch, "queued", "queued"))
+}
+
+#[test]
+fn a_job_that_goes_home_keeps_what_github_said_beside_why() {
+    let _one = BOXES.lock().unwrap_or_else(|e| e.into_inner());
+    reset_off();
+    let t = setup();
+    let sha = t.f.commit("agent/x", Some("main"), "a.rs");
+    let (gw, _) = github_gateway(t.f.d.path().join("boxes"), None);
+    let r = runner(gw);
+    let a = t.ask(&sha, "refs/heads/agent/x");
+    assert!(send_as(&t, &a, Some(&r), box_queues_and_goes).is_none(), "it runs here");
+    let c = db(a.db_root).unwrap();
+    let v = serde_json::to_value(progress::view(&c, "r", 5, "ci/test", 1).unwrap().unwrap()).unwrap();
+    assert_eq!(v["state"], "queued", "{v}");
+    assert!(v["home"].as_str().unwrap().contains("no result"), "{v}");
+    assert!(v.get("waits_for").is_none() && v.get("started_at").is_none(), "{v}");
+    // Its branch may still be on GitHub: the row stays for the next box, bound to no run.
+    let row = row(&c, &a).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.run_id), ("pushing", None));
+    *BOX_COMMAND.lock().unwrap() = None;
+}
+
+#[test]
+fn only_a_github_boxs_slot_takes_progress() {
+    let d = tempfile::tempdir().unwrap();
+    let feed = crate::ci_spawn::Feed::shared(0).unwrap();
+    feed.test_add_result_slot("not-a-github-box", d.path(), d.path().join("result")).unwrap();
+    let url = format!("http://127.0.0.1:{}/job/not-a-github-box", feed.port);
+    let e = progress::post(Some(&url), &serde_json::json!({})).unwrap_err();
+    assert!(e.to_string().starts_with("curl "), "{e:#}");
+}
+
+#[test]
+fn the_box_tells_mf_only_what_changes_and_asks_no_more_once_a_runner_has_the_job() {
+    let commit = "c".repeat(40);
+    let gh = Fake::passing();
+    let now = std::sync::Mutex::new(("queued", "queued"));
+    let asked = AtomicUsize::new(0);
+    let told = std::sync::Mutex::new(vec![]);
+    let deaf = AtomicBool::new(false);
+    let ask = |_| {
+        asked.fetch_add(1, Ordering::SeqCst);
+        let (run, job) = *now.lock().unwrap();
+        let mut v = facts(&commit, "mf/r/5/x", run, job);
+        v["jobs"]["jobs"][0]["steps"] = serde_json::json!(["x".repeat(100_000)]);
+        Ok(v["jobs"].clone())
+    };
+    let post = |v: &serde_json::Value| {
+        if deaf.load(Ordering::SeqCst) {
+            bail!("no answer");
+        }
+        told.lock().unwrap().push(v.clone());
+        Ok(())
+    };
+    let tell = progress::Reporting::new(gh.as_ref(), "public/microforge", Duration::ZERO, &ask, &post);
+    let look = |run: &str, job: &'static str, as_run: &'static str| {
+        *now.lock().unwrap() = (as_run, job);
+        let x = GhRun { id: 77, head_sha: commit.clone(), head_branch: None, path: WORKFLOW_PATH.into(), event: "push".into(), status: run.into(), conclusion: None, html_url: String::new(), run_attempt: 1 };
+        tell.tell(&x);
+        (asked.load(Ordering::SeqCst), told.lock().unwrap().len())
+    };
+    assert_eq!(look("queued", "queued", "queued"), (1, 1));
+    assert_eq!(look("queued", "queued", "queued"), (2, 1), "asked again, nothing new to say");
+    // A report mf didn't take is sent at the next look.
+    deaf.store(true, Ordering::SeqCst);
+    assert_eq!(look("in_progress", "in_progress", "in_progress"), (3, 1));
+    deaf.store(false, Ordering::SeqCst);
+    assert_eq!(look("in_progress", "in_progress", "in_progress"), (4, 2));
+    assert_eq!(look("in_progress", "in_progress", "in_progress"), (4, 2), "a runner has it: nothing to ask");
+    assert_eq!(look("completed", "completed", "completed"), (5, 3));
+    let last = told.lock().unwrap()[2].to_string();
+    assert!(last.len() < 2048 && !last.contains("steps"), "{last}");
+
+    // With no runner yet, an unchanged run's jobs are not asked for at every look.
+    asked.store(0, Ordering::SeqCst);
+    *now.lock().unwrap() = ("queued", "queued");
+    let slow = progress::Reporting::new(gh.as_ref(), "public/microforge", Duration::from_secs(600), &ask, &post);
+    for status in ["queued", "queued", "queued", "in_progress"] {
+        slow.tell(&GhRun { id: 77, head_sha: commit.clone(), head_branch: None, path: WORKFLOW_PATH.into(), event: "push".into(), status: status.into(), conclusion: None, html_url: String::new(), run_attempt: 1 });
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "once, and once more when the run changed");
 }

@@ -32,6 +32,9 @@ pub struct Wait {
     /// The job it is about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// The job's GitHub run (mf-91te).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
     /// Whether it belongs at the top of the queue page: something is held up that somebody may
     /// wonder about. A job running as usual, or a branch waiting for its own agent, says it only
     /// in its own row.
@@ -43,7 +46,7 @@ fn rfc(t: i64) -> Option<String> {
 }
 
 fn wait(kind: &'static str, text: String, since: Option<i64>, listed: bool) -> Wait {
-    Wait { kind, text, since: since.and_then(rfc), until: None, run: None, commit: None, job: None, listed }
+    Wait { kind, text, since: since.and_then(rfc), until: None, run: None, commit: None, job: None, link: None, listed }
 }
 
 /// Unix seconds of an RFC 3339 time, as notes and the store keep them.
@@ -78,6 +81,9 @@ pub struct Job {
     /// When it was started by mf (on GitHub, all it knows until the end).
     pub started: Option<i64>,
     pub github: bool,
+    /// On GitHub, what mf last heard of it there: "waiting" or "running" (mf-91te).
+    pub there: Option<String>,
+    pub link: Option<String>,
     pub node: Option<String>,
     /// When its time limit ends it, as the box's watch counts it.
     pub ends_at: Option<i64>,
@@ -136,8 +142,14 @@ fn job_wait(job: &Job, run: Option<u64>, now: i64) -> Option<Wait> {
         return Some(w);
     }
     if job.github {
-        // mf learns when a GitHub job started only at its end (mf-91te): never called slow.
-        let mut w = wait("github", format!("{name} is on GitHub; the time includes waiting there."), job.started, false);
+        // Never called slow: how long GitHub takes is not mf's to judge (mf-91te).
+        let text = match job.there.as_deref() {
+            Some("waiting") => format!("{name} waits for GitHub's machine."),
+            Some("running") => format!("{name} runs on GitHub."),
+            _ => format!("{name} is on GitHub."),
+        };
+        let mut w = wait("github", text, job.started, false);
+        w.link = job.link.clone();
         w.run = run;
         return Some(w);
     }
@@ -180,11 +192,11 @@ fn refused(raw: &str) -> String {
 /// What a queued or running run waits for: its jobs going now and, beside them, a job that waits
 /// for a box.
 pub fn ci_waits(ci: &Ci, now: i64) -> Vec<Wait> {
-    let mut out: Vec<Wait> = ci.jobs.iter().filter(|j| j.status == "running").filter_map(|j| running(j, ci.run, now)).collect();
+    let mut out: Vec<Wait> = ci.jobs.iter().filter(|j| j.status == "running" || (j.github && j.status == "queued")).filter_map(|j| running(j, ci.run, now)).collect();
     // The line first: it says why a box is missing.
     if let Some(line) = &ci.line {
         // Since its job began waiting for the box, which the note keeps; none when it doesn't say.
-        let since = ci.jobs.iter().filter(|j| j.status == "queued" && j.box_started.is_none()).filter_map(|j| j.started).min();
+        let since = ci.jobs.iter().filter(|j| j.status == "queued" && !j.github && j.box_started.is_none()).filter_map(|j| j.started).min();
         let (kind, text) = match (&line.pending, &line.refused) {
             (Some(said), _) => ("room", format!("Waits for a box: {}.", said.trim_end_matches('.'))),
             (None, Some(raw)) => ("room", format!("Waits for a box: {}.", refused(raw))),

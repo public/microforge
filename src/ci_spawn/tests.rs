@@ -469,7 +469,7 @@
         let log = Arc::new(Mutex::new(std::fs::File::create(dir.path().join("log")).unwrap()));
         feed.slots.lock().unwrap().insert(
             secret.clone(),
-            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default(), progress: None },
         );
         {
             let mut g = feed.slots.lock().unwrap();
@@ -1104,6 +1104,7 @@
             stop: None,
             origin_fetches: fetches.clone(),
             warm: Default::default(),
+            progress: None,
         });
         let held: Vec<OriginFetch> = (0..ORIGIN_FETCHES_MAX).map(|_| OriginFetch::take(&fetches).unwrap()).collect();
         assert_eq!(origin_refs(&feed, "s3cret"), 503, "every place is taken");
@@ -1182,6 +1183,7 @@
             stop: None,
             origin_fetches: Default::default(),
             warm: Default::default(),
+            progress: None,
         });
         // A v0 stateless fetch of the head, with no filter: everything it reaches.
         let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
@@ -1213,7 +1215,7 @@
         let log = Arc::new(Mutex::new(std::fs::File::create(dir.join(format!("{secret}.log"))).unwrap()));
         feed.slots.lock().unwrap().insert(
             secret.into(),
-            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, over: Default::default(), exit: None, fetched: false, result: result.map(upload_slot), out: out.map(upload_slot), node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, over: Default::default(), exit: None, fetched: false, result: result.map(upload_slot), out: out.map(upload_slot), node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default(), progress: None },
         );
     }
 
@@ -1514,6 +1516,7 @@
             stop: None,
             origin_fetches: Default::default(),
             warm: Default::default(),
+            progress: None,
         });
         // As a box's run.sh sets it up: the forge's own URL goes to the feed.
         let cfg = GitConfig { urls: vec!["https://home1.local:20000/git/".into()], reads: [("ma".to_string(), vec!["pen".to_string()])].into() };
@@ -1616,6 +1619,7 @@
             git: None,
             origin_fetches: Default::default(),
             warm: Default::default(),
+            progress: None,
         });
         let get = |p: &str| ureq::get(&format!("http://127.0.0.1:{}{p}", feed.port)).call();
         assert_eq!(get("/job/s3cret/payload").unwrap().into_string().unwrap(), "payload");
@@ -1651,6 +1655,7 @@
             git: None,
             origin_fetches: Default::default(),
             warm: Default::default(),
+            progress: None,
         });
         let alive = || ureq::get(&format!("http://127.0.0.1:{}/job/s3cret/alive", feed.port)).call();
         assert_eq!(alive().unwrap().status(), 200, "a run that still wants its box");
@@ -3413,6 +3418,7 @@
             git: None,
             origin_fetches: Default::default(),
             warm: Default::default(),
+            progress: None,
         };
         let make = |name: &str| {
             let d = t.path().join(name);

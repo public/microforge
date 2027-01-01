@@ -2423,6 +2423,8 @@ impl Forge {
                 j.waited_s = None;
                 j.ran_s = None;
                 j.box_started = None;
+                // Nor whether it was on GitHub (mf-91te).
+                j.github = None;
                 // Nor where and how it ran (mf-ern9).
                 j.node = None;
                 j.warm = None;

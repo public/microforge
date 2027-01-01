@@ -79,6 +79,21 @@ impl CiNote {
     }
 }
 
+/// What mf knows of a job on GitHub (mf-91te). Every field may be unknown.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct JobGithub {
+    /// "waiting" (for GitHub's machine), "running" or "done". Absent when mf doesn't know, and on
+    /// a job that ended with no verdict of GitHub's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// GitHub's run, built from the allowed repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Why it ran at mf's after all, in one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+}
+
 /// One job of a commit's CI run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JobResult {
@@ -142,6 +157,9 @@ pub struct JobResult {
     pub node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm: Option<String>,
+    /// Set for a job mf sent, or meant to send, to GitHub (mf-91te).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<JobGithub>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +174,23 @@ pub struct JobResult {
     /// note and for a skipped job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_on_error: Option<bool>,
+}
+
+impl JobResult {
+    /// Nothing watches this job any more (a restart, or its run ended without it): what was last
+    /// heard of it waiting or running on GitHub is no longer known (mf-91te).
+    pub fn cut_off(&mut self) {
+        if let Some(g) = &mut self.github
+            && g.state.as_deref() != Some("done")
+        {
+            g.state = None;
+        }
+    }
+
+    /// What GitHub has of it, unless it runs at mf's.
+    pub fn on_github(&self) -> Option<&JobGithub> {
+        self.github.as_ref().filter(|g| g.home.is_none())
+    }
 }
 
 /// A running job's report so far, from its marked log lines (mf-h97j).

@@ -387,7 +387,7 @@ fn covered_by_main_head(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, repo:
         warnings: vec![],
         live: None,
         node: None,
-        warm: None,
+        warm: None, github: None,
         compile_s: None,
         test_s: None,
         cause: None,
@@ -443,7 +443,7 @@ fn queued_job(j: &PlannedJob, attempt: u32) -> JobResult {
         warnings: vec![],
         live: None,
         node: None,
-        warm: None,
+        warm: None, github: None,
         compile_s: None,
         test_s: None,
         cause: None,
@@ -465,6 +465,7 @@ fn match_to_plan(note: &mut CiNote, plan: &[PlannedJob]) {
         None => queued_job(j, 1),
     }).collect();
     for j in old.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
+        j.cut_off();
         j.status = "error".into();
         j.summary = Some("mf restarted during this run and no longer plans this job for it: run it again".into());
         j.cause = Some(crate::ci_causes::INTERRUPTED.into());
@@ -600,6 +601,7 @@ fn plan_run(forge: &Arc<Forge>, job: &Job, spool: Option<i64>, resume: Option<Re
         }
         // A run a restart took over may have jobs under way: they end with it, and their boxes.
         for j in note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
+            j.cut_off();
             j.status = "error".into();
             j.summary = Some(why.clone());
         }

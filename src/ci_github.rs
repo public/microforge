@@ -1413,7 +1413,10 @@ pub fn github_box_main(req_path: &Path, out: &Path) -> Result<()> {
         return Ok(());
     }
     let gh = Http::new(&req.repo, object_format(&req.commit))?;
-    let r = github_box(&gh, req_path, out, PATIENCE)?;
+    let jobs = |id| gh.jobs(id);
+    let feed = std::env::var("MF_FEED").ok();
+    let post = |body: &serde_json::Value| progress::post(feed.as_deref(), body);
+    let r = github_box(&progress::Reporting::new(&gh, &req.repo, progress::ASK_AGAIN, &jobs, &post), req_path, out, PATIENCE)?;
     eprintln!("mf ci github-box: {}{}", r.conclusion, r.why.map(|w| format!(": {w}")).unwrap_or_default());
     Ok(())
 }
@@ -1570,6 +1573,11 @@ impl Http {
 
     fn get(&self, path: &str) -> Result<serde_json::Value> {
         self.get_limited(path, Duration::from_secs(60))
+    }
+
+    /// Run `id`'s jobs as GitHub lists them (mf-91te).
+    fn jobs(&self, id: u64) -> Result<serde_json::Value> {
+        self.get_limited(&format!("/actions/runs/{id}/jobs?per_page=2"), Duration::from_secs(15))
     }
 
     fn get_limited(&self, path: &str, limit: Duration) -> Result<serde_json::Value> {
@@ -1974,10 +1982,26 @@ exit "$c"
     Ok(())
 }
 
+/// What a job's run is told of it on GitHub (mf-91te).
+pub(crate) enum Said {
+    /// It goes there now.
+    Sent,
+    /// The GitHub box's report: `runs` once a GitHub machine has the job, `timed` when this mf saw
+    /// the job from its start, so its own clock says how long it waited.
+    There { runs: Option<bool>, link: Option<String>, timed: bool },
+    /// GitHub's verdict is the job's.
+    Done { link: Option<String> },
+    /// It runs at mf's after all, and why.
+    Home(String),
+}
+
+pub(crate) type Tell = std::sync::Arc<dyn Fn(Said) + Send + Sync>;
+
 /// ci's one call (mf-200p): the job's outcome from GitHub, or None to run it here as before. The
 /// GitHub work is a box of its own (`sandbox`'s spawn), never mf's process: mf decides and builds
 /// the commit, the box pushes it, waits for its run, and hands back the verdict.
-pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, timeout: Duration, sandbox: Option<&crate::ci_spawn::SpawnRunner>, spool: Option<i64>, stop: &dyn Fn() -> bool) -> Option<Result<Outcome>> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, timeout: Duration, sandbox: Option<&crate::ci_spawn::SpawnRunner>, spool: Option<i64>, stop: &dyn Fn() -> bool, tell: &Tell) -> Option<Result<Outcome>> {
     // Cheap first: most repos and jobs never ask.
     let s = match Setting::load(ctx.repo) {
         Ok(Some(s)) => s,
@@ -1997,6 +2021,7 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
         Ok(None) => return None,
         Err(why) => {
             say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));
+            tell(Said::Home(why.to_string()));
             return None;
         }
     };
@@ -2008,6 +2033,7 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
             Ok(q) => q,
             Err(e) => {
                 say(log, &format!("microforge: runs here, not on GitHub: its merge queue is unreadable, so which branches it holds is unknown: {e:#}\n"));
+                tell(Said::Home("its merge queue is unreadable".into()));
                 return None;
             }
         },
@@ -2016,6 +2042,7 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
         Ok(lineage) => lineage,
         Err(e) => {
             say(log, &format!("microforge: runs here, not on GitHub: reading its restart lineage: {e:#}\n"));
+            tell(Said::Home("mf couldn't read its restart lineage".into()));
             return None;
         }
     };
@@ -2035,7 +2062,7 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
         db_root: &ctx.forge.root.dir,
         queue_branches: &queue,
     };
-    send(&a, &s, log, sandbox, stop, ctx.work)
+    send(&a, &s, log, sandbox, stop, ctx.work, tell)
 }
 
 /// The branches in `repo`'s merge queue. Err when mf.db can't be read: never an empty queue.
@@ -2121,12 +2148,14 @@ fn record_remote_end(row: &mut Row, read: &BoxRead) {
 
 /// `try_job`'s job, once it is one its repo sends: Some(its outcome), or None to run it here.
 /// `work`: where its box's directory goes.
-fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool, work: &Path) -> Option<Result<Outcome>> {
+fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::SpawnRunner>, stop: &dyn Fn() -> bool, work: &Path, tell: &Tell) -> Option<Result<Outcome>> {
     use crate::ci_spawn::{Child, Feed, Nodes, STOPPED};
     let home = |why: &str| {
         say(log, &format!("microforge: runs here, not on GitHub: {why}\n"));
+        tell(Said::Home(why.to_string()));
         None
     };
+    let link_of = |run: u64| format!("https://github.com/{}/actions/runs/{run}", s.repo);
     let (job, timeout) = (a.job, a.timeout);
     let c = match db(a.db_root) {
         Ok(c) => c,
@@ -2139,6 +2168,7 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
             Some(v) => {
                 artifact::reuse_evidence(a, result.run, log);
                 say(log, &format!("microforge: reusing GitHub run {}'s {} from interrupted mf run {}\n", result.run_id, v.word(), result.run));
+                tell(Said::Done { link: Some(link_of(result.run_id)) });
                 Some(Ok(v.outcome()))
             }
             None => home("the interrupted job's GitHub run ended without a verdict"),
@@ -2184,13 +2214,17 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
             say(log, &format!("microforge: mf stopped while job {} of run {run} was on GitHub ({}): waiting for that run, pushing nothing: branch {} commit {}\n", job.id, s.repo, req.branch, req.commit));
         }
     }
+    tell(Said::Sent);
+    // The GitHub box's own place in the line is not the job's.
+    let elsewhere = crate::ci_line::elsewhere(a.repo_name, a.run, &job.id);
+    let to = progress::sink(&c, a, s, &row, tell.clone(), !req.pickup);
     let zone = box_zone(s);
     let child = Child { name: BOX_NAME, image: None, memory: BOX_MEMORY, cpus: 1, reach: &[], job_box: false, nodes: Nodes::default(), git: None, memory_reserve: Some(BOX_MEMORY_RESERVE_MB), cpus_reserve: Some(BOX_CPUS_RESERVE), warm: &[], zone: Some(&zone) };
     let result = tmp.path().join("result.json");
     let out_tar = tmp.path().join(artifact::BOX_TAR);
     let end = Feed::shared(r.feed_port).and_then(|f| {
         f.offer_to_children(&r.gateway)?;
-        crate::ci_spawn::run_bounded(r, f, &child, &dir, log, timeout + BOX_EXTRA, Some(&result), Some(&out_tar), ROOM_WAIT)
+        crate::ci_spawn::with_progress(to, || crate::ci_spawn::run_bounded(r, f, &child, &dir, log, timeout + BOX_EXTRA, Some(&result), Some(&out_tar), ROOM_WAIT))
     });
     let got = match receive_box(end, &result, &req) {
         Ok(read) => {
@@ -2211,8 +2245,12 @@ fn send(a: &Ask, s: &Allowed, log: &Path, sandbox: Option<&crate::ci_spawn::Spaw
         eprintln!("mf ci: {}: job {}: recording its GitHub box's result: {e:#}", a.repo_name, job.id);
     }
     drop(taken);
+    drop(elsewhere);
     match got {
-        Ok(v) => Some(Ok(v.outcome())),
+        Ok(v) => {
+            tell(Said::Done { link: row.run_id.map(link_of) });
+            Some(Ok(v.outcome()))
+        }
         Err(_) if stop() => Some(Err(anyhow::anyhow!("{STOPPED}"))),
         Err(why) => {
             eprintln!("mf ci: {}@{}: job {} runs here, not on GitHub: {why}", a.repo_name, &a.sha[..12.min(a.sha.len())], job.id);
@@ -2229,6 +2267,7 @@ use artifact::OutSaid;
 pub mod push_main;
 pub mod import;
 pub mod import_poll;
+mod progress;
 
 #[cfg(test)]
 mod tests;

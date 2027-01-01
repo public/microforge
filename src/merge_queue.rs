@@ -2543,7 +2543,14 @@ fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
     let box_started = j.box_started.clone().or_else(|| crate::ci::job_box_started(repo, note.run, &j.job));
     // A job a drain holds says who paused CI and until when (mf-zo62), not "queued for room".
     let paused = crate::ci_drain::paused().map(|z| z.said);
+    let there = j.on_github().and_then(|g| g.state.as_deref());
     let state = match j.status.as_str() {
+        // On GitHub it waits for no box of mf's, and a drain holds none of it (mf-91te).
+        "running" | "queued" if j.on_github().is_some() => match there {
+            Some("waiting") => "waiting for GitHub",
+            Some("running") => "running on GitHub",
+            _ => "on GitHub",
+        },
         "running" | "queued" if box_started.is_none() && paused.is_some() && (j.status == "running" || j.started.is_some()) => paused.as_deref().unwrap_or_default(),
         "pass" if !j.warnings.is_empty() => "passed with warnings",
         "pass" => "passed",
@@ -2567,6 +2574,7 @@ fn job_json(repo: &str, note: &CiNote, j: &crate::base::JobResult) -> Value {
         "ran_s": j.ran_s,
         "duration_s": j.duration_s,
         "run": j.run,
+        "github": j.github,
     })
 }
 

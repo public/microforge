@@ -898,7 +898,26 @@ fn timed_parts(waited_s: Option<u64>, ran_s: Option<u64>, duration_s: Option<u64
 /// Why a job hasn't started, under its line in `mf ci status`: held by a drain, who paused CI and
 /// until when (mf-zo62), not "queued for room"; then its start attempts (mf-pg06.17).
 fn start_lines(j: &Value) -> Vec<String> {
-    j["paused"]["said"].as_str().map(str::to_string).into_iter().chain(attempt_lines(j)).collect()
+    github_line(j).into_iter().chain(j["paused"]["said"].as_str().map(str::to_string)).chain(attempt_lines(j)).collect()
+}
+
+/// What a job has to do with GitHub (mf-91te): its state there and the run's link, or why it ran
+/// at mf's instead.
+fn github_line(j: &Value) -> Option<String> {
+    let g = j.get("github").filter(|g| g.is_object())?;
+    if let Some(why) = g["home"].as_str() {
+        return Some(format!("not on GitHub: {why}"));
+    }
+    // Waiting and running are said only of a job that still is.
+    let live = matches!(j["status"].as_str(), Some("queued" | "running"));
+    let state = match g["state"].as_str().filter(|s| live || *s == "done") {
+        Some("waiting") => ": waiting for GitHub's machine",
+        Some("running") => ": running",
+        Some("done") => ": done",
+        _ => "",
+    };
+    let link = g["link"].as_str().map(|l| format!(" {l}")).unwrap_or_default();
+    Some(format!("GitHub{state}{link}"))
 }
 
 /// A job's start attempts (mf-pg06.17), one line each, when there is something to say: more than
@@ -1471,6 +1490,11 @@ mod tests {
         assert!(attempt_lines(&json!({})).is_empty());
         let held = json!({ "paused": { "said": "paused by oval until 17:35 UTC: CI is draining" }, "attempts": [at(1, false, "no room: x")] });
         assert_eq!(start_lines(&held), ["paused by oval until 17:35 UTC: CI is draining", "start 1 at 16:04:11 on n1: no room: x"], "a drain's pause first");
+        let there = json!({ "status": "queued", "github": { "state": "waiting", "link": "https://github.com/o/r/actions/runs/7" } });
+        assert_eq!(start_lines(&there), ["GitHub: waiting for GitHub's machine https://github.com/o/r/actions/runs/7"]);
+        let ended = json!({ "status": "error", "github": { "state": "running" } });
+        assert_eq!(start_lines(&ended), ["GitHub"]);
+        assert_eq!(start_lines(&json!({ "github": { "home": "no verdict" } })), ["not on GitHub: no verdict"]);
     }
 
     #[test]

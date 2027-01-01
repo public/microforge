@@ -664,12 +664,31 @@ pub fn line_for(gateway: &str) -> Arc<Line> {
     LINES.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner).entry(gateway.to_string()).or_insert_with(Line::new).clone()
 }
 
+static ELSEWHERE: Mutex<Vec<(String, u64, String)>> = Mutex::new(Vec::new());
+
+/// Keeps `job` out of what a run says of its place while it lives: the job is on GitHub, and only
+/// the box that waits for it there is in the line (mf-91te).
+pub struct Elsewhere((String, u64, String));
+
+pub fn elsewhere(repo: &str, run: u64, job: &str) -> Elsewhere {
+    let key = (repo.to_string(), run, job.to_string());
+    ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner).push(key.clone());
+    Elsewhere(key)
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != self.0);
+    }
+}
+
 /// Where a run's first job stands in line (mf-8o9.2): its place (1 is next), what its box needs and
 /// the last refusal's text, or None when none of the run's jobs is in a line.
 pub fn waiting_for(repo: &str, run: u64) -> Option<(usize, String, Option<Said>)> {
     let now = Instant::now();
     let lines: Vec<Arc<Line>> = LINES.get().map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()).unwrap_or_default();
-    let mine = |i: &Item| i.label.as_ref().is_some_and(|(r, n, _)| r == repo && *n == run);
+    let away = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mine = |i: &Item| i.label.as_ref().is_some_and(|l| l.0 == repo && l.1 == run && !away.contains(l));
     lines
         .iter()
         .filter_map(|l| {
@@ -717,7 +736,8 @@ pub fn set_pending(repo: &str, run: u64, job: &str, said: Option<&str>) {
 
 /// A run's job with a spawn pending without a run (mf-hg1.3): what wicket's answer was and when.
 pub fn pending(repo: &str, run: u64) -> Option<Said> {
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(r, n, ..)| r == repo && *n == run).map(|(_, _, _, s)| s.clone()).min_by_key(|(_, t)| *t)
+    let away = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(r, n, j, _)| r == repo && *n == run && !away.iter().any(|(a, b, c)| a == r && b == n && c == j)).map(|(_, _, _, s)| s.clone()).min_by_key(|(_, t)| *t)
 }
 
 /// Moves the jobs of run `run` of `repo` that wait for room (or a place to prepare) to the front of

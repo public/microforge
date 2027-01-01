@@ -285,6 +285,7 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
             }
             let mut resume_note = note;
             resume_note.worker = Some(me().to_string());
+            resume_note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")).for_each(JobResult::cut_off);
             if let Err(e) = crate::forge::InProcess::new(forge).post_result(&name, &resume_note) {
                 eprintln!("mf ci: {name}@{sha}: taking over an unwanted run: {e:?}");
                 continue;
@@ -400,6 +401,8 @@ pub(crate) fn adopt_boxes(forge: &Forge, alive: &[String]) -> (Vec<BoxAdoption>,
         // Its boxes run, whatever the note said when the old server stopped.
         resume_note.status = "running".into();
         for j in resume_note.jobs.iter_mut().filter(|j| matches!(j.status.as_str(), "queued" | "running")) {
+            // An adopted box can't report.
+            j.cut_off();
             if running_job(&j.job) || ended_job(&j.job) {
                 j.status = "running".into();
             } else {
@@ -899,6 +902,7 @@ pub(crate) fn after_failed_run(forge: &Forge, job: &Job, id: i64, err: &anyhow::
     };
     let (why, was) = (format!("mf couldn't run this: {err:#} (mf ci run reruns it)"), n.status.clone());
     for j in n.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
+        j.cut_off();
         j.status = "error".into();
         j.summary = Some(why.clone());
         j.mf_setup = Some(true);
@@ -1080,6 +1084,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
     }
     if again && !capped {
         for j in note.jobs.iter_mut().filter(|j| j.status == "queued" || j.status == "running") {
+            j.cut_off();
             j.status = "queued".into();
             j.summary = Some(REQUEUED.into());
         }
@@ -1100,6 +1105,7 @@ fn interrupted_one(forge: &Forge, since: chrono::DateTime<chrono::Utc>, alive: &
             "running" => INTERRUPTED.into(),
             _ => "not run: the server stopped during this run".into(),
         });
+        j.cut_off();
         j.status = "error".into();
         j.cause = Some(crate::ci_causes::INTERRUPTED.into());
     }

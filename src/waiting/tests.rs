@@ -53,12 +53,22 @@ fn what_mf_doesnt_know_of_a_job_is_left_out() {
 }
 
 #[test]
-fn a_github_job_counts_its_waiting_there_and_is_never_slow() {
+fn a_github_job_is_never_slow() {
     let j = job(|j| (j.github, j.box_started, j.started) = (true, None, Some(NOW - 300 * MIN)));
     let w = only(ci_waits(&ci_of(j), NOW));
     assert_eq!((w.kind, w.listed), ("github", false));
-    assert_eq!(w.text, "ci/test is on GitHub; the time includes waiting there.");
+    assert_eq!(w.text, "ci/test is on GitHub.");
     assert_eq!(w.since.as_deref(), Some("2026-12-26T07:00:00Z"));
+}
+
+#[test]
+fn a_job_waiting_for_githubs_machine_doesnt_wait_for_a_box_or_a_worker() {
+    let j = job(|j| (j.github, j.status, j.there, j.box_started, j.started) = (true, "queued".into(), Some("waiting".into()), None, Some(NOW - 30 * MIN)));
+    let mut ci = ci_of(j);
+    // Its run's row is still in the spool while it goes.
+    ci.spool = Some(Spool { place: 1, of: 1, claimed: true, put_back: None, queued_at: Some(NOW - 30 * MIN) });
+    let w = only(ci_waits(&ci, NOW));
+    assert_eq!((w.kind, w.text.as_str()), ("github", "ci/test waits for GitHub's machine."));
 }
 
 #[test]

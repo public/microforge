@@ -20,6 +20,7 @@ mod ci_attempts;
 mod ci_drain;
 mod ci_evidence;
 mod ci_github;
+mod ci_github_status;
 mod ci_results;
 mod ci_settings;
 #[allow(dead_code)] // mf-8v23: integrated after the durable attempt state is in place.

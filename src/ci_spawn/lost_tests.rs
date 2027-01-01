@@ -468,7 +468,7 @@ fn a_box_name_has_an_id_of_its_own_and_nothing_of_a_secret() {
     let feed = Feed::start(0).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
-    feed.slots.lock().unwrap().insert("k3y".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert("k3y".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default(), progress: None });
     let (s0, n0) = feed.current_box("k3y");
     assert_eq!(s0, "k3y");
     assert!(feed.revoke_unfetched("k3y"));
@@ -613,7 +613,7 @@ fn a_known_run_whose_deadline_probe_never_answers_is_asked_for_again_after_90_se
     let feed = Feed::start(0).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let log = Arc::new(Mutex::new(File::create(dir.path().join("l")).unwrap()));
-    feed.slots.lock().unwrap().insert("s-probe".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log: log.clone(), over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert("s-probe".into(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.path().join("p"))), log: log.clone(), over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default(), progress: None });
     let now = Instant::now();
     let mut w = Watch {
         secret: "s-probe".into(), box_secret: "s-probe".into(), record: None, run: Some("run_01stuck".into()),
@@ -941,7 +941,7 @@ fn a_payload_fetch_claims_its_slot_atomically_against_revocation() {
     let secret = "s-old".to_string();
     feed.slots.lock().unwrap().insert(
         secret.clone(),
-        Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(payload)), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+        Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(payload)), log, over: Default::default(), exit: None, fetched: false, result: None, out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default(), progress: None },
     );
     let (hit_tx, hit_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();

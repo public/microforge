@@ -296,6 +296,14 @@ pub(crate) fn clear_current_job() {
     CURRENT_JOB.with(|c| *c.borrow_mut() = None);
 }
 
+/// Records that `job`'s GitHub machine has it, told by a thread that isn't the job's (mf-91te).
+pub(crate) fn box_started_for(repo: &str, run: u64, job: &str) {
+    let mut v = BOX_STARTED.lock().unwrap();
+    if !v.iter().any(|(r, n, j, _)| r == repo && *n == run && j == job) {
+        v.push((repo.into(), run, job.into(), crate::base::now()));
+    }
+}
+
 /// Takes a job's live box start once its outcome is written to the note.
 pub(crate) fn take_box_started(repo: &str, run: u64, job: &str) -> Option<String> {
     let mut v = BOX_STARTED.lock().unwrap();
@@ -872,6 +880,8 @@ struct Slot {
     result: Option<Arc<UploadSlot>>,
     /// Where a box's `out` upload (its $MF_OUT, mf-pvx.1) goes, if it may send one.
     out: Option<Arc<UploadSlot>>,
+    /// Who takes its box's `progress` reports, if it may send them.
+    progress: Option<Progress>,
     /// The node its box ran on (mf-30k): spawn's answer, else the box's run_finished; None when
     /// this wicket names neither (an older one).
     node: Option<String>,
@@ -1019,6 +1029,30 @@ pub struct BoxJob {
 
 thread_local! {
     static BOX_JOB: std::cell::RefCell<Option<BoxJob>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Takes a box's progress report (mf-91te): Err for one that isn't of its job.
+pub(crate) type Progress = Arc<dyn Fn(&[u8]) -> std::result::Result<(), String> + Send + Sync>;
+
+/// The most of one progress report mf reads.
+pub(crate) const PROGRESS_MAX: u64 = 64 << 10;
+
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<Progress>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the boxes it starts allowed to report progress, to `to`: the GitHub box's alone.
+pub(crate) fn with_progress<T>(to: Progress, f: impl FnOnce() -> T) -> T {
+    // Cleared however `f` ends: a later box on this thread must not report to this job.
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            PROGRESS.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    PROGRESS.with(|p| *p.borrow_mut() = Some(to));
+    let _clear = Clear;
+    f()
 }
 
 /// Runs `f` with a spawned box's record saying whose job it is.
@@ -1342,6 +1376,7 @@ impl Feed {
                 git: None,
                 origin_fetches: Default::default(),
                 warm: Default::default(),
+                progress: None,
             },
         );
         // A real box has survive_parent's hour. A test's is shorter, but long enough that a loaded
@@ -1373,7 +1408,7 @@ impl Feed {
         let log = Arc::new(Mutex::new(File::create(dir.join(format!("{secret}.log")))?));
         self.slots.lock().unwrap().insert(
             secret.into(),
-            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, over: Default::default(), exit: None, fetched: false, result: Some(upload_slot(result)), out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default() },
+            Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::File(dir.join("p"))), log, over: Default::default(), exit: None, fetched: false, result: Some(upload_slot(result)), out: None, node: None, received: Default::default(), stop: None, git: None, origin_fetches: Default::default(), warm: Default::default(), progress: None },
         );
         Ok(())
     }
@@ -1779,9 +1814,9 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
             // that has the job.
             mark_fetched = roots.lock().unwrap().get(&secret).cloned();
         }
-        Some((s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone(), s.over.clone()))
+        Some((s.payload.clone(), s.log.clone(), s.result.clone(), s.received.clone(), s.out.clone(), s.stop.clone(), s.over.clone(), s.progress.clone()))
     };
-    let Some((payload, log, result, received, out, stop, over)) = found else {
+    let Some((payload, log, result, received, out, stop, over, progress)) = found else {
         respond_best_effort(req, not_found());
         return;
     };
@@ -1869,6 +1904,33 @@ fn serve(slots: &Mutex<HashMap<String, Slot>>, roots: &Mutex<HashMap<String, std
             };
             let resp = upload_response(&dest, result_max, &mut req, false);
             respond_best_effort(req, resp);
+        }
+        // The GitHub box's facts of its run, as they change (mf-91te).
+        "progress" => {
+            let Some(to) = progress else {
+                respond_best_effort(req, not_found());
+                return;
+            };
+            let mut body = Vec::new();
+            let read = std::io::Read::read_to_end(&mut std::io::Read::take(req.as_reader(), PROGRESS_MAX + 1), &mut body);
+            let (status, said) = match read {
+                Err(_) => (400, "unreadable\n"),
+                Ok(_) if body.len() as u64 > PROGRESS_MAX => (413, "too big\n"),
+                Ok(_) => {
+                    // A body held back past the job's end is dropped: `close_slot` sets `over`
+                    // under this lock, so nothing is taken after it.
+                    let _log = log.lock().unwrap();
+                    if over.load(std::sync::atomic::Ordering::SeqCst) {
+                        (404, "over\n")
+                    } else if let Err(e) = to(&body) {
+                        eprintln!("mf ci: a GitHub box's progress: {e}");
+                        (409, "refused\n")
+                    } else {
+                        (200, "ok\n")
+                    }
+                }
+            };
+            respond_best_effort(req, crate::http::Response::from_string(said).with_status_code(status));
         }
         // Its bootstrap's warm probe (mf-bjog), posted before the job's own commands start and
         // before any of its log: only the first is kept, and none once log bytes have come, so
@@ -2639,7 +2701,7 @@ fn begin_attempt(feed: &Feed, child: &Child, boxdir: &Path, log: &Path, timeout:
     let f = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| setup_failed(format!("opening {}: {e}", log.display())))?;
     let log = Arc::new(Mutex::new(f));
     let secret = secret();
-    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), over: Default::default(), exit: None, fetched: false, result: result.map(|p| upload_slot(p.to_path_buf())), out: mf_out.map(|p| upload_slot(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default() });
+    feed.slots.lock().unwrap().insert(secret.clone(), Slot { generation: 0, current: None, name_id: name_id(), payload: Arc::new(Payload::pack(boxdir)), log: log.clone(), over: Default::default(), exit: None, fetched: false, result: result.map(|p| upload_slot(p.to_path_buf())), out: mf_out.map(|p| upload_slot(p.to_path_buf())), node: None, received: Default::default(), git: child.git.map(|g| Arc::new(g.clone())), stop, origin_fetches: Default::default(), warm: Default::default(), progress: PROGRESS.with(|p| p.borrow().clone()) });
     let record = job.map(|job| BoxRecord {
         job,
         job_box: child.job_box,
@@ -6546,6 +6608,8 @@ fn adopt_slot(feed: &Feed, b: &crate::store::SpawnBox, root: &Path, stop: Option
         fetched: b.fetched,
         result: b.result.clone().map(|p| upload_slot(std::path::PathBuf::from(p))),
         out: b.out.clone().map(|p| upload_slot(std::path::PathBuf::from(p))),
+        // A restart doesn't yet take an adopted GitHub box's reports (mf-64mb).
+        progress: None,
         node: b.node.clone(),
         received: Default::default(),
         // Its run's stop flag (mf-mwwx): without it a cancelled run's adopted box ran on.

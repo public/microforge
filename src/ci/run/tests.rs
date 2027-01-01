@@ -162,3 +162,62 @@ fn a_signed_consumer_starts_once_its_publisher_is_ready() {
     let s = r.end("ci/build", "pass");
     assert_eq!(s.started, [1]);
 }
+
+/// mf-91te, run 10780: GitHub's word moves the job from sent to waiting, running and done.
+#[test]
+fn a_github_job_waits_for_githubs_machine_then_runs_then_is_done() {
+    use crate::ci_github::Said;
+    let mut n = note(&[pj("ci/test", &[])]);
+    n.summary = Some("1st in line: needs 512M/1".into());
+    let there = |runs| Said::There { runs: Some(runs), link: Some("https://github.com/o/r/actions/runs/7/attempts/1".into()), timed: true };
+    let say = |n: &mut CiNote, said| {
+        let h = hear(n, 0, said);
+        let g = n.jobs[0].github.clone().unwrap_or_default();
+        (g.state, n.jobs[0].status.clone(), h.clock)
+    };
+    let word = |s: &str| Some(s.to_string());
+    assert_eq!(say(&mut n, Said::Sent), (None, "queued".into(), Clock::Keep));
+    assert_eq!(n.summary, None, "the place in the box line is gone");
+    assert_eq!(say(&mut n, there(false)), (word("waiting"), "queued".into(), Clock::Keep));
+    assert_eq!(say(&mut n, there(true)), (word("running"), "running".into(), Clock::Start));
+    assert_eq!(say(&mut n, there(false)), (word("running"), "running".into(), Clock::Keep), "a late report doesn't take the machine away");
+    assert_eq!(say(&mut n, Said::Done { link: Some("https://github.com/o/r/actions/runs/7".into()) }), (word("done"), "running".into(), Clock::Keep));
+    assert!(n.jobs[0].github.as_ref().unwrap().link.as_ref().unwrap().ends_with("/attempts/1"), "the report's link names the attempt");
+
+    assert_eq!(say(&mut n, there(false)).0, word("done"), "no report after the result");
+    // The result names another run than the reports did: the result's is linked.
+    n.jobs[0].github = None;
+    n.jobs[0].status = "queued".into();
+    say(&mut n, there(true));
+    say(&mut n, Said::Done { link: Some("https://github.com/o/r/actions/runs/70".into()) });
+    assert_eq!(n.jobs[0].github.as_ref().unwrap().link.as_deref(), Some("https://github.com/o/r/actions/runs/70"));
+
+    // A restart cuts a running job off: what was heard of it is no longer known.
+    n.jobs[0].github = None;
+    n.jobs[0].status = "queued".into();
+    say(&mut n, there(true));
+    n.jobs[0].cut_off();
+    assert_eq!(n.jobs[0].github.as_ref().unwrap().state, None);
+    n.jobs[0].status = "queued".into();
+
+    // GitHub gives it up: it waits for a box of mf's again, and says why.
+    n.jobs[0].github = None;
+    n.jobs[0].status = "queued".into();
+    say(&mut n, there(true));
+    assert_eq!(say(&mut n, Said::Home("its GitHub box ended\nmore".into())), (None, "queued".into(), Clock::Forget));
+    assert_eq!(n.jobs[0].github.as_ref().unwrap().home.as_deref(), Some("its GitHub box ended"));
+    assert!(n.jobs[0].on_github().is_none());
+
+    assert_eq!(short_why("asking GitHub: https://api.github.com/x: {\"message\":\"no\"}"), "asking GitHub");
+
+    // Nothing is said of a job that has ended.
+    n.jobs[0].status = "pass".into();
+    assert!(!hear(&mut n, 0, Said::Sent).changed);
+}
+
+#[test]
+fn a_note_from_before_github_was_kept_on_it_still_reads() {
+    let n = note(&[pj("ci/test", &[])]);
+    assert_eq!(n.jobs[0].github, None);
+    assert!(!serde_json::to_string(&n).unwrap().contains("github"), "an older mf reads the same note");
+}

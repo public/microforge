@@ -229,6 +229,7 @@ fn convert(f: &Fetched, github: &str, run_no: u64, imported_at: &str) -> Option<
             live: None,
             node: None,
             warm: None,
+            github: None,
             compile_s: None,
             test_s: None,
             cause: job_cause(conclusion).map(str::to_string),

@@ -82,6 +82,14 @@ const logHref = run => '/api/repos/' + encodeURIComponent(repo) + '/ci/log/' + r
 const ghMark = g => el('span', 'ran on GitHub (' + [g.workflow, g.event].filter(x => x).join(', ') + '), doesn\'t count toward a merge', 'dim');
 // A link of its own inside a row that may itself be clicked.
 const apart = a => {{ a.onclick = e => e.stopPropagation(); return a; }};
+// A job of mf's on GitHub (mf-91te): the word and the link, or why it ran at mf's after all.
+const ghJob = j => {{
+  const g = j.github;
+  if (!g) return '';
+  if (g.home) return el('span', 'not on GitHub: ' + g.home, 'dim');
+  const text = g.state === 'waiting' && live(j.status) ? 'waiting for GitHub' : 'GitHub';
+  return g.link ? apart(link(g.link, text + ' \u2197')) : el('span', text, 'dim');
+}};
 const ghFacts = g => [g.head_repo ? el('span', 'from fork ' + g.head_repo) : '', g.link ? apart(link(g.link, 'open on GitHub \u2197')) : ''];
 const nav = document.getElementById('nav'), body = document.getElementById('body'), sub = document.getElementById('sub'), logEl = document.getElementById('log'), logBar = document.getElementById('logbar');
 const here = link('/ui/ci', 'CI'); here.setAttribute('aria-current', 'page');
@@ -106,7 +114,8 @@ const attemptsOf = j => {{
   return out.concat(a.map(x => el('div', 'start ' + x.seq + ' at ' + (x.at || '').slice(11, 19) + (x.node ? ' on ' + x.node : '') + ': ' + x.said, 'when mf-attempt')));
 }};
 const jobTiming = (j, typical) => {{
-  if (j.status === 'running' && (j.box_started || j.started)) {{
+  const there = j.github && !j.github.home;
+  if (j.status === 'running' && (j.box_started || (!there && j.started))) {{
     const start = j.box_started || j.started, left = leftOf(start, typical);
     return 'running ' + took(secsSince(start)) + (left ? ' · ' + left : '');
   }}
@@ -325,7 +334,7 @@ async function run() {{
       cls: 'mf-job', on: own && job === j.job, click: () => choose(j.job),
       key: [j.job, (j.status || '') + ' ' + (j.started || j.box_started || '')],
       name: j.job, end: status(j.status, (j.warnings || []).length),
-      sub: [j.summary || '', el('span', jobTiming(j, st.typical), 'when'), ...attemptsOf(j)],
+      sub: [j.summary || '', el('span', jobTiming(j, st.typical), 'when'), ghJob(j), ...attemptsOf(j)],
     }},
   }}));
   // A row's click is the mouse's way to a job's log; this link is the keyboard's (mf's own jobs
@@ -643,6 +652,12 @@ async function drawQueue() {
     }
     const left = estimate(runEntry.jobs);
     if (left) line.append(el('span', ' · ' + left, 'when'));
+    for (const j of runEntry.jobs || []) {
+      const g = j.github;
+      if (!g || g.home) continue;
+      // Only "GitHub" is the link: a line's link never wraps, and a job's name must.
+      line.append(' · ', j.job + (g.state === 'waiting' && !final(j.state) ? ' waiting for ' : ' on '), g.link ? link(g.link, 'GitHub \u2197') : 'GitHub');
+    }
     const box = el('section', null, 'mf-section');
     box.append(mfHead('Testing now', rows.length), line, mfList(rows));
     out.push(box);
@@ -754,6 +769,7 @@ async function drawBranches() {
     if (!b.waits || !b.waits.length) return [whyCell(b)];
     return b.waits.map(w => {
       const s = el('span', [w.text, w.since ? 'For ' + took(Math.max(0, (Date.now() - Date.parse(w.since)) / 1000)) + '.' : ''].filter(Boolean).join(' '), 'mf-said');
+      if (w.link) s.append(' ', link(w.link, 'GitHub \u2197'));
       // A run that isn't the branch's own (a dropped candidate's): its link.
       if (w.commit) s.append(' ', link('/ui/ci/' + encodeURIComponent(b.repo) + '/' + enc(short(b.ref)) + '?sha=' + w.commit, 'Run ' + w.run));
       return s;
