@@ -803,7 +803,7 @@ fn the_real_units_script_records_plain_bins_examples_and_release_too() {
 }
 
 #[test]
-fn the_units_script_is_executable_in_a_packed_job_box_and_works_when_run_as_the_manual_says() {
+fn the_units_script_is_executable_in_a_packed_job_box_and_works_when_run_as_the_ci_runners_page_says() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
     let stage = d.path().join("stage");

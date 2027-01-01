@@ -161,7 +161,7 @@ pub fn script_for_targets(targets: &[Target]) -> String {
 }
 
 /// The file in a job box's directory that lists a build's units for any repo's job (mf-sa6t): the
-/// job runs `"$MF_UNITS_SH"` (its path is in that variable) after its builds. See docs/manual.md,
+/// job runs `"$MF_UNITS_SH"` (its path is in that variable) after its builds. See docs/how-to/ci-runners.md,
 /// "Warm base size". A box with no publishing warm directory gets a script that does nothing.
 pub const UNITS_SH_FILE: &str = ".mf-units.sh";
 
@@ -177,7 +177,7 @@ pub fn write(boxdir: &Path, warm: &[Warm], cap: impl Fn(&str) -> Option<u64>, co
         std::fs::write(boxdir.join(FILE), script_for_targets(&targets))?;
     }
     let units = if targets.is_empty() { "#!/bin/sh\n# no publishing warm directory in this box: nothing to list\nexit 0\n" } else { UNITS_SH };
-    // Jobs run it as "$MF_UNITS_SH" (the manual's contract), so it must be executable both as
+    // Jobs run it as "$MF_UNITS_SH" (the contract in docs/how-to/ci-runners.md), so it must be executable both as
     // written here and after tar carries the box directory into the box. The prune script beside
     // it is sourced, not executed.
     let path = boxdir.join(UNITS_SH_FILE);
