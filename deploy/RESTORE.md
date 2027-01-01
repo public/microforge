@@ -7,6 +7,12 @@ this store, and it ends with a forge that serves every repository it held.
 **This store:** endpoint `{{ENDPOINT}}`, region `{{REGION}}`, bucket `{{BUCKET}}`, every key under the prefix
 `{{PREFIX}}`. **Last written** {{WRITTEN}} (UTC).
 
+## This installation
+
+Written by the backup from the installation's own config. None of it is a secret.
+
+{{INSTALLATION}}
+
 ## What is here
 
 | Key (under `{{PREFIX}}`) | What it is |
@@ -18,26 +24,28 @@ this store, and it ends with a forge that serves every repository it held.
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. Rewritten when it changes, so no manifest lists them. |
 | `tools/mf-<sha256>` | The same binary under its own hash, kept for as long as a kept backup's manifest lists it. |
 | `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen, oval) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
-| `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store and the object of every CI log the host still had, and of its `kits/<backup file>/` copies of `RESTORE.md`, `restore.sh`, `restore-beads.sh` and `mf.sha256`, and of `tools/mf-<sha256>`. A package file that went from the store's source stays in the store while a kept backup lists it. The public half is `deploy/backup-signing.pub` in the `microforge` repository, and the mf binary has it built in. |
+| `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store and the object of every CI log the host still had, and of its `kits/<backup file>/` copies of `RESTORE.md`, `restore.sh`, `restore-beads.sh` and `mf.sha256`, and of `tools/mf-<sha256>`. A package file that went from the store's source stays in the store while a kept backup lists it. Step 2 has its public half. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 | `logs/<repo>/<log file>.~<sha256>.zst` | Each finished CI log or `$MF_OUT` file, zstd-compressed by mf and uploaded once (again only if it changed). The sha256 is the object's, so a name used again with other content (run numbers repeat after a restore) gets another object. Objects uploaded by an older mf are `logs/<repo>/<log file>.zst`. If an older mf wrote a manifest (after a rollback), fetch its logs with that backup's own `tools/mf-<sha256>`, as this guide does; that old binary reads both forms. The backup deletes none: the store keeps every log without limit, though the host drops them after `log_days`. A manifest lists the size and sha256 of the logs the host still had, not of older ones; to find an old run, list `logs/<repo>/<run>-`. |
 
 Not in the backup, and how each comes back:
 
-- **The server's config (`mf.toml`).** The installation's config is in the `microforge` repository
-  itself (`deploy/wicket/program/mf.toml` for mf on wicket), restored with it.
-- **Its TLS certificate and key.** A new one is made on the first run (`deploy/wicket/program/mf-start`);
-  clients that pinned the old certificate must be given the new one.
-- **Secrets** (this store's key, and any the config names under `/run/secrets`). They live in the
-  owner's secret store (wicket's vault), never in a backup. Ask the owner.
+- **The server's config (`mf.toml`)**, unless it sits in the data root (`MF_ROOT/mf.toml`), when
+  the tarball has it. Otherwise find it where this installation keeps it ("This installation").
+- **Its TLS certificate and key.** Make new ones if the old are gone; clients that pinned the old
+  certificate must be given the new one.
+- **`github.toml`** (beside the config: which GitHub repository each repo may use), if the
+  installation had one. Write it again from "This installation".
+- **Secrets** (this store's key, and the files the config names). They live in the installation's
+  secret store, never in a backup. Ask whoever runs it.
 - **Git LFS objects.** Their canonical copies are in the LFS store, not in a tarball; the cache
   that holds some of them locally is a cache. See "Git LFS" below.
 - Caches and working directories (CI's work, fetched crates): rebuilt as CI runs.
 
 ## What you need
 
-- A key that can read this store: its key ID and secret. Ask the owner (Alex). For home1's forge it is
-  the secret `backblaze-microforge` in wicket's vault. **Never print the secret, put it in a command
+- A key that can read this store: its key ID and secret. Ask whoever runs this installation.
+  **Never print the secret, put it in a command
   line, a commit or a log**: keep it in a file only you can read (`chmod 600`), as below.
 - A Linux x86-64 machine with glibc (Debian 12 or newer), `git` (2.39 or newer), `curl` (7.75 or newer),
   `openssl` (1.1.1 or newer), standard coreutils (`sha256sum`, `base64`, `find`), `tar` (gzip or
@@ -60,12 +68,13 @@ for f in restore.sh restore-beads.sh; do
   curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}kits/{{BACKUP_NAME}}/$f" -o "$f"
 done
 curl -fsS -K s3.curl --aws-sigv4 'aws:amz:{{REGION}}:s3' "${S3}{{BACKUP_NAME}}.manifest" -o newest.manifest
-# The pinned public key (deploy/backup-signing.pub in the microforge repository).
+# The public key this installation signs backups with. Compare it with a copy from elsewhere if you
+# have one (mf's default is deploy/backup-signing.pub in the microforge repository).
 cat > backup-signing.pub <<'EOF_PUBKEY'
 {{BACKUP_PUBKEY_PEM}}
 EOF_PUBKEY
 [ "$(openssl pkey -pubin -in backup-signing.pub -outform DER | tail -c 32 | sha256sum | cut -c1-16)" = "{{BACKUP_KEY_ID}}" ] || {
-  echo "backup-signing.pub is not the pinned backup key {{BACKUP_KEY_ID}}" >&2; exit 1; }
+  echo "backup-signing.pub is not the backup key {{BACKUP_KEY_ID}}" >&2; exit 1; }
 # Verify newest.manifest's Ed25519 signature over "mf-backup-manifest-v1\0" and its payload.
 b64url() { s=$(tr '_-' '/+'); case $(( ${#s} % 4 )) in 2) s="$s==";; 3) s="$s=";; esac; printf '%s' "$s" | base64 -d; }
 sed -n 's/^  "payload": "\([^"]*\)".*$/\1/p' newest.manifest | b64url > manifest.payload
@@ -109,7 +118,7 @@ script = "$HOME/restore/unused.sh"
 dir = "$HOME/restore/unused"
 keep_local = 1
 keep = 14
-# signing_key_file is optional here: list and fetch don't sign, and fetch uses the pinned public key.
+# signing_key_file is optional here: list and fetch don't sign, and fetch checks with the key step 3 names.
 [backup.s3]
 endpoint = "{{ENDPOINT}}"
 bucket = "{{BUCKET}}"
@@ -119,13 +128,13 @@ access_key_id = "<key ID>"
 secret_file = "$HOME/restore/s3.secret"
 EOF
 ./mf backup list --root . --config fetch.toml
-./mf backup fetch --root . --config fetch.toml --into ~/restore/fetched      # the newest; --name <file> for another
-./mf backup fetch --root . --config fetch.toml --into ~/restore/fetched --logs  # later or now, also the CI logs
+./mf backup fetch --root . --config fetch.toml --into ~/restore/fetched{{KEY_FLAG}}   # the newest; --name <file> for another
+./mf backup fetch --root . --config fetch.toml --into ~/restore/fetched --logs{{KEY_FLAG}}   # later or now, also the CI logs
 ```
 
 `fetch` downloads the newest manifest and the chain's other manifests, checks their signatures
-against the pinned key built into mf (or `--key-fingerprint <64 hex digits>` names another key;
-the full sha256 of its raw 32-byte public key, e.g. `{{BACKUP_FINGERPRINT}}` for the pinned one)
+against the key built into mf, or the one `--key-fingerprint <64 hex digits>` names: the full sha256
+of its raw 32-byte public key (this installation's is `{{BACKUP_FINGERPRINT}}`)
 and checks each manifest. It then downloads into `~/restore/fetched/`, in stages: the chain's
 tarballs, the restore kit, every package file, and last - only with `--logs` - every CI
 log object it lists, writing a decompressed copy of each log beside its `.zst` object. It prints one
@@ -143,8 +152,8 @@ tarballs for `restore.sh` and `mf backup chain` to apply the chain.
 ## 3. Rebuild the data root
 
 `restore.sh` verifies the manifest beside the tarball before extracting and prints that check
-result: its signature with the pinned key (or `--key-fingerprint <64 hex digits>` for another
-key), the tarball's size and sha256, its chain's manifests and tarballs, and - when
+result: its signature with the key built into mf (or the one `--key-fingerprint <64 hex digits>`
+names), the tarball's size and sha256, its chain's manifests and tarballs, and - when
 `<packages-dir>` is given - the size and sha256 of the package files under it, by their paths
 below `packages/`, and every fetched CI log present beside the tarball: its signed zstd object
 and decompressed copy must match. Logs not fetched (whether `logs/` is absent or only part of
@@ -166,7 +175,7 @@ full copy in `MF_BACKUP_DIR` which has no manifest. It refuses a directory that 
 installs mf's git hooks in every repository with the `mf` named by `MF_BIN`:
 
 ```sh
-MF_BIN=$HOME/restore/mf sh restore.sh ~/restore/fetched/mf-backup-<time>.tar.gz ~/restore/root ~/restore/fetched/packages
+MF_BIN=$HOME/restore/mf sh restore.sh{{KEY_FLAG}} ~/restore/fetched/{{BACKUP_NAME}} ~/restore/root ~/restore/fetched/packages
 ```
 
 It prints `restored <n> repo(s) into ...` (about 15 s for 4 repositories and 600 MB) and copies
@@ -174,7 +183,7 @@ the newest Beads database dumps to `<new-root>/beads/`.
 
 ## 3a. Beads databases
 
-Each night the Beads box dumps every Beads database (microforge, wicket, ma, footprint, ducat, pen, oval)
+Skip this if "This installation" lists no Beads databases. The Beads server dumps each database
 with `dolt dump`, compresses it with gzip, and PUTs it to mf at `/api/repos/<repo>/beads-dump`;
 mf stores it as `beads/<repo>.sql.gz` in the data root, so every backup tarball carries it to this
 store with the same signed manifest and 14-backup retention as the rest of mf's state.
@@ -191,18 +200,15 @@ prefix). Check it against the sha256 the repository pins in `deploy/wicket/beads
 or with the repository's `deploy/wicket/beads/fetch-dolt.sh --from <that file> -o ~/restore/dolt`,
 which checks it and refuses a wrong one. If the backup has no package, the same binary is the
 `bin/dolt` of `https://github.com/dolthub/dolt/releases/download/v2.7.7/dolt-linux-amd64.tar.gz`
-(`fetch-dolt.sh --github -o ~/restore/dolt`), or home1's `~/.local/bin/dolt`, or the `/usr/local/bin/dolt` of a CI
-image built from `deploy/wicket/ci-image/Dockerfile` since mf-bl5f, each checked the same way; `bd` is the Beads CLI binary the Beads box and home1 run
-(1.4.0; build or copy it with `deploy/wicket/beads/build.sh`, or copy it from home1's
-`/usr/local/bin/bd`; it is not in the backup):
+(`fetch-dolt.sh --github -o ~/restore/dolt`), checked the same way. `bd` is the Beads CLI (1.4.0;
+build it with `deploy/wicket/beads/build.sh`; it is not in the backup). Give each database you
+serve its own `--serve <name>=<port>`:
 
 ```sh
 DOLT=$HOME/restore/dolt
 BD=$HOME/restore/bd
 sh restore-beads.sh --dolt "$DOLT" --bd "$BD" --dolt-port 3306 \
-  --serve wicket=8090 --serve microforge=8091 --serve ma=8092 \
-  --serve footprint=8093 --serve ducat=8094 --serve pen=8095 \
-  --serve oval=8096 \
+  --serve <name>=8090 \
   ~/restore/root ~/restore/beads-root
 ```
 
@@ -214,16 +220,16 @@ prints `restore-beads: restored <n> database(s) into ...; ready`, writing
 `bd serve` with it). Check the restored data through `bd serve`:
 
 ```sh
-curl -fsS http://127.0.0.1:8091/v0/beads/stats
-curl -fsS 'http://127.0.0.1:8091/v0/beads/issues/<issue id>?include_comments=1'
+curl -fsS http://127.0.0.1:8090/v0/beads/stats
+curl -fsS 'http://127.0.0.1:8090/v0/beads/issues/<issue id>?include_comments=1'
 ```
 
 Compare `summary.total_issues` with the database's before it went away, and the named issue's
 `comments`; both come from the restored dump. `--no-bd` starts only the fresh Dolt server (for a
-Dolt-only check where `bd` is not installed). To put the restored data on the Beads box's kept
-volume, stop the old Beads program first, replace each `/volumes/beads/<db>` with that database's
-`~/restore/beads-root/dolt-data/<db>` (keeping the volume's other files), and start the Beads
-program again; `bd` reads the same schema. `deploy/wicket/beads/test-restore.sh` in the
+Dolt-only check where `bd` is not installed). To put the restored data back into service, stop the
+old Beads server first, replace each database's directory with
+`~/restore/beads-root/dolt-data/<db>` (keeping the other files), and start it again; `bd` reads the
+same schema. `deploy/wicket/beads/test-restore.sh` in the
 `microforge` repository is the round-trip check: it starts its own Dolt servers, dumps a fixture
 database, restores it, and compares the issue count and one issue's comments (through `bd serve`
 where `bd` is installed).
@@ -236,7 +242,7 @@ every repository through it with a short-lived read-only token:
 ```sh
 printf '[serve]\nlisten = "127.0.0.1:47760"\n[ci]\nsandbox = "off"\njobs = 1\ntimeout_s = 60\n' > verify.toml
 ./mf config check --config verify.toml
-sqlite3 root/mf.db 'pragma integrity_check'                      # ok (if sqlite3 is installed)
+if command -v sqlite3 >/dev/null; then sqlite3 root/mf.db 'pragma integrity_check'; fi   # ok
 ./mf token add --user restore-check --new-person --role reader --read-only --expires 1h --root ./root | tail -1 > tok
 ./mf serve --root ./root --config verify.toml > serve.log 2>&1 & echo $! > serve.pid
 sleep 2; curl -fsS http://127.0.0.1:47760/healthz && echo
@@ -247,15 +253,17 @@ done
 kill "$(cat serve.pid)"
 ```
 
-Each repository serves its refs on disk plus `HEAD`. Clone one if in doubt. The tokens people and
+Each repository serves its refs on disk plus `HEAD`. Clone one if in doubt. An archived repository
+is the exception: only its owner and named readers may read it, so `restore-check` is refused and its
+line says `served 0 refs`. That is not a loss. `sqlite3 root/mf.db 'select repo from archived_repos'`
+names them. The tokens people and
 agents had are in `mf.db` and work again once the forge serves.
 
 ## Git LFS
 
 LFS objects are not in a tarball. Their canonical copies are in the store `[lfs.s3]` in the
-restored config names: its endpoint, bucket, prefix and key. On home1's forge that is this same bucket
-and key, under the prefix `home1/lfs/`; another installation may give LFS a bucket and key of its own
-(ask the owner for that key). Point `[lfs.s3]` at the same bucket and prefix it used before, and
+installation's config names: its endpoint, bucket, prefix and key ("This installation" has the
+first three; LFS may share this store's bucket and key or have its own). Point `[lfs.s3]` at the same bucket and prefix it used before, and
 nothing has to be copied or migrated.
 
 What the tarball did bring is `mf.db`, which records which repository holds which oid, and the
@@ -282,14 +290,11 @@ works once mf serves with that config, as it did before the restore.
 
 ## 5. Put it back in service
 
-- **mf on wicket (home1's forge):** follow `deploy/wicket/README.md` in the restored `microforge`
-  repository ("Its data"): restore into the program's kept volume (`/volumes/mf`) before its first
-  serving run, in a one-off box with the volume or on the node's volume path, then `wicket run`
-  `deploy/wicket/mf.yaml`. The config is `deploy/wicket/program/mf.toml` from that repository, with `release.toml`
-  (`[release]`, the signing key's path) beside it. Its
-  secrets (`/run/secrets/...`) come from wicket's vault.
-- **mf on a host:** point `mf serve --root <the restored root>` at a config copied from that file,
-  with its paths changed to the host's.
+- **mf on a host:** point `mf serve --root <the restored root>` at the installation's config, with
+  its paths changed to the host's, and put back the secret files it names.
+- **mf in a wicket box:** follow `deploy/wicket/README.md` in the restored `microforge` repository
+  ("Its data"): restore into the program's kept volume before its first serving run.
+- "This installation" says where this one ran and anything else it needs.
 - Tell clients the new certificate if it changed, and check a push, a CI run and a merge.
 
 Then make a backup at once (`mf backup now`), so the store holds one from the restored forge.

@@ -165,11 +165,17 @@ is reached. With no `[wake] owners` (or no gateway) nobody is told and mf only l
 
 Each backup also puts what a restore from scratch needs at the top of the store, beside the tarballs
 rather than inside them: `RESTORE.md` ([deploy/RESTORE.md](../../deploy/RESTORE.md), filled in with
-the store's endpoint, bucket and prefix: a guide an agent can follow with nothing but the store's
-key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its `tools/mf.sha256`
+the store's endpoint, bucket, prefix, backup key and the installation's facts: a guide an agent can
+follow with nothing but the store's key), `restore.sh`, and the mf that wrote the backup as `tools/mf` with its `tools/mf.sha256`
 (uploaded when it changes). Start there when the server is gone. It verifies the manifest with the
-key built into mf, and checks `tools/mf` and `restore.sh` before running either. Parts of it describe
-this repository's own installation.
+installation's signing key, and checks `tools/mf` and `restore.sh` before running either.
+
+The guide's "This installation" section is written from the config at each backup: the config's
+path, `[wake] owners`, the names mf is served under, the LFS store, the paths of the files the
+config names (never their contents) and the Beads databases that have a dump. Put what the config
+doesn't say (who holds the store's key, how mf is deployed) in a file `restore-notes.md` beside the
+config. It is copied into the store's guide as it is, so no secrets. Without the file the guide has
+only the facts above; if it can't be read, the backup still uploads and its result says so.
 
 With an mf and a config that has `[backup]` ([RESTORE.md](../../deploy/RESTORE.md) shows a minimal
 one), fetch and restore into an empty directory:

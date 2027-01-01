@@ -203,7 +203,9 @@ if [ -d "$src/beads" ]; then
   mkdir -p "$root/beads"
   cp -r "$src/beads/." "$root/beads/"
 fi
-if [ -n "$packages" ]; then
+# A store with no packages leaves no packages/ to copy. A verified restore has already checked the
+# files under it against the manifest; --unverified has nothing to check, so a mistyped path fails.
+if [ -n "$packages" ] && { [ -d "$packages" ] || [ -n "$unverified" ]; }; then
   mkdir -p "$root/packages"
   cp -r "$packages/." "$root/packages/"
 fi

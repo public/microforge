@@ -126,7 +126,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 const ED25519_SPKI_PREFIX: &[u8] = &[0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
 /// An Ed25519 public key as a PEM SubjectPublicKeyInfo, as `openssl pkey -pubout` writes it.
-#[cfg(test)]
 pub fn public_key_pem(raw: &[u8]) -> Result<String> {
     if raw.len() != 32 {
         bail!("an Ed25519 public key is 32 bytes, this is {}", raw.len());
@@ -1404,8 +1403,12 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
     let tarball_entry = ManifestFile { key: s3.key(&name), size: tarball_size, sha256: tarball_sha };
     // How to restore, beside the backups rather than inside them: someone starting from nothing
     // but the store's key reads this first (Alex, 2026-12-10).
-    let published = publish_restore_kit(&s3, c, &tools_exe()?, &name)?;
-    let tools = published.said;
+    let (about, notes_problem) = installation_facts(root)?;
+    let published = publish_restore_kit(&s3, c, &tools_exe()?, &name, &about)?;
+    let mut tools = published.said;
+    if let Some(problem) = notes_problem {
+        tools = format!("{tools} ({problem})");
+    }
 
     // Package files: uploaded once each (a published file never changes).
     let pk_prefix = s3.key("packages/");
@@ -1517,20 +1520,132 @@ fn run_once_locked(root: &Root, c: &BackupConfig, store: &dyn PackageStore) -> R
 }
 
 /// The guide an agent restores from (deploy/RESTORE.md), filled in with this store's endpoint,
-/// bucket, region and prefix.
-fn restore_guide(c: &BackupConfig, backup: &str, mf_sha: &str) -> String {
-    let id = pinned_public_key().key_id;
-    include_str!("../deploy/RESTORE.md")
+/// bucket, region, prefix and backup key, and `about` this installation.
+fn restore_guide(c: &BackupConfig, backup: &str, mf_sha: &str, about: &str) -> Result<String> {
+    // A key file that can't be read fails the manifest's signing, loudly; the upload goes on.
+    let key = expected_public_key(c).unwrap_or_else(|_| pinned_public_key());
+    // mf pins the built-in key itself; any other has to be named to fetch and restore.
+    let key_flag = if key.raw == pinned_public_key().raw { String::new() } else { format!(" --key-fingerprint {}", sha256_hex(&key.raw)) };
+    Ok(include_str!("../deploy/RESTORE.md")
         .replace("{{ENDPOINT}}", &c.s3.endpoint)
         .replace("{{BUCKET}}", &c.s3.bucket)
         .replace("{{REGION}}", &c.s3.region)
         .replace("{{PREFIX}}", &c.s3.prefix)
-        .replace("{{BACKUP_KEY_ID}}", &id)
-        .replace("{{BACKUP_FINGERPRINT}}", &sha256_hex(&pinned_public_key().raw))
-        .replace("{{BACKUP_PUBKEY_PEM}}", PINNED_PUBLIC.trim_end())
+        .replace("{{BACKUP_KEY_ID}}", &key.key_id)
+        .replace("{{BACKUP_FINGERPRINT}}", &sha256_hex(&key.raw))
+        .replace("{{BACKUP_PUBKEY_PEM}}", public_key_pem(&key.raw)?.trim_end())
+        .replace("{{KEY_FLAG}}", &key_flag)
         .replace("{{BACKUP_NAME}}", backup)
         .replace("{{MF_SHA}}", mf_sha)
         .replace("{{WRITTEN}}", &chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string())
+        .replace("{{INSTALLATION}}", about.trim_end()))
+}
+
+/// This installation's facts for its own RESTORE.md, from its config: only the fields named here,
+/// none of which holds a secret (a `_file` field is a path), then `restore-notes.md` beside the
+/// config, if there is one: what a restore needs that the config doesn't say. A file that can't be
+/// read leaves out what it holds and is named in the second value, for the run to say: the backup
+/// still uploads.
+fn installation_facts(root: &Root) -> Result<(String, Option<String>)> {
+    let mut problems: Vec<String> = Vec::new();
+    let mut read = |p: &Path| -> toml::Table {
+        let table = std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|text| toml::from_str(&text).map_err(|e| e.to_string()));
+        match table {
+            Ok(t) => t,
+            Err(e) => {
+                if p.exists() {
+                    problems.push(format!("RESTORE.md is without what {} says: {e}", p.display()));
+                }
+                toml::Table::new()
+            }
+        }
+    };
+    let conf = read(&root.config);
+    fn at<'a>(t: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
+        let mut keys = path.split('.');
+        let first = t.get(keys.next()?)?;
+        keys.try_fold(first, |v, k| v.get(k))
+    }
+    let text = |path: &str| -> Option<String> {
+        match at(&conf, path)? {
+            toml::Value::String(s) => Some(format!("`{s}`")),
+            toml::Value::Array(a) => Some(a.iter().filter_map(|v| v.as_str()).map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")),
+            _ => None,
+        }
+    };
+    let mut out = format!("- Config file: `{}`\n", root.config.display());
+    for (label, path) in [
+        ("Who mf tells of its trouble, so ask them first", "wake.owners"),
+        ("Web pages (passkeys are bound to this name)", "web.origin"),
+        ("Listened on", "serve.listen"),
+        ("Listened on with TLS", "serve.tls_listen"),
+        ("Reached under", "auth.caller.aud"),
+        ("LFS store endpoint", "lfs.s3.endpoint"),
+        ("LFS store bucket", "lfs.s3.bucket"),
+        ("LFS store region", "lfs.s3.region"),
+        ("LFS store prefix", "lfs.s3.prefix"),
+    ] {
+        if let Some(v) = text(path) {
+            out.push_str(&format!("- {label}: {v}\n"));
+        }
+    }
+    // release.toml beside the config may hold [release].
+    let beside = root.config.with_file_name("release.toml");
+    let release = read(&beside);
+    for table in [&conf, &release] {
+        if let Some(v) = at(table, "release.environment").and_then(|v| v.as_str()) {
+            out.push_str(&format!("- Release claims' environment (`release.environment`): `{v}`\n"));
+        }
+    }
+    for (table, path) in [
+        (&conf, "serve.tls_cert"),
+        (&conf, "serve.tls_key"),
+        (&conf, "backup.s3.secret_file"),
+        (&conf, "backup.signing_key_file"),
+        (&conf, "lfs.s3.secret_file"),
+        (&conf, "release.key_file"),
+        (&release, "release.key_file"),
+    ] {
+        if let Some(v) = at(table, path).and_then(|v| v.as_str()) {
+            out.push_str(&format!("- File the config names (`{path}`), to put back or make anew: `{v}`\n"));
+        }
+    }
+    for (repo, t) in conf.get("history").and_then(|v| v.as_table()).into_iter().flatten() {
+        if let Some(v) = t.get("frontier_file").and_then(|v| v.as_str()) {
+            out.push_str(&format!("- File the config names (`history.{repo}.frontier_file`), without which every push to {repo} is refused: `{v}`\n"));
+        }
+    }
+    // A [mirror] that doesn't load stops mf serve from starting, so it is not one in use.
+    for m in crate::mirror::MirrorEntry::load(root).unwrap_or_default() {
+        if let Some(v) = &m.credential_file {
+            out.push_str(&format!("- File the config names (the mirror of {}'s `credential_file`), to put back or make anew: `{}`\n", m.repo, v.display()));
+        }
+    }
+    let mut dumps: Vec<String> = std::fs::read_dir(root.dir.join("beads"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".sql.gz").map(|n| format!("`{n}`")))
+        .collect();
+    dumps.sort();
+    if !dumps.is_empty() {
+        out.push_str(&format!("- Beads databases with a dump: {}\n", dumps.join(", ")));
+    }    // github.toml is not in the tarball; it maps repo names and holds no secret.
+    match crate::ci_github::GithubRepos::load(root) {
+        Ok(repos) => {
+            for (repo, github) in repos.iter().flat_map(|r| r.pairs()) {
+                out.push_str(&format!("- GitHub repository {repo} may use (`github.toml` beside the config): `{github}`\n"));
+            }
+        }
+        Err(e) => problems.push(format!("RESTORE.md is without what github.toml says: {e:#}")),
+    }
+    let notes = root.config.with_file_name("restore-notes.md");
+    match std::fs::read_to_string(&notes) {
+        Ok(text) => out.push_str(&format!("\n{}\n", text.trim())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => problems.push(format!("RESTORE.md is without {}: {e}", notes.display())),
+    }
+    Ok((out, (!problems.is_empty()).then(|| problems.join("; "))))
 }
 
 /// The mf a backup puts in the store as tools/mf: this one.
@@ -1555,7 +1670,7 @@ struct Published {
 /// (uploaded only when the store's differs, since it is megabytes). Small files are written next
 /// to the tarballs first: the client uploads files. Returns what it said and the manifest entries
 /// for what it put there.
-fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) -> Result<Published> {
+fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str, about: &str) -> Result<Published> {
     let put = |key: &str, body: &[u8]| -> Result<()> {
         let tmp = c.dir.join(format!(".upload-{}", key.replace('/', "_")));
         std::fs::write(&tmp, body)?;
@@ -1564,7 +1679,7 @@ fn publish_restore_kit(s3: &Client, c: &BackupConfig, exe: &Path, backup: &str) 
         r
     };
     let (exe_size, exe_sha) = digest_file(exe)?;
-    let guide = restore_guide(c, backup, &exe_sha);
+    let guide = restore_guide(c, backup, &exe_sha, about)?;
     let restore_sh = include_str!("../deploy/restore.sh");
     let restore_beads_sh = include_str!("../deploy/restore-beads.sh");
     let sum = format!("{exe_sha}  mf\n");
@@ -2880,13 +2995,17 @@ mod tests {
         let pinned = pinned_public_key();
         assert_eq!(pinned.key_id.len(), 16);
         assert!(!PINNED_PUBLIC.contains("PRIVATE KEY"), "only the public half is committed");
+        // The guide in the store names the key this installation signs with, and tells the reader
+        // to give it to mf, which pins only its own.
         let guide = String::from_utf8(o["mf/RESTORE.md"].clone()).unwrap();
-        assert!(guide.contains(&pinned.key_id), "RESTORE.md names the key's display id");
-        let full = sha256_hex(&pinned.raw);
-        assert_eq!(full.len(), 64);
-        assert_ne!(full, pinned.key_id);
-        assert!(guide.contains(&full), "RESTORE.md shows the full 64-hex fingerprint for --key-fingerprint");
-        assert!(!guide.contains("{{BACKUP_FINGERPRINT}}") && !guide.contains("{{BACKUP_KEY_ID}}"));
+        let own = expected_public_key(&c).unwrap();
+        let full = sha256_hex(&own.raw);
+        assert!(guide.contains(&own.key_id), "RESTORE.md names the key's display id");
+        assert!(guide.contains(&format!("sh restore.sh --key-fingerprint {full} ")), "{guide}");
+        assert!(!guide.contains("{{"), "{guide}");
+        let built_in = BackupConfig { signing_public_key_file: None, ..c.clone() };
+        let guide = restore_guide(&built_in, "mf-backup-20261130T000000Z.tar.gz", "0123abcd", "").unwrap();
+        assert!(guide.contains(&pinned.key_id) && guide.contains("sh restore.sh ~/restore/fetched/"), "{guide}");
         let other_dir = tempfile::tempdir().unwrap();
         let other = crate::release::keygen(&other_dir.path().join("k.pem")).unwrap();
         let (other_key, other_id) = crate::release::public(&other);
@@ -3036,14 +3155,41 @@ mod tests {
         let s3 = Client::new(c.s3.clone()).unwrap();
         let exe = d.path().join("mf");
         std::fs::write(&exe, "v1").unwrap();
-        assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz").unwrap().said, "restore guide and tools/mf uploaded");
+        assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz", "").unwrap().said, "restore guide and tools/mf uploaded");
         // Changed in the store behind its back: an unchanged mf isn't uploaded again.
         objects.lock().unwrap().insert("mf/tools/mf".into(), b"left alone".to_vec());
-        assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz").unwrap().said, "restore guide uploaded, tools/mf unchanged");
+        assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz", "").unwrap().said, "restore guide uploaded, tools/mf unchanged");
         assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"left alone");
         std::fs::write(&exe, "v2").unwrap();
-        assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz").unwrap().said, "restore guide and tools/mf uploaded");
+        assert_eq!(publish_restore_kit(&s3, &c, &exe, "mf-backup-20261130T000000Z.tar.gz", "").unwrap().said, "restore guide and tools/mf uploaded");
         assert_eq!(objects.lock().unwrap()["mf/tools/mf"], b"v2");
+    }
+
+    #[test]
+    fn restore_notes_beside_the_config_are_optional_and_an_unreadable_one_is_told() {
+        let d = tempfile::tempdir().unwrap();
+        let root = Root::new(d.path());
+        let notes = root.config.with_file_name("restore-notes.md");
+        let (facts, problem) = installation_facts(&root).unwrap();
+        assert!(facts.contains("Config file") && problem.is_none(), "{facts} {problem:?}");
+        std::fs::write(&root.config, "[history.r]\nfrontier_file = \"r.frontier\"\n[mirror]\nrepo = \"r\"\nurl = \"https://example.com/r.git\"\ncredential_file = \"/s/token\"\n").unwrap();
+        let (facts, problem) = installation_facts(&root).unwrap();
+        assert!(facts.contains("`r.frontier`") && facts.contains("`/s/token`") && problem.is_none(), "{facts} {problem:?}");
+        std::fs::write(root.config.with_file_name("github.toml"), "[repos]\nr = \"example/r\"\n").unwrap();
+        std::fs::write(root.config.with_file_name("release.toml"), "[release]\nkey_file = \"/s/k\"\nenvironment = \"ci-env\"\n").unwrap();
+        let (facts, _) = installation_facts(&root).unwrap();
+        assert!(facts.contains("`example/r`") && facts.contains("`ci-env`"), "{facts}");
+        std::fs::write(&root.config, "not toml [").unwrap();
+        let (_, problem) = installation_facts(&root).unwrap();
+        assert!(problem.unwrap().contains("mf.toml"));
+        std::fs::remove_file(&root.config).unwrap();
+        std::fs::write(&notes, "Ask the ops team.\n").unwrap();
+        let (facts, problem) = installation_facts(&root).unwrap();
+        assert!(facts.contains("Ask the ops team.") && problem.is_none(), "{facts} {problem:?}");
+        std::fs::remove_file(&notes).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        let (facts, problem) = installation_facts(&root).unwrap();
+        assert!(facts.contains("Config file") && problem.unwrap().contains("restore-notes.md"), "{facts}");
     }
 
     #[test]
@@ -3055,6 +3201,7 @@ mod tests {
         let mut n = 0;
         for line in guide.lines().map(str::trim) {
             let Some(rest) = line.strip_prefix("./mf ") else { continue };
+            let rest = rest.replace("{{KEY_FLAG}}", " --key-fingerprint 00");
             let cmd = rest.split(['#', '|', '>', '&']).next().unwrap();
             let args: Vec<&str> = std::iter::once("mf").chain(cmd.split_whitespace()).collect();
             if let Err(e) = crate::Cli::try_parse_from(&args) {
@@ -3075,7 +3222,7 @@ mod tests {
         stand_in_mf();
         run_once(&root, &c).unwrap();
         // fetch.toml as the guide has it, filled in as for this store, with the reader's $HOME and key.
-        let guide = restore_guide(&c, "mf-backup-20261130T000000Z.tar.gz", "0123abcd");
+        let guide = restore_guide(&c, "mf-backup-20261130T000000Z.tar.gz", "0123abcd", "").unwrap();
         let body = guide.split("cat > fetch.toml <<EOF\n").nth(1).unwrap().split("\nEOF\n").next().unwrap();
         let home = d.path().join("home");
         std::fs::create_dir_all(home.join("restore")).unwrap();
@@ -3370,8 +3517,8 @@ mod tests {
         let (v1, v2) = (d.path().join("v1"), d.path().join("v2"));
         std::fs::write(&v1, b"first mf").unwrap();
         std::fs::write(&v2, b"second mf").unwrap();
-        publish_restore_kit(&s3, &c, &v1, "mf-backup-20261129T000000Z.tar.gz").unwrap();
-        publish_restore_kit(&s3, &c, &v2, "mf-backup-20261130T000000Z.tar.gz").unwrap();
+        publish_restore_kit(&s3, &c, &v1, "mf-backup-20261129T000000Z.tar.gz", "").unwrap();
+        publish_restore_kit(&s3, &c, &v2, "mf-backup-20261130T000000Z.tar.gz", "").unwrap();
         let o = objects.lock().unwrap().clone();
         let h = |b: &[u8]| format!("mf/tools/mf-{}", hex::encode(sha2::Sha256::digest(b)));
         assert_eq!(o[&h(b"first mf")], b"first mf");

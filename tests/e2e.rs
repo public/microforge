@@ -7548,6 +7548,89 @@ fn backups_go_to_s3_and_restore() {
     std::fs::write(&manifest, good).unwrap();
 }
 
+/// mf-akm0: the RESTORE.md a backup puts in the store, followed from a key to a served forge: its
+/// sh blocks of steps 1 to 4, as they are in the store, with only the reader's key and a free port
+/// filled in. Not covered here: 3a, Beads databases (they need dolt and bd; see
+/// `the_beads_dump_and_restore_round_trip_works`), "Git LFS" (needs an LFS store with objects) and
+/// 5, putting the forge back into service (the installation's own machines).
+#[test]
+fn the_stores_restore_guide_leads_from_a_backup_to_a_served_forge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let _owner = token(&root, "alex", "owner");
+    let bare = root.join("repos/bk.git");
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    let work = tmp.path().join("work");
+    for args in [
+        vec!["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        vec!["init", "-q", "-b", "main", work.to_str().unwrap()],
+        vec!["-C", work.to_str().unwrap(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"],
+        vec!["-C", work.to_str().unwrap(), "push", "-q", bare.to_str().unwrap(), "main", "main:agent/other"],
+    ] {
+        let o = Command::new("git").args(&args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let (s3url, store) = fake_s3();
+    let secret = tmp.path().join("s3.secret");
+    std::fs::write(&secret, "the-secret\n").unwrap();
+    // The installation's own signing key, not the one built into mf: the guide has to name it.
+    let key = tmp.path().join("backup-signing-key.pem");
+    ok(&Command::new(MF).args(["release", "keygen", "--out"]).arg(&key).output().unwrap());
+    let public = tmp.path().join("backup-signing.pub");
+    {
+        use base64::Engine;
+        let said = ok(&Command::new(MF).args(["release", "pubkey", "--key"]).arg(&key).output().unwrap());
+        let raw = said.lines().find_map(|l| l.strip_prefix("public key ")).unwrap().trim();
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw).unwrap());
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
+        std::fs::write(&public, format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n")).unwrap();
+    }
+    std::fs::write(
+        root.join("mf.toml"),
+        format!(
+            "[wake]\nowners = [\"sam\"]\n[backup]\nevery_hours = 24\nscript = \"{}\"\ndir = \"{}\"\nkeep_local = 1\nkeep = 2\nsigning_key_file = \"{}\"\nsigning_public_key_file = \"{}\"\n[backup.s3]\nendpoint = \"{s3url}\"\nbucket = \"bkt\"\nregion = \"r1\"\nprefix = \"mf/\"\naccess_key_id = \"key-id\"\nsecret_file = \"{}\"\n",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/backup.sh").display(),
+            root.join("backups").display(),
+            key.display(),
+            public.display(),
+            secret.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("restore-notes.md"), "The key is in the blue safe.\n").unwrap();
+    ok(&Command::new(MF).args(["backup", "now", "--root"]).arg(&root).output().unwrap());
+
+    let guide = String::from_utf8(store.lock().unwrap()["mf/RESTORE.md"].clone()).unwrap();
+    assert!(guide.contains("`sam`") && guide.contains("The key is in the blue safe.") && guide.contains(secret.to_str().unwrap()), "{guide}");
+    assert!(!guide.contains("the-secret") && !guide.contains("PRIVATE KEY") && !guide.contains("{{"), "{guide}");
+    let block = |heading: &str| -> String {
+        let section = guide.split(heading).nth(1).unwrap_or_else(|| panic!("no {heading}"));
+        section.split("\n```sh\n").nth(1).unwrap().split("\n```").next().unwrap().to_string()
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let script = ["\n## 1. ", "\n## 2. ", "\n## 3. ", "\n## 4. "]
+        .map(block)
+        .join("\n")
+        .replace("<key ID>", "key-id")
+        .replace("<secret>", "the-secret")
+        .replace("47760", &port.to_string());
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // The server step 4 starts is stopped even when a later line fails.
+    let script = format!("trap 'kill $(cat \"$HOME/restore/serve.pid\" 2>/dev/null) 2>/dev/null || true' EXIT\n{script}");
+    let o = Command::new("sh").args(["-eu", "-c", &script]).env("HOME", &home).env_remove("MF_URL").env_remove("MF_TOKEN").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "the guide failed:\n{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    // Every ref restored is served, and HEAD.
+    let restored = home.join("restore/root/repos/bk.git");
+    let refs = Command::new("git").arg("--git-dir").arg(&restored).args(["for-each-ref", "--format=%(refname)"]).output().unwrap();
+    let refs = String::from_utf8_lossy(&refs.stdout);
+    assert!(refs.contains("refs/heads/main") && refs.contains("refs/heads/agent/other"), "{refs}");
+    let n = refs.lines().count();
+    assert!(out.contains(&format!("bk: served {} refs, on disk {n}", n + 1)), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
+}
+
 /// mf-pgco: the restore rehearsal fetches and restores the newest backup's whole chain (or the
 /// one --name gives), says which backup and how many layers it restored, and compares each repo's
 /// refs with that newest layer's repos/<repo>.refs. A chain of a full and two dailies moves one

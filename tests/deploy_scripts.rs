@@ -438,7 +438,7 @@ fn beads_manifest_names_oval_and_serves_every_database_it_lists() {
         .map(|a| a.as_str().expect("accept_from entries are strings").to_string())
         .collect();
     let readme = std::fs::read_to_string(root.join("deploy/wicket/beads/README.md")).unwrap();
-    let restore = std::fs::read_to_string(root.join("deploy/RESTORE.md")).unwrap();
+    let restore = std::fs::read_to_string(root.join("deploy/wicket/program/restore-notes.md")).unwrap();
     let names = |text: &str, name: &str| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|w| w == name);
     for db in &dbs {
         assert!(serves.contains_key(db), "{db}: --db without --serve (the HTTPS front would 404)");
@@ -446,9 +446,9 @@ fn beads_manifest_names_oval_and_serves_every_database_it_lists() {
         assert!(paths.iter().any(|p| p == &format!("/git/{db}.git/**")), "{db}: no /git/{db}.git/** in zone.reach");
         assert!(paths.iter().any(|p| p == &format!("/api/repos/{db}/beads-dump")), "{db}: no dump path in zone.reach");
         assert!(names(&readme, db), "deploy/wicket/beads/README.md does not name {db}");
-        assert!(names(&restore, db), "deploy/RESTORE.md does not name {db}");
+        assert!(names(&restore, db), "restore-notes.md does not name {db}");
         let port = serves.get(db).unwrap();
-        assert!(restore.contains(&format!("--serve {db}={port}")), "deploy/RESTORE.md's restore example lacks --serve {db}={port}");
+        assert!(restore.contains(&format!("--serve {db}={port}")), "restore-notes.md lacks --serve {db}={port}");
     }
     assert!(dbs.iter().any(|d| d == "oval"), "oval is one of the Beads databases");
     assert_eq!(serves.get("oval").map(String::as_str), Some("8096"), "oval's bd serve port");
