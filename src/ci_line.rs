@@ -560,6 +560,8 @@ impl Line {
     /// The offering loop, on its own thread while the list has jobs: it walks when `kicks` differs
     /// from `seen`, and every OFFER_EVERY.
     fn offering(self: Arc<Line>, mut seen: u64) {
+        // A walk that held jobs or skipped for a drain comes again soon, not after OFFER_EVERY.
+        let mut soon = false;
         loop {
             {
                 let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
@@ -568,11 +570,12 @@ impl Line {
                     return;
                 }
                 if st.kicks == seen {
-                    let wait = if (self.draining)() { DRAIN_CHECK_EVERY } else { OFFER_EVERY };
+                    let wait = if soon || (self.draining)() { DRAIN_CHECK_EVERY } else { OFFER_EVERY };
                     st = self.cv.wait_timeout_while(st, wait, |s| s.kicks == seen && !s.order.items.is_empty()).unwrap_or_else(PoisonError::into_inner).0;
                 }
                 seen = st.kicks;
             }
+            soon = false;
             // Jobs waiting with no thread whose wait is over (their run stopped, their wait for room
             // ran out) end now, whether or not a turn is offered (mf-8o9.3.2).
             let expired: Vec<Box<dyn Waiter>> = {
@@ -586,17 +589,37 @@ impl Line {
             // Draining (mf-8o9.4): offer nothing it holds while it lasts; a kick or the lease
             // ending wakes this loop again, and already-running boxes keep finishing. The jobs of
             // runs it lets through, and of runs going as it came on, are offered (mf-ivaz).
+            // Read the drain before taking the walk's snapshot: a drain that clears after this
+            // still holds the jobs this walk saw at its start (the next walk offers them soon),
+            // and one that begins after this still holds when each job is offered. `holds` asks
+            // the drain too (drain_holds), so a drain that cleared would answer false: after
+            // calling it, check the drain again, and if it cleared since the snapshot offer
+            // nothing from this stale order and rewalk soon. The order is a snapshot for this
+            // walk: a job that joins while it is under way waits for the next walk (its join
+            // kicks the loop).
+            let drain_at_start = (self.draining)();
             let mut order = self.st.lock().unwrap_or_else(PoisonError::into_inner).order.clone();
-            if (self.draining)() && order.items.iter().all(|i| (self.holds)(i.label.as_ref())) {
+            if drain_at_start && !(self.draining)() {
+                soon = true;
                 continue;
             }
+            if (drain_at_start || (self.draining)()) && order.items.iter().all(|i| (self.holds)(i.label.as_ref())) {
+                soon = true;
+                continue;
+            }
+            let mut drain_held = false;
             order.walk(Instant::now(), &mut |item| {
-                if (self.draining)() && (self.holds)(item.label.as_ref()) {
+                let held = (drain_at_start || (self.draining)()) && (self.holds)(item.label.as_ref());
+                if (drain_at_start && !(self.draining)()) || held {
+                    drain_held = true;
                     Answer::Refused(Refusal::Transient, "CI is draining: no new runs start".into())
                 } else {
                     self.offer(item.id)
                 }
             });
+            if drain_held {
+                soon = true;
+            }
             // What the walk learned (refusals, blocks) stays with the jobs still waiting.
             let mut st = self.st.lock().unwrap_or_else(PoisonError::into_inner);
             for i in order.items {

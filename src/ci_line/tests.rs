@@ -306,6 +306,182 @@ fn the_line_hands_each_job_its_turn_in_order_and_a_started_box_leaves_it() {
 }
 
 #[test]
+fn a_walk_does_not_offer_a_stale_order_after_the_drain_clears() {
+    // mf-wkqc: the offering thread stops inside draining() after taking (on the old code) its
+    // snapshot, while the test joins main and clears the drain. The drain was on for the stamp,
+    // so this walk must not offer the stale branch/queue order; main goes first.
+    static STATE: Mutex<(bool, bool, bool)> = Mutex::new((true, false, false));
+    static MEET: Condvar = Condvar::new();
+    fn draining() -> bool {
+        let mut s = STATE.lock().unwrap();
+        if !s.1 {
+            s.1 = true;
+            MEET.notify_all();
+            while !s.2 {
+                s = MEET.wait(s).unwrap();
+            }
+        }
+        s.0
+    }
+    let line = Line::with_draining(draining);
+    line.st.lock().unwrap().running = true;
+    let t = Instant::now();
+    let branch = line.join(2, 1, "1g/1".into(), t, None, None);
+    let queue = line.join(1, 1, "1g/1".into(), t, None, None);
+    let serving = {
+        let line = line.clone();
+        std::thread::spawn(move || line.offering(0))
+    };
+    {
+        let mut s = STATE.lock().unwrap();
+        while !s.1 {
+            s = MEET.wait(s).unwrap();
+        }
+    }
+    let main = line.join(0, 1, "1g/1".into(), t, None, None);
+    let order = Arc::new(Mutex::new(vec![]));
+    let hs: Vec<_> = [(main, "main"), (queue, "queue"), (branch, "branch")]
+        .into_iter()
+        .map(|(id, name)| {
+            let (l, o) = (line.clone(), order.clone());
+            std::thread::spawn(move || {
+                while !l.wait_turn(id, Duration::from_millis(50)) {}
+                o.lock().unwrap().push(name);
+                l.answer(id, Answer::Started);
+            })
+        })
+        .collect();
+    {
+        let mut s = STATE.lock().unwrap();
+        s.0 = false;
+        s.2 = true;
+        MEET.notify_all();
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    serving.join().unwrap();
+    assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch"]);
+    assert!(line.snapshot(None).is_empty(), "started boxes left the line");
+}
+
+#[test]
+fn a_walk_does_not_offer_a_stale_order_when_the_drain_clears_while_holds_is_asked() {
+    // mf-wkqc: production's holds (drain_holds) answers false once the drain has cleared. The
+    // drain was on for the snapshot, then clears while this walk asks holds for the first job;
+    // this walk must offer nothing from its stale branch/queue order, and the fresh walk puts
+    // main first.
+    static STATE: Mutex<(bool, bool, bool)> = Mutex::new((true, false, false));
+    static MEET: Condvar = Condvar::new();
+    fn draining() -> bool {
+        STATE.lock().unwrap().0
+    }
+    fn holds(_: Option<&(String, u64, String)>) -> bool {
+        let mut s = STATE.lock().unwrap();
+        if !s.1 {
+            s.1 = true;
+            MEET.notify_all();
+            while !s.2 {
+                s = MEET.wait(s).unwrap();
+            }
+        }
+        s.0
+    }
+    let line = Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new(), draining, holds });
+    line.st.lock().unwrap().running = true;
+    let t = Instant::now();
+    let branch = line.join(2, 1, "1g/1".into(), t, None, None);
+    let queue = line.join(1, 1, "1g/1".into(), t, None, None);
+    let serving = {
+        let line = line.clone();
+        std::thread::spawn(move || line.offering(0))
+    };
+    {
+        let mut s = STATE.lock().unwrap();
+        while !s.1 {
+            s = MEET.wait(s).unwrap();
+        }
+    }
+    let main = line.join(0, 1, "1g/1".into(), t, None, None);
+    let order = Arc::new(Mutex::new(vec![]));
+    let hs: Vec<_> = [(main, "main"), (queue, "queue"), (branch, "branch")]
+        .into_iter()
+        .map(|(id, name)| {
+            let (l, o) = (line.clone(), order.clone());
+            std::thread::spawn(move || {
+                while !l.wait_turn(id, Duration::from_millis(50)) {}
+                o.lock().unwrap().push(name);
+                l.answer(id, Answer::Started);
+            })
+        })
+        .collect();
+    {
+        let mut s = STATE.lock().unwrap();
+        s.0 = false;
+        s.2 = true;
+        MEET.notify_all();
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    serving.join().unwrap();
+    assert_eq!(*order.lock().unwrap(), ["main", "queue", "branch"]);
+    assert!(line.snapshot(None).is_empty(), "started boxes left the line");
+}
+
+static MIX_DRAIN: AtomicBool = AtomicBool::new(true);
+fn mix_draining() -> bool {
+    MIX_DRAIN.load(SeqCst)
+}
+fn mix_holds(label: Option<&(String, u64, String)>) -> bool {
+    label.is_none_or(|(repo, run, _)| repo == "r" && *run == 1)
+}
+
+#[test]
+fn a_drain_holds_the_jobs_it_holds_and_offers_those_it_lets_through() {
+    // mf-wkqc: while draining, a let-through run's job is offered though a held job is in the
+    // line; the held job is refused for the drain and waits for the next walk after it clears.
+    MIX_DRAIN.store(true, SeqCst);
+    let line = Arc::new(Line { st: Mutex::new(State::default()), cv: Condvar::new(), draining: mix_draining, holds: mix_holds });
+    line.st.lock().unwrap().running = true;
+    let t = Instant::now();
+    let held = line.join(2, 1, "1g/1".into(), t, None, Some(("r".into(), 1, "ci/held".into())));
+    let through = line.join(0, 1, "1g/1".into(), t, None, Some(("r".into(), 2, "ci/through".into())));
+    let serving = {
+        let line = line.clone();
+        std::thread::spawn(move || line.offering(0))
+    };
+    let order = Arc::new(Mutex::new(vec![]));
+    let (l, o) = (line.clone(), order.clone());
+    let h = std::thread::spawn(move || {
+        while !l.wait_turn(through, Duration::from_millis(50)) {}
+        o.lock().unwrap().push("through");
+        l.answer(through, Answer::Started);
+    });
+    h.join().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while line.snapshot(None).iter().all(|s| s["job"] != "ci/held" || s["refused"].is_null()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let snap = line.snapshot(None);
+    assert_eq!(snap.len(), 1, "{snap:?}");
+    assert_eq!(snap[0]["job"].as_str(), Some("ci/held"), "{snap:?}");
+    assert!(snap[0]["refused"].as_str().unwrap_or_default().contains("CI is draining"), "{snap:?}");
+    MIX_DRAIN.store(false, SeqCst);
+    line.kick();
+    let (l, o) = (line.clone(), order.clone());
+    let h = std::thread::spawn(move || {
+        while !l.wait_turn(held, Duration::from_millis(50)) {}
+        o.lock().unwrap().push("held");
+        l.answer(held, Answer::Started);
+    });
+    h.join().unwrap();
+    serving.join().unwrap();
+    assert_eq!(*order.lock().unwrap(), ["through", "held"]);
+    assert!(line.snapshot(None).is_empty(), "started boxes left the line");
+}
+
+#[test]
 fn the_list_shows_each_jobs_class_wait_size_and_last_refusal_in_order() {
     // As above (mf-1a9): a walk before the main job joined would offer the branch job a turn nobody
     // answers, and the main job's would wait for the answer's timeout.
