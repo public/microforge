@@ -51,6 +51,7 @@ mod changes;
 mod git_reads;
 mod fetch_settings;
 mod wake;
+mod memory_log;
 mod merge_asks;
 mod merge_queue;
 mod mirror;

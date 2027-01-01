@@ -35,11 +35,13 @@ pub fn spawn_worker(forge: Arc<Forge>, jobs: usize) {
         eprintln!("mf ci: worker heartbeat: {e:#}");
     }
     let f = forge.clone();
+    let mut memory = crate::memory_log::MemoryLog::default();
     std::thread::spawn(move || loop {
         std::thread::sleep(WORKER_BEAT);
         if let Err(e) = beat(&f) {
             eprintln!("mf ci: worker heartbeat: {e:#}");
         }
+        memory.tick();
     });
     // The leader recovers what gone workers left: at start, then whenever one goes stale.
     let f = forge.clone();
