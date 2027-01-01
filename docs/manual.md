@@ -498,8 +498,12 @@ only the notes.
   it stops there, failing, and skips the rest of the suite; if they all passed it runs the full
   suite. On any other run it always goes on to run the full suite to the end, reporting every
   failure: the named tests run first only so their failures are known early. Stopping early
-  never turns a failure into a pass, so a retest's verdict is as sound as a full run's. Jobs
-  of an outside runner (`mf runner`) get neither variable yet.
+  never turns a failure into a pass, so a retest's verdict is as sound as a full run's. The
+  tests step (`deploy/ci-tests.sh`) selects them by test name only, so a hint whose `classname`
+  names a binary the build no longer has still runs the test wherever it is; only nextest's
+  exit 100 (tests failed) means a named test still failed, and any other nonzero exit from that
+  first pass is logged and the full suite decides, on a bisect retest too. Jobs of an outside
+  runner (`mf runner`) get neither variable yet.
 - **Flaky rerun on a merge queue candidate (mf-hpwj).** mf sets `MF_QUEUE_CANDIDATE=1` only for
   a real candidate's run (a spooled run whose `refs/mf/queue/<id>` names its commit), in local
   boxes, outside runners and GitHub jobs; never for main or a branch, and a profile's own env

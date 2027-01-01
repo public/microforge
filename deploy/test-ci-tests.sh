@@ -48,12 +48,13 @@ if [ -n "$rep" ]; then
   cp "$rep" target/nextest/ci/junit.xml
   exit "$code"
 fi
-[ "${FAKE_NO_REPORT:-}" = 1 ] && exit 0
+[ "${FAKE_NO_REPORT:-}" = 1 ] && exit "$code"
 mkdir -p target/nextest/ci
 case " ${FAKE_FAIL:-} " in
   *" $pass "*) echo "<testsuite name=\"$pass\"><testcase name=\"x\"><failure/></testcase></testsuite>" > target/nextest/ci/junit.xml; exit 100 ;;
 esac
 echo "<testsuite name=\"$pass\"/>" > target/nextest/ci/junit.xml
+exit "$code"
 CARGO
 chmod +x "$T/bin/cargo"
 printf '#!/bin/sh\necho "units $*" >> "$FAKE_ARGS"\n' > "$T/work/deploy/ci-units.sh"
@@ -72,7 +73,7 @@ runs() { paste -sd';' "$T/log"; }
 report() { cat "$T/mfout/artifacts/$1" 2>/dev/null || echo none; }
 
 printf '%s\n' '{"classname":"mf","name":"ci::tests::a_test","file":"src/ci.rs","line":42}' '{"name":"bare_name"}' '{"classname":"mf::e2e","name":"merge_flow"}' > "$T/prior.jsonl"
-P='(binary_id(=mf) & test(=ci::tests::a_test)) | (binary_id(=mf::e2e) & test(=merge_flow)) | test(=bare_name)'
+P='test(=bare_name) | test(=ci::tests::a_test) | test(=merge_flow)'
 
 run "no variables"
 check "no variables: one full run" "$(runs)" "full"
@@ -92,6 +93,7 @@ check "prior file: named tests first, then the suite" "$(runs)" "prior $P;full"
 check "prior file: passes" "$(cat "$T/rc")" 0
 check "prior file: the suite's report" "$(report junit.xml)" '<testsuite name="full"/>'
 check "prior file: no first-pass report when it passed" "$(report prior-failures/junit.xml)" none
+hasnot "prior file: first pass filter has no binary_id" "binary_id" "$T/log"
 
 run "prior file, still failing" MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_FAIL=prior
 check "prior file, still failing: the suite still runs" "$(runs)" "prior $P;full"
@@ -101,6 +103,23 @@ check "prior file, still failing: the first pass's failures kept" "$(report prio
 
 run "prior file, e2e skipped" MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_E2E=skip
 check "prior file, e2e skipped: both passes leave them out" "$(runs)" "prior ($P) & not binary(e2e);full not binary(e2e)"
+
+run "prior pass error, full suite passes" MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_EXIT=94
+check "prior pass error: still runs the full suite" "$(runs)" "prior $P;full"
+check "prior pass error: the full suite's pass decides" "$(cat "$T/rc")" 0
+check "prior pass error: the full suite's report" "$(report junit.xml)" '<testsuite name="full"/>'
+check "prior pass error: no first-pass failure report kept" "$(report prior-failures/junit.xml)" none
+has "prior pass error: says the first pass exited 94" 'first pass exited 94' "$T/out"
+
+run "prior pass error, full suite fails" MF_PRIOR_FAILURES="$T/prior.jsonl" FAKE_EXIT=94 FAKE_FAIL=full
+check "prior pass error, suite failing: still runs the full suite" "$(runs)" "prior $P;full"
+check "prior pass error, suite failing: the full suite's failure decides" "$(cat "$T/rc")" 100
+
+run "bisect, prior pass error" MF_PRIOR_FAILURES="$T/prior.jsonl" MF_BISECT=1 FAKE_EXIT=94
+check "bisect, prior pass error: still runs the full suite" "$(runs)" "prior $P;full"
+check "bisect, prior pass error: the full suite's pass decides" "$(cat "$T/rc")" 0
+check "bisect, prior pass error: the full suite's report" "$(report junit.xml)" '<testsuite name="full"/>'
+has "bisect, prior pass error: says the first pass exited 94" 'first pass exited 94' "$T/out"
 
 run "bisect, still failing" MF_PRIOR_FAILURES="$T/prior.jsonl" MF_BISECT=1 FAKE_FAIL=prior
 check "bisect, still failing: stops after the first pass" "$(runs)" "prior $P"
@@ -316,6 +335,23 @@ if cargo nextest --version >/dev/null 2>&1; then
     cat "$T/part" >> "$T/ran"
   done
   check "real nextest: every test exactly once" "$(sort "$T/ran" | paste -sd' ')" "$(cat "$T/unit" "$T/e2e" | sort | paste -sd' ')"
+
+  # mf-g5g0: a hint naming a binary this build lacks must not make nextest refuse the first-pass
+  # filterset (exit 94). The filter selects by test name, so the named test runs and the full suite
+  # decides, with and without MF_BISECT=1.
+  printf '%s\n' '{"classname":"no-such-binary","name":"unit_1"}' > "$T/missing-binary.jsonl"
+  for bisect in "" 1; do
+    rm -rf "$T/mfout"
+    rc=0
+    if [ -n "$bisect" ]; then
+      (cd "$C" && env -u MF_TEST_PART -u MF_QUEUE_CANDIDATE -u MF_REF -u MF_BOX CARGO_TARGET_DIR="$T/cratetarget" MF_OUT="$T/mfout" MF_PRIOR_FAILURES="$T/missing-binary.jsonl" MF_BISECT=1 FAKE_E2E=run sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
+    else
+      (cd "$C" && env -u MF_TEST_PART -u MF_BISECT -u MF_QUEUE_CANDIDATE -u MF_REF -u MF_BOX CARGO_TARGET_DIR="$T/cratetarget" MF_OUT="$T/mfout" MF_PRIOR_FAILURES="$T/missing-binary.jsonl" FAKE_E2E=run sh deploy/ci-tests.sh) > "$T/out" 2>&1 || rc=$?
+    fi
+    check "real nextest, missing binary hint${bisect:+, bisect}: passes" "$rc" 0
+    has "real nextest, missing binary hint${bisect:+, bisect}: first pass ran by test name" 'first pass: the tests this job failed before: test(=unit_1)' "$T/out"
+    has "real nextest, missing binary hint${bisect:+, bisect}: ran the full suite" 'ci-tests: full suite' "$T/out"
+  done
 
   # More tests; one fails, printing what looks like nextest's own PASS line. A status file left
   # over from an earlier run changes nothing.

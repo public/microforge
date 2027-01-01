@@ -3,9 +3,11 @@
 #
 # mf may hand the job MF_PRIOR_FAILURES, a JSON Lines file naming tests it failed before, and
 # MF_BISECT=1 on a merge queue bisect retest (docs/manual.md, "Prior failures", mf-zgot). Then:
-#   1. every named test runs first, all of them, reporting each failure (no fail-fast); a name the
-#      suite no longer has is skipped;
-#   2. on a bisect retest, if any of them still failed, the job stops there, failing;
+#   1. every named test runs first by test name only (a name in two binaries runs both), all of
+#      them, reporting each failure (no fail-fast); a name the suite no longer has is skipped;
+#   2. on a bisect retest, if any of them still failed (nextest exit 100), the job stops there,
+#      failing; any other nonzero exit from the first pass (a filter nextest refuses, say) is
+#      logged, and the full suite runs and decides, on a bisect retest too;
 #   3. otherwise the full suite runs as it always did.
 # With neither variable, or a file with no usable line, only step 3 runs. The end-to-end tests are
 # left out of both passes when deploy/e2e-needed.sh says the branch can't affect them (mf-8sr.2).
@@ -15,10 +17,12 @@
 # always includes the end-to-end tests. About once a minute a "ci-tests: progress" line says how
 # many tests are done.
 #
-# Reports: the last pass's JUnit report is $MF_OUT/artifacts/junit.xml; a first pass that failed
-# but was followed by the full suite also leaves its own report under
+# Reports: the last pass's JUnit report is $MF_OUT/artifacts/junit.xml; a first pass whose tests
+# failed (exit 100) and was followed by the full suite also leaves its own report under
 # $MF_OUT/artifacts/prior-failures/, so mf (which reads every junit.xml under $MF_OUT) sees every
-# failure. The job fails if either pass failed: stopping early never turns a failure into a pass.
+# failure. A first pass's test failure fails the job even if the full suite passes; any other
+# nonzero exit from the first pass is an error rather than a test failure (logged), and the full
+# suite's result alone decides. Stopping early never turns a failure into a pass.
 #
 # Merge queue candidate only (mf sets MF_QUEUE_CANDIDATE=1; never main, a branch, or a profile's
 # env): when the full suite fails in at most 3 tests, none timed out, and the report names every
@@ -112,9 +116,10 @@ RUN
   return "$code"
 }
 
-# One filterset term per usable line: an object whose name (and classname, when it has one) is
-# made of characters a Rust test path has. Anything else is skipped, so a garbled line or file
-# can't break the filter, only leave it shorter.
+# One filterset term per usable line: an object whose name is made of characters a Rust test path
+# has. The filter selects by test name only: a classname naming a binary the build lacks (a branch
+# renamed or removed it) would make nextest refuse the whole filterset. Anything else is skipped,
+# so a garbled line or file can't break the filter, only leave it shorter.
 prior=""
 if [ -n "${MF_PRIOR_FAILURES:-}" ] && ! command -v jq >/dev/null 2>&1; then
   echo "ci-tests: no jq to read MF_PRIOR_FAILURES with; running the full suite"
@@ -122,9 +127,7 @@ elif [ -n "${MF_PRIOR_FAILURES:-}" ] && [ -r "$MF_PRIOR_FAILURES" ]; then
   prior=$(jq -R -r '
     fromjson? | select(type == "object")
     | select((.name | type) == "string" and (.name | test("^[A-Za-z0-9_:]+$")))
-    | if (.classname | type) == "string" and (.classname | test("^[A-Za-z0-9_:/-]+$"))
-      then "(binary_id(=\(.classname)) & test(=\(.name)))"
-      else "test(=\(.name))" end' "$MF_PRIOR_FAILURES" 2>/dev/null | LC_ALL=C sort -u | paste -sd'|' - | sed 's/|/ | /g')
+    | "test(=\(.name))"' "$MF_PRIOR_FAILURES" 2>/dev/null | LC_ALL=C sort -u | paste -sd'|' - | sed 's/|/ | /g')
   [ -n "$prior" ] || echo "ci-tests: MF_PRIOR_FAILURES names no test this step can run; running the full suite"
 elif [ -n "${MF_PRIOR_FAILURES:-}" ]; then
   echo "ci-tests: MF_PRIOR_FAILURES ($MF_PRIOR_FAILURES) is not readable; running the full suite"
@@ -137,7 +140,7 @@ if [ -n "$prior" ]; then
   echo "ci-tests: first pass: the tests this job failed before: $filter"
   first=0
   nextest --no-tests=pass -E "$filter" || first=$?
-  if [ "$first" -ne 0 ]; then
+  if [ "$first" -eq 100 ]; then
     status=$first
     if [ "${MF_BISECT:-}" = 1 ]; then
       echo "ci-tests: bisect retest: a test that failed before still fails; stopping before the full suite"
@@ -145,7 +148,9 @@ if [ -n "$prior" ]; then
       exit "$status"
     fi
     keep "$out/prior-failures/junit.xml"
-    echo "ci-tests: first pass failed (exit $first); running the full suite to the end"
+    echo "ci-tests: first pass failed (exit 100); running the full suite to the end"
+  elif [ "$first" -ne 0 ]; then
+    echo "ci-tests: first pass exited $first (not 100, tests failed): not a test failure; running the full suite, whose result decides"
   else
     echo "ci-tests: first pass: every test that failed before passed; running the full suite"
   fi
