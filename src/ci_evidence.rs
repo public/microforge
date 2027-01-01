@@ -461,6 +461,15 @@ enum Msg {
 
 static SENDER: std::sync::Mutex<Option<SyncSender<Msg>>> = std::sync::Mutex::new(None);
 
+/// What the writer is handling now, so a bounded test flush can say what was still running.
+#[cfg(test)]
+static WRITER_BUSY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn writer_busy() -> Option<String> {
+    WRITER_BUSY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 fn sender() -> Option<SyncSender<Msg>> {
     let mut g = SENDER.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
@@ -469,6 +478,15 @@ fn sender() -> Option<SyncSender<Msg>> {
             .name("ci-evidence".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
+                    #[cfg(test)]
+                    {
+                        let what = match &msg {
+                            Msg::Note(j) => format!("writing the CI evidence note {}@{} in {}", j.repo_name, short(&j.note.sha), j.root.display()),
+                            Msg::Interrupted(j) => format!("marking run {}@{} interrupted in {}", j.repo_name, short(&j.sha), j.root.display()),
+                            Msg::Flush(_) => "answering a test flush".to_string(),
+                        };
+                        *WRITER_BUSY.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+                    }
                     match msg {
                         Msg::Note(j) => {
                             let what = format!("{}@{}", j.repo_name, short(&j.note.sha));
@@ -492,6 +510,10 @@ fn sender() -> Option<SyncSender<Msg>> {
                         Msg::Flush(ack) => {
                             let _ = ack.send(());
                         }
+                    }
+                    #[cfg(test)]
+                    {
+                        *WRITER_BUSY.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                 }
             });
@@ -547,6 +569,43 @@ pub fn flush() {
         let (ack, rx) = sync_channel(0);
         if tx.send(Msg::Flush(ack)).is_ok() {
             let _ = rx.recv();
+        }
+    }
+}
+
+/// As [`flush`], but bounded: gives up after `limit`, saying what the writer was still doing.
+#[cfg(test)]
+pub fn flush_within(limit: Duration) -> std::result::Result<(), String> {
+    let deadline = Instant::now() + limit;
+    let tx = {
+        let g = SENDER.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    };
+    let Some(tx) = tx else {
+        return Ok(());
+    };
+    let (ack, rx) = sync_channel(0);
+    let mut flush = Some(Msg::Flush(ack));
+    loop {
+        match tx.try_send(flush.take().expect("a flush message")) {
+            Ok(()) => break,
+            Err(std::sync::mpsc::TrySendError::Full(msg)) => {
+                flush = Some(msg);
+                if Instant::now() >= deadline {
+                    let what = writer_busy().unwrap_or_else(|| "working on an earlier message".to_string());
+                    return Err(format!("its queue was full after {}s; it was {what}", limit.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Ok(()),
+        }
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(left) {
+        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let what = writer_busy().unwrap_or_else(|| "working on an earlier message".to_string());
+            Err(format!("it did not answer a flush within {}s; it was {what}", limit.as_secs()))
         }
     }
 }

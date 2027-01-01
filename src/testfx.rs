@@ -9,10 +9,81 @@ use std::sync::{Arc, Mutex};
 /// A forge on a temporary directory with repo "r", and a work tree whose branches are fetched
 /// into it directly (no server, no hooks).
 pub struct Fx {
+    /// First, so it is dropped before `d`.
+    _settle: Settle,
     pub d: tempfile::TempDir,
     pub forge: Arc<Forge>,
     pub owner: Principal,
     pub bare: std::path::PathBuf,
+}
+
+/// The roots and work that threads started by a recovery pass still work on, one entry a thread.
+static BACKGROUND: Mutex<Vec<(std::path::PathBuf, &'static str)>> = Mutex::new(Vec::new());
+/// How long a fixture waits for them, and for the CI evidence writer, before its directory goes.
+const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Held by a thread that works on `root`: its fixture isn't removed until this is dropped.
+pub(crate) struct Background(std::path::PathBuf, &'static str);
+
+pub(crate) fn background(root: &Path, what: &'static str) -> Background {
+    BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()).push((root.to_path_buf(), what));
+    Background(root.to_path_buf(), what)
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let mut g = BACKGROUND.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = g.iter().position(|(p, w)| p == &self.0 && *w == self.1) {
+            g.swap_remove(i);
+        }
+    }
+}
+
+/// The field of [`Fx`] whose drop waits: a fixture's directory goes only once nothing still works
+/// in it. `store::open` would make the data root again under a late thread, and a new mf.db beside
+/// the old one's -shm cuts that file short under whoever has it mapped: SIGBUS (locks don't guard a
+/// process from itself).
+struct Settle(std::path::PathBuf);
+
+impl Settle {
+    /// While a test is already panicking a second panic in drop would abort the process, so say
+    /// what was left instead.
+    fn fail(&self, what: String) {
+        if std::thread::panicking() {
+            eprintln!("testfx: {what}");
+        } else {
+            panic!("{what}");
+        }
+    }
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        let deadline = std::time::Instant::now() + BACKGROUND_WAIT;
+        loop {
+            let left: Vec<&'static str> = {
+                let g = BACKGROUND.lock().unwrap_or_else(|e| e.into_inner());
+                g.iter().filter(|(p, _)| p == &self.0).map(|(_, what)| *what).collect()
+            };
+            if left.is_empty() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                self.fail(format!(
+                    "threads a recovery pass started still work on {} after {}s: {}; end their run before the fixture is dropped",
+                    self.0.display(),
+                    BACKGROUND_WAIT.as_secs(),
+                    left.join("; "),
+                ));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The CI evidence writer opens mf.db too, after the note it was handed.
+        if let Err(still) = crate::ci_evidence::flush_within(BACKGROUND_WAIT) {
+            self.fail(format!("the CI evidence writer was still running for {}: {still}", self.0.display()));
+        }
+    }
 }
 
 pub fn fx() -> Fx {
@@ -21,6 +92,7 @@ pub fn fx() -> Fx {
 
 /// `fx` with repo "r" and its work tree in git's object format `format`: "sha1" or "sha256".
 pub fn fx_of(format: &str) -> Fx {
+    sigbus::install();
     let d = tempfile::tempdir().unwrap();
     watch_git(d.path());
     let root = crate::config::Root::new(d.path().join("root"));
@@ -31,7 +103,8 @@ pub fn fx_of(format: &str) -> Fx {
     let owner = Principal { user: "alex".into(), role: crate::config::Role::Owner, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
     forge.repo_create(&owner, "r").unwrap();
     let bare = forge.repo("r").unwrap();
-    let f = Fx { d, forge, owner, bare };
+    let settle = Settle(forge.root.dir.clone());
+    let f = Fx { _settle: settle, d, forge, owner, bare };
     if format != "sha1" {
         // mf makes sha1 repos: an empty one takes the other format by its config, without what
         // repo_create wrote in sha1 (its audit log, which starts again).
@@ -593,5 +666,104 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let written: u64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
         assert!(written > 0, "notes were written meanwhile");
+    }
+}
+
+/// Says where a SIGBUS hit (the fault's address and the mapping holding it), then lets the
+/// process die of it as before. For a fault mf-o31x saw in CI and couldn't place.
+mod sigbus {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) fn install() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let mut a: libc::sigaction = std::mem::zeroed();
+            a.sa_sigaction = handler as *const () as usize;
+            a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
+        });
+    }
+
+    // Only async-signal-safe calls from here on: no allocation, no locks, no std I/O.
+    fn say(bytes: &[u8]) {
+        unsafe { libc::write(2, bytes.as_ptr().cast(), bytes.len()) };
+    }
+
+    fn say_hex(mut n: usize) {
+        let mut out = [0u8; 16];
+        let mut i = out.len();
+        loop {
+            i -= 1;
+            out[i] = b"0123456789abcdef"[n % 16];
+            n /= 16;
+            if n == 0 {
+                break;
+            }
+        }
+        say(&out[i..]);
+    }
+
+    /// Whether a /proc/self/maps line (`start-end perms ...`) covers `addr`.
+    fn covers(line: &[u8], addr: usize) -> bool {
+        let (mut start, mut end, mut dash) = (0usize, 0usize, false);
+        for &c in line {
+            match (c as char).to_digit(16) {
+                Some(d) if dash => end = end.wrapping_mul(16) + d as usize,
+                Some(d) => start = start.wrapping_mul(16) + d as usize,
+                None if c == b'-' && !dash => dash = true,
+                None => break,
+            }
+        }
+        dash && start <= addr && addr < end
+    }
+
+    fn say_mapping(addr: usize) {
+        // Static, not the signal stack, which is small; only the first handler reads it.
+        static USED: AtomicBool = AtomicBool::new(false);
+        static mut BUF: [u8; 8192] = [0; 8192];
+        if USED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let buf = unsafe { &mut *std::ptr::addr_of_mut!(BUF) };
+        let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY) };
+        if fd < 0 {
+            return say(b"  /proc/self/maps can't be opened\n");
+        }
+        let mut have = 0;
+        loop {
+            let n = unsafe { libc::read(fd, buf[have..].as_mut_ptr().cast(), buf.len() - have) };
+            if n <= 0 {
+                return say(b"  no mapping holds it\n");
+            }
+            have += n as usize;
+            let mut from = 0;
+            while let Some(len) = buf[from..have].iter().position(|&c| c == b'\n') {
+                let line = &buf[from..from + len + 1];
+                if covers(line, addr) {
+                    say(b"  in ");
+                    return say(line);
+                }
+                from += len + 1;
+            }
+            buf.copy_within(from..have, 0);
+            have -= from;
+            if have == buf.len() {
+                have = 0;
+            }
+        }
+    }
+
+    unsafe extern "C" fn handler(_: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        let addr = unsafe { (*info).si_addr() } as usize;
+        say(b"\ntestfx: SIGBUS at address 0x");
+        say_hex(addr);
+        say(b"\n");
+        say_mapping(addr);
+        // Die of it now: returning to the faulting instruction might not fault again (a file
+        // cut short may have grown back). The signal is blocked until this returns.
+        unsafe {
+            libc::signal(libc::SIGBUS, libc::SIG_DFL);
+            libc::raise(libc::SIGBUS);
+        }
     }
 }

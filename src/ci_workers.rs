@@ -596,7 +596,11 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
     // that ends meanwhile posts its status to a feed that knows it (mf-vgm).
     for a in box_adoptions {
         let f = forge.clone();
+        #[cfg(test)]
+        let busy = crate::testfx::background(&forge.root.dir, "a run whose box the restart adopted");
         spawn_or_wait("a run whose box the restart adopted", move || {
+            #[cfg(test)]
+            let _busy = busy;
             if let Err(e) = resume_run(&f, &a.repo, &a.sha, a.resume) {
                 eprintln!("mf ci: {}@{}: finishing a run whose box the restart adopted: {e:#}", a.repo, &a.sha[..12.min(a.sha.len())]);
             }
@@ -606,7 +610,11 @@ pub(crate) fn recover(forge: &Arc<Forge>, since: chrono::DateTime<chrono::Utc>) 
         Ok((_, adopted)) => {
             for (name, sha) in adopted {
                 let f = forge.clone();
+                #[cfg(test)]
+                let busy = crate::testfx::background(&forge.root.dir, "an adopted run");
                 spawn_or_wait("an adopted run", move || {
+                    #[cfg(test)]
+                    let _busy = busy;
                     if let Err(e) = adopt(&f, &name, &sha) {
                         eprintln!("mf ci: {name}@{}: finishing an adopted run: {e:#}", &sha[..12.min(sha.len())]);
                     }
@@ -670,8 +678,12 @@ pub(crate) fn publish_held_by_ended_runs(forge: &Arc<Forge>) {
                     continue;
                 }
             };
+            #[cfg(test)]
+            let busy = crate::testfx::background(&forge.root.dir, "a held publish");
             let (forge, name, repo) = (forge.clone(), name.clone(), repo.clone());
             spawn_or_wait("a held publish", move || {
+                #[cfg(test)]
+                let _busy = busy;
                 crate::ci_publish::release_held(&forge, &name, &repo, &note);
                 crate::wake::coordinator::settled(&forge.root, &name, &note);
             });
