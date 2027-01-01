@@ -230,7 +230,7 @@
                             continue;
                         }
                         AwaitReply::Hang => {
-                            std::thread::sleep(Duration::from_secs(5));
+                            std::thread::sleep(Duration::from_secs(30));
                             "no message"
                         }
                         AwaitReply::None => {

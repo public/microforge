@@ -9297,7 +9297,10 @@ exit 55
             let forge = Arc::new(Forge::new(f.forge.root.clone()));
             let began = Instant::now();
             recover(&forge, chrono::Utc::now());
-            assert!(began.elapsed() < Duration::from_secs(4), "{reply:?}: recover took {:?}", began.elapsed());
+            // The test drain gives up after 3 s (ci_spawn::START_END_BOUND), while the hanging
+            // gateway answers only after 30 s: 8 s leaves about 4 s to spare and still fails if
+            // recover waits for the hanging reply.
+            assert!(began.elapsed() < Duration::from_secs(8), "{reply:?}: recover took {:?}", began.elapsed());
             let note = wait_for_ended_note(&f, &sha);
             assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("queued", "queued"), "{reply:?}: {note:?}");
             let c = crate::store::open(&f.forge.root.dir).unwrap();
