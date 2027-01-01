@@ -181,6 +181,9 @@ for r in "$ROOT"/repos/*.git; do
   [ -d "$r" ] || continue
   repo=$(basename "$r" .git)
   refs="$tmp/$name/repos/$repo.refs"
+  # An archived repository's mark (src/archived_repo.rs): its bundle can't carry it. In every backup,
+  # since restore.sh takes it from the newest one.
+  if [ -e "$r/mf-archived.json" ]; then cp "$r/mf-archived.json" "$tmp/$name/repos/$repo.archived.json"; fi
   now="$scratch/$repo.now"
   if [ -n "$base_dir" ]; then base="$base_dir/repos/$repo.refs"; else base=; fi
   list_refs "$r" "$now"

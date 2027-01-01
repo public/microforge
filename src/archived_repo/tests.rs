@@ -194,6 +194,30 @@ fn background_work_leaves_an_archive_alone() {
 }
 
 #[test]
+fn a_linked_repos_directory_or_repository_still_refuses_ref_writes() {
+    let s = snap();
+    s.register(&[]).unwrap();
+    // The row alone, which knows the archive only by its own name.
+    std::fs::remove_file(s.path().join(FILE)).unwrap();
+    let (repos, store) = (s.f.forge.root.repos_dir(), s.f.d.path().join("disk/repos"));
+    let alias = repos.join("alias.git");
+    std::os::unix::fs::symlink(s.path(), &alias).unwrap();
+    let main = crate::git::resolve(&s.path(), crate::base::MAIN).unwrap().unwrap();
+    let e = crate::git::update_ref(&alias, "refs/heads/n", &main, crate::git::ZERO, "m").unwrap_err();
+    assert!(format!("{e:#}").contains("is an archived repository"), "{e:#}");
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::create_dir(s.f.d.path().join("disk")).unwrap();
+    std::fs::rename(&repos, &store).unwrap();
+    std::os::unix::fs::symlink(&store, &repos).unwrap();
+    let before = listing(&s.path());
+    let e = crate::git::update_ref(&s.path(), "refs/heads/n", &main, crate::git::ZERO, "m").unwrap_err();
+    assert!(format!("{e:#}").contains("is an archived repository"), "{e:#}");
+    assert_eq!(listing(&s.path()), before);
+    crate::git::update_ref(&s.f.bare, "refs/heads/n", &crate::git::resolve(&s.f.bare, crate::base::MAIN).unwrap().unwrap(), crate::git::ZERO, "m").unwrap();
+    assert!(!s.f.d.path().join("disk/mf.db").exists(), "the link's target is no data root");
+}
+
+#[test]
 fn either_sign_refuses_and_one_that_cant_be_read_does_too() {
     let s = snap();
     s.register(&["agent:reader"]).unwrap();
@@ -204,7 +228,7 @@ fn either_sign_refuses_and_one_that_cant_be_read_does_too() {
     let c = crate::store::open(&root.dir).unwrap();
     let file = s.path().join(FILE);
     let text = std::fs::read_to_string(&file).unwrap();
-    // The row alone, as after a restore.
+    // The row alone.
     std::fs::remove_file(&file).unwrap();
     assert!(may(&reader()) && refuse_write(&root.dir, NAME).is_err());
     std::fs::write(&file, &text).unwrap();

@@ -67,10 +67,38 @@ fn an_archive_is_backed_up_and_restored_whole_and_stays_read_only() {
     assert_eq!(ok(git(&back).args(["symbolic-ref", "HEAD"])).trim(), "refs/heads/main");
     ok(git(&back).args(["fsck", "--full", "--no-dangling"]));
 
-    for r in [&root, &restored] {
+    let refused = |r: &Path, when: &str| {
         let o = push(&work, r);
         let said = String::from_utf8_lossy(&o.stderr);
-        assert!(!o.status.success() && said.contains("is an archived repository"), "{}: {said}", r.display());
+        assert!(!o.status.success() && said.contains("is an archived repository"), "{} {when}: {said}", r.display());
         assert_eq!(refs(&r.join("repos/old.git")), want);
+    };
+    refused(&root, "as registered");
+    refused(&restored, "as restored");
+    // Both marks came back, and each alone refuses.
+    let (mark, db) = (back.join("mf-archived.json"), restored.join("mf.db"));
+    let text = std::fs::read(&mark).unwrap();
+    assert_eq!(text, std::fs::read(root.join("repos/old.git/mf-archived.json")).unwrap());
+    std::fs::remove_file(&mark).unwrap();
+    refused(&restored, "without its file");
+    // The guide's step for a backup without the file: the row's marker, as sqlite3 prints it.
+    let row: String = rusqlite::Connection::open(&db).unwrap().query_row("select marker from archived_repos where repo = 'old'", [], |r| r.get(0)).unwrap();
+    assert_eq!(row.as_bytes(), text);
+    std::fs::write(&mark, format!("{row}\n")).unwrap();
+    for f in ["mf.db", "mf.db-wal", "mf.db-shm"] {
+        let _ = std::fs::remove_file(restored.join(f));
     }
+    assert!(!db.exists());
+    refused(&restored, "with mf.db lost");
+
+    // A mark that can't be put back stops the restore, and leaves no repository to serve.
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("cp"), "#!/bin/sh\ncase \"$*\" in *archived.json*) exit 1 ;; esac\nexec /bin/cp \"$@\"\n").unwrap();
+    std::fs::set_permissions(bin.join("cp"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let broken = d.path().join("broken");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let o = Command::new("sh").arg(scripts.join("restore.sh")).arg("--unverified").arg(&tarball).arg(&broken).env("MF_BIN", MF).env("PATH", path).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("could not mark old"), "{o:?}");
+    assert!(!broken.join("repos").exists() && !broken.join("mf.db").exists());
 }

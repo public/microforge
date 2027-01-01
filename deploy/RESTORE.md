@@ -23,7 +23,7 @@ Written by the backup from the installation's own config. None of it is a secret
 | `restore-beads.sh` | Loads the Beads database dumps in a restored root (`beads/<repo>.sql.gz`) into a fresh Dolt server and starts `bd serve` for each database. See "Beads databases" below. |
 | `tools/mf`, `tools/mf.sha256` | The mf binary that wrote the newest backup: Linux x86-64, glibc (Debian 12 or newer). Its sha256 beside it. Rewritten when it changes, so no manifest lists them. |
 | `tools/mf-<sha256>` | The same binary under its own hash, kept for as long as a kept backup's manifest lists it. |
-| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, and `repos/<repo>.refs` listing every ref exactly), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen, oval) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
+| `mf-backup-<UTC time>.tar.gz` (or `.tar.zst`) | One backup each, the newest last by name. Each holds the repositories' git bundles (`repos/<repo>.bundle` for the weekly full, `repos/<repo>.inc.bundle` for a daily increment on the previous backup, `repos/<repo>.refs` listing every ref exactly, and `repos/<repo>.archived.json`, the mark of an archived, read-only repository), `mf.db` (tokens, CI's records, merge queue, approvals), `users.toml`, `audit.jsonl`, each Beads database's newest dump (`beads/<repo>.sql.gz`: microforge, wicket, ma, footprint, ducat, pen, oval) and - in a manual/host backup - the CI logs. mf serve's own backups are `.tar.zst` (zstd written by mf itself) and keep CI logs out of the tarball; they are separate objects below. A daily needs the chain of its `base` manifests and tarballs back to the weekly full. |
 | `mf-backup-<UTC time>.tar.zst.manifest` (or `.tar.gz.manifest`) | Each backup's signed manifest (Ed25519, key {{BACKUP_KEY_ID}}): its `base` (none for a weekly full), the sha256 and size of its tarball, of every package file in the store and the object of every CI log the host still had, and of its `kits/<backup file>/` copies of `RESTORE.md`, `restore.sh`, `restore-beads.sh` and `mf.sha256`, and of `tools/mf-<sha256>`. A package file that went from the store's source stays in the store while a kept backup lists it. Step 2 has its public half. |
 | `packages/<repo>/<package>/<version>/<file>` | Every published package file (builds, releases). They never change, so they are kept here once, not in every tarball. |
 | `logs/<repo>/<log file>.~<sha256>.zst` | Each finished CI log or `$MF_OUT` file, zstd-compressed by mf and uploaded once (again only if it changed). The sha256 is the object's, so a name used again with other content (run numbers repeat after a restore) gets another object. Objects uploaded by an older mf are `logs/<repo>/<log file>.zst`. If an older mf wrote a manifest (after a rollback), fetch its logs with that backup's own `tools/mf-<sha256>`, as this guide does; that old binary reads both forms. The backup deletes none: the store keeps every log without limit, though the host drops them after `log_days`. A manifest lists the size and sha256 of the logs the host still had, not of older ones; to find an old run, list `logs/<repo>/<run>-`. |
@@ -172,7 +172,10 @@ behind (`*.part`, `*.unzst.part`, or an object with no plain copy). `--unverifie
 as before.
 A single tarball with no manifest beside it is refused unless `--unverified` is given, for a local
 full copy in `MF_BACKUP_DIR` which has no manifest. It refuses a directory that isn't empty, and
-installs mf's git hooks in every repository with the `mf` named by `MF_BIN`:
+installs mf's git hooks in every repository with the `mf` named by `MF_BIN`. The repositories appear
+in `<new-root>/repos` only once all are restored, the archived ones have their mark
+(`mf-archived.json`) back and `mf.db` is in place. If it stops before that, there is nothing to serve:
+start again with an empty directory.
 
 ```sh
 MF_BIN=$HOME/restore/mf sh restore.sh{{KEY_FLAG}} ~/restore/fetched/{{BACKUP_NAME}} ~/restore/root ~/restore/fetched/packages
@@ -256,8 +259,18 @@ kill "$(cat serve.pid)"
 Each repository serves its refs on disk plus `HEAD`. Clone one if in doubt. An archived repository
 is the exception: only its owner and named readers may read it, so `restore-check` is refused and its
 line says `served 0 refs`. That is not a loss. `sqlite3 root/mf.db 'select repo from archived_repos'`
-names them. The tokens people and
-agents had are in `mf.db` and work again once the forge serves.
+names them. Each should also have its mark, the file `root/repos/<repo>.git/mf-archived.json`. If it
+has none, an older mf made the backup (its tarball has no `repos/<repo>.archived.json`) or an older
+`restore.sh` restored it, and only this `mf.db` keeps that archive read-only. Write the file from `mf.db` before you serve the root for good:
+
+```sh
+sqlite3 root/mf.db "select marker from archived_repos where repo = '<repo>'" > root/repos/<repo>.git/mf-archived.json
+```
+
+Without `sqlite3`, keep this `mf.db`: with a new one, or one from before the archive was registered,
+the archive would be an ordinary repository that can be written to.
+
+The tokens people and agents had are in `mf.db` and work again once the forge serves.
 
 ## Git LFS
 

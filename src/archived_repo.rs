@@ -1,9 +1,9 @@
 //! Archived repositories (mf-lmtk): a verified copy of a repository's refs and objects, kept for
 //! reading and never changed again.
 //!
-//! Two signs mark one, and either is enough to refuse. The row in mf.db (`archived_repos`) goes
-//! into every backup, so a restored forge knows its archives; the file in the bare repository
-//! ([`FILE`]) stays with the repository when mf.db is made anew or comes from an older backup.
+//! Two signs mark one, and either is enough to refuse: the row in mf.db (`archived_repos`), and the
+//! file in the bare repository ([`FILE`]), which stays with it when mf.db is made anew or comes from
+//! an older backup. Every backup has both, and deploy/restore.sh puts both back.
 //! With both the marker's readers may read. A file without its row lets only its owner read.
 //!
 //! [`refuse_write`] is the one check for whatever writes to a repository or acts on it: the
@@ -76,17 +76,30 @@ pub fn refuse_write(root: &Path, repo: &str) -> Result<(), Error> {
     }
 }
 
+/// The data root and name of `<data root>/repos/<name>.git`.
+fn place(path: &Path) -> Option<(&Path, &str)> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".git").filter(|n| !n.is_empty() && !n.starts_with('.'))?;
+    let repos = path.parent().filter(|d| d.file_name().is_some_and(|n| n == "repos"))?;
+    Some((repos.parent()?, name))
+}
+
 /// [`refuse_write`] for a bare repository by its path. One that isn't `<data root>/repos/<name>.git`
-/// (a scratch clone, a copy still being made) is no repository of the forge's.
+/// (a scratch clone, a copy still being made) is no repository of the forge's. The path as given
+/// says which data root, since `repos` may be a symlink out of it. The repository may be a symlink to
+/// another one beside it, so that one's name is asked too.
 pub fn refuse_write_at(repo: &Path) -> Result<()> {
-    let path = repo.canonicalize().with_context(|| format!("finding {}", repo.display()))?;
-    let name = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".git")).filter(|n| !n.is_empty() && !n.starts_with('.'));
-    let root = path.parent().filter(|d| d.file_name().is_some_and(|n| n == "repos")).and_then(Path::parent);
-    let (Some(name), Some(root)) = (name, root) else { return Ok(()) };
-    refuse_write(root, name).map_err(|e| match e {
-        Error::Internal(e) => e,
-        e => anyhow::anyhow!("{e}"),
-    })
+    let real = repo.canonicalize().with_context(|| format!("finding {}", repo.display()))?;
+    let given = std::path::absolute(repo)?;
+    let Some((root, name)) = place(&given).or_else(|| place(&real)) else { return Ok(()) };
+    let beside = real.parent() == Some(root.join("repos").canonicalize()?.as_path());
+    let leads_to = real.file_name().and_then(|n| n.to_str()?.strip_suffix(".git")).filter(|n| beside && *n != name);
+    for name in std::iter::once(name).chain(leads_to) {
+        refuse_write(root, name).map_err(|e| match e {
+            Error::Internal(e) => e,
+            e => anyhow::anyhow!("{e}"),
+        })?;
+    }
+    Ok(())
 }
 
 /// `repos` without the archived ones: what schedules, CI recovery, the queue, mirrors and upkeep

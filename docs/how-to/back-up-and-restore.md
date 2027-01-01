@@ -16,7 +16,8 @@ The commands below run on the server's machine.
 Both ways run `deploy/backup.sh`, which writes one tarball per run:
 
 - a git bundle per repo with every ref (branches, CI and review notes, Beads' `refs/dolt`), and
-  `repos/<repo>.refs` listing every ref exactly;
+  `repos/<repo>.refs` listing every ref exactly; `repos/<repo>.archived.json` marks an
+  [archived repository](keep-a-read-only-copy.md);
 - a consistent copy of `mf.db` (tokens and more), made with `mf db snapshot`. `MF` must name the
   mf binary; mf serve sets it for its own backups. The snapshot is refused from another box or
   machine while mf serve runs, since opening `mf.db` from there would crash it
@@ -227,8 +228,14 @@ It then applies the chain oldest first and sets every ref from each backup's `re
 and copies the plain logs into `<new-root>/logs/`. For a backup with a manifest it copies only plain
 logs whose signed `F.zst` object is beside them, so leftovers of an interrupted fetch (`.part`,
 `.unzst.part`, an object with no plain copy) are not copied, and a real artifact named `foo.zst`
-(whose object is `foo.zst.zst`) is kept. A single tarball with no manifest is refused unless
-`--unverified` is given, which then copies logs as they are.
+(whose object is `foo.zst.zst`) is kept. The repositories get their place, `<new-root>/repos`, only
+once all are restored, the [archived ones](keep-a-read-only-copy.md) are marked and `mf.db` is there:
+a restore that stops earlier leaves none to serve, so start again with an empty directory. If you have
+archived repositories and the backup is from an older mf, [write their mark](keep-a-read-only-copy.md#if-mfdb-is-lost-or-older-than-the-archive)
+before you serve the root.
+
+A single tarball with no manifest is refused unless `--unverified` is given, which then copies logs
+as they are.
 
 ## Back up on a host
 
@@ -261,4 +268,6 @@ MF_BIN=$(command -v mf) sh deploy/restore.sh --unverified <tarball> <new-root> [
 ```
 
 `<packages-dir>` is your copy of `MF_BACKUP_DEST/packages`. It prints `restored <n> repo(s) into
-...`. Then point `mf serve` at the new root (`mf serve --root <new-root>`).
+...`. If an older mf made the backup and it has archived repositories,
+[write their mark](keep-a-read-only-copy.md#if-mfdb-is-lost-or-older-than-the-archive) now. Then point
+`mf serve` at the new root (`mf serve --root <new-root>`).

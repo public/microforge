@@ -65,7 +65,10 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$root/repos" "$root/spool" "$root/logs"
+# The repositories are built under a name mf doesn't serve, and get theirs once the archived ones are
+# marked and mf.db is in place: a restore that stops before that leaves none to serve.
+repos="$root/.repos-restoring"
+mkdir -p "$repos" "$root/spool" "$root/logs"
 last_src=
 # Apply the chain oldest first: a full backup (its weekly full), then each daily incremental on
 # the previous one. Every layer's repos/<repo>.refs sets that repo's refs exactly, so deletions
@@ -88,17 +91,17 @@ for layer in $layers; do
     [ -f "$b" ] || continue
     case "$b" in *.inc.bundle) continue ;; esac
     repo=$(basename "$b" .bundle)
-    rm -rf "$root/repos/$repo.git"
-    git -c init.defaultBranch=main clone -q --mirror "$b" "$root/repos/$repo.git"
-    git --git-dir="$root/repos/$repo.git" remote remove origin 2>/dev/null || true
+    rm -rf "$repos/$repo.git"
+    git -c init.defaultBranch=main clone -q --mirror "$b" "$repos/$repo.git"
+    git --git-dir="$repos/$repo.git" remote remove origin 2>/dev/null || true
     # mf repos always serve main, even before main exists.
-    git --git-dir="$root/repos/$repo.git" symbolic-ref HEAD refs/heads/main
-    "$MF" hook install "$root/repos/$repo.git"
+    git --git-dir="$repos/$repo.git" symbolic-ref HEAD refs/heads/main
+    "$MF" hook install "$repos/$repo.git"
   done
   for b in "$src"/repos/*.inc.bundle; do
     [ -f "$b" ] || continue
     repo=$(basename "$b" .inc.bundle)
-    rd="$root/repos/$repo.git"
+    rd="$repos/$repo.git"
     if [ ! -d "$rd" ]; then
       git init -q --bare -b main "$rd"
       "$MF" hook install "$rd"
@@ -111,7 +114,7 @@ for layer in $layers; do
   for e in "$src"/repos/*.empty; do
     [ -f "$e" ] || continue
     repo=$(basename "$e" .empty)
-    rd="$root/repos/$repo.git"
+    rd="$repos/$repo.git"
     if [ ! -d "$rd" ]; then
       git init -q --bare -b main "$rd"
       "$MF" hook install "$rd"
@@ -120,7 +123,7 @@ for layer in $layers; do
   for rf in "$src"/repos/*.refs; do
     [ -f "$rf" ] || continue
     repo=$(basename "$rf" .refs)
-    rd="$root/repos/$repo.git"
+    rd="$repos/$repo.git"
     if [ ! -d "$rd" ]; then
       git init -q --bare -b main "$rd"
       "$MF" hook install "$rd"
@@ -160,7 +163,7 @@ for layer in $layers; do
     if [ -f "$rf" ]; then has_refs=1; break; fi
   done
   if [ -n "$has_refs" ]; then
-    for rd in "$root"/repos/*.git; do
+    for rd in "$repos"/*.git; do
       [ -d "$rd" ] || continue
       repo=$(basename "$rd" .git)
       [ -f "$src/repos/$repo.refs" ] || rm -rf "$rd"
@@ -169,10 +172,18 @@ for layer in $layers; do
   last_src=$src
 done
 src=$last_src
+# An archived repository's own mark (the other is its row in mf.db): only what the newest layer says.
+for m in "$src"/repos/*.archived.json; do
+  [ -f "$m" ] || continue
+  repo=$(basename "$m" .archived.json)
+  cp "$m" "$repos/$repo.git/mf-archived.json" || {
+    echo "restore: could not mark $repo as an archived repository, so no repository is put in place" >&2; exit 1; }
+done
 for f in users.toml mf.toml ci.toml audit.jsonl mf.db; do
   [ -e "$src/$f" ] && cp "$src/$f" "$root/$f"
 done
 [ ! -e "$root/mf.db" ] || chmod 600 "$root/mf.db"
+mv "$repos" "$root/repos"
 [ -d "$src/logs" ] && cp -r "$src/logs/." "$root/logs/"
 # mf-serve backups keep CI logs out of the tarball: mf backup fetch brings them beside it, both
 # the signed zstd objects (logs/**.zst) and their decompressed copies; restore the plain files.

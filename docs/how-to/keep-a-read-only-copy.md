@@ -15,7 +15,8 @@ may read it.
 - Only its owner and the readers you name when you register it can read it. Other grants, `*`
   included, don't open it, and the grants commands don't change it.
 - The readers can clone it, and open its branches and reviews.
-- It is in every backup, and a restore brings it back read only for the same readers.
+- It is in every backup, and a restore brings it back read only for the same readers, with both its
+  marks (below).
 
 Only what is in git is kept. CI logs, packages, grants and queue state of the original are not
 copied. A repository that uses Git LFS is refused.
@@ -69,3 +70,16 @@ The archive is marked in two places: in `mf.db`, and in the file `mf-archived.js
 repository's directory. If the two differ, or only the file is there, nobody can write and only the
 owner can read. If a marker can't be read, mf refuses both reading and writing. In either case,
 restore an `mf.db` from a backup made after you registered the archive.
+
+Every backup holds both marks and `restore.sh` puts both back. If it can't, it stops with an error
+before any repository is in place.
+
+A backup made by an older mf has only the mark in `mf.db`: its tarball has no
+`repos/<name>.archived.json`. An older `restore.sh` leaves the file out too. If the restored repository
+has no `mf-archived.json`, it is read only as long as that `mf.db` is kept. Before you serve the
+restored root, write the file from it (without `sqlite3`, keep that `mf.db`):
+
+```sh
+sqlite3 <data root>/mf.db "select marker from archived_repos where repo = '<name>'" \
+  > <data root>/repos/<name>.git/mf-archived.json
+```
