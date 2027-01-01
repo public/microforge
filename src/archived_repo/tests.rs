@@ -160,6 +160,39 @@ fn every_write_is_refused_over_http_and_only_the_markers_readers_read() {
 }
 
 #[test]
+fn an_id_token_has_a_readers_name_only_as_its_registered_identity() {
+    use crate::oidc::testissuer::{TestKey, claims, serve};
+    let s = snap();
+    let root = &s.f.forge.root;
+    let (issuer, key) = (serve(), TestKey::ed("k1"));
+    issuer.keys.lock().unwrap().push(key.jwk());
+    std::fs::write(
+        &root.config,
+        format!("[[auth.oidc]]\nissuer = \"{}\"\naudience = \"mf\"\njwks_min_refresh_s = 0\n[[auth.oidc.rules]]\nmatch = {{ zone = \"wicket-dev\" }}\nuser = \"alex\"\nrepos = [\"*\"]\n", issuer.url),
+    )
+    .unwrap();
+    let sign_in = |agent: &str, sub: &str| {
+        let mut c = claims(&issuer.url, chrono::Utc::now().timestamp());
+        c["agent"] = agent.into();
+        c["sub"] = sub.into();
+        crate::oidc::authenticate(root, &key.sign(&c))
+    };
+    let sub = "spiffe://forge.example.com/a/reader";
+    s.register(&["agent:reader"]).unwrap();
+    let e = sign_in("reader", sub).unwrap_err();
+    assert!(e.status == 403 && e.why.contains("a reader of the archived repository old"), "{}", e.why);
+    let c = crate::store::open(&root.dir).unwrap();
+    assert_eq!(crate::store::identity(&c, "reader", crate::wake::WICKET).unwrap(), None, "a refused sign-in links nothing");
+    crate::store::identity_set(&c, "reader", crate::wake::WICKET, sub).unwrap();
+    let mut p = sign_in("reader", sub).unwrap().unwrap();
+    assert!(resolve(root, &mut p, NAME).unwrap());
+    assert!(sign_in("reader", "spiffe://forge.example.com/b/reader").is_err());
+    // Any other name signs in as before, and reads no archive.
+    let mut p = sign_in("other", "spiffe://forge.example.com/a/other").unwrap().unwrap();
+    assert!(resolve(root, &mut p, NAME).is_err());
+}
+
+#[test]
 fn background_work_leaves_an_archive_alone() {
     let s = snap();
     s.register(&[]).unwrap();

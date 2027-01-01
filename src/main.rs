@@ -44,6 +44,7 @@ mod lfs;
 mod issues;
 mod logstream;
 mod marks;
+mod reserved_names;
 mod watch;
 mod changes;
 mod git_reads;

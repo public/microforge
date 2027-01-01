@@ -475,16 +475,13 @@ pub fn authenticate(root: &Root, token: &str) -> Result<Option<Principal>, Refus
     {
         return Err(no(403, format!("an OIDC actor may not be named {a}: {why}")));
     }
-    // A reviewer's name is theirs too: the agent claim is chosen by whoever spawns the agent, so an
-    // ID token may take a configured reviewer's name only as the identity registered for it.
+    // Nor a name with a right of its own (a reviewer's, an archive reader's): the agent claim is
+    // chosen by whoever spawns the agent, so only the identity registered for such a name has it.
     if let Some((p, sub)) = &got
         && let Some(a) = p.agent.as_deref()
-        && let Some(repo) = crate::token_api::reviewer_in(root, a)
+        && let Some(why) = crate::reserved_names::refused(root, a, &crate::reserved_names::Caller::SignsIn(sub)).map_err(|e| no(503, format!("reading whose name {a} is: {e:#}")))?
     {
-        let registered = crate::store::open(&root.dir).ok().and_then(|c| crate::store::identity(&c, a, crate::wake::WICKET).ok().flatten());
-        if registered.as_deref() != Some(sub.as_str()) {
-            return Err(no(403, format!("an OIDC actor may not be named {a}: that is a reviewer of {repo}, and {sub} is not the identity registered for it (mf identity add)")));
-        }
+        return Err(no(403, why));
     }
     // One actor name, one issuer (mf-spl.7.3): agents' grants are held by name, so a second
     // issuer naming the same actor would take the first one's grants. The first issuer to name an

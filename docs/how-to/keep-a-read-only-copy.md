@@ -23,7 +23,9 @@ copied. A repository that uses Git LFS is refused.
 
 ## Register one
 
-You need a shell on the server's machine, as the user mf runs as.
+You need a shell on the server's machine, as the user mf runs as. If mf serve runs in a box of its own,
+run every command here that takes `--root <data root>` inside that box, or stop mf first: opening
+`mf.db` from outside the box can crash a running mf.
 
 1. Stop all writes to the original, so that its refs don't change while you copy it.
 2. Make a bare snapshot and the list of its refs:
@@ -56,9 +58,30 @@ A reader is a person (`person:<handle>`) or an agent (`agent:<name>`). An agent 
 in its token, so everyone who uses that token can read the archive. The token must also reach the
 repository: one limited to other repositories does not.
 
+Registering an agent as a reader reserves its name, as a reviewer's is. From then on only an owner's
+own token or the agent's own can make a token with that name, and an agent that signs in with an
+OIDC token ([credentials](../reference/credentials.md)) has the name only as the identity registered
+for it. What already has the name keeps it, so look before you register the archive:
+
+```sh
+mf token list                         # a token that already names the agent can read the archive
+mf identity list demo-reader          # the identity that may sign in as it: none, or the right one
+mf identity add demo-reader wicket spiffe://forge.example.com/a/demo-reader   # before its first OIDC sign-in
+```
+
+These ask the server, which is always safe. `mf token list` shows only your own person's tokens, so
+have each person with tokens look. Or list everyone's from a copy of `mf.db`. Make the copy where mf
+serve runs, or with mf stopped:
+
+```sh
+mkdir copy && mf db snapshot copy/mf.db --root <data root>
+mf token list --root copy             # delete the copy afterwards
+```
+
 ## Check your archives
 
-On the server's machine, or on a data root you have just restored:
+On the server's machine (in mf's box, or with mf stopped, as above), or on a data root you have just
+restored:
 
 ```sh
 mf repo check-archives --root <data root>

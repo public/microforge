@@ -104,7 +104,9 @@ than `max_lifetime_s`. The actor is the `agent` claim (a plain name, never `runn
 `sub`; it is audited as that, and the sub is recorded as its identity at the `wicket` provider on
 first use. It never replaces a link already there, and it is recorded only when the sub's last
 path segment is that name: the `agent` claim is the issuer's word, so a JWT cannot claim another
-actor's name for its sub. CI and review notices then reach it with no `mf identity add`.
+actor's name for its sub. CI and review notices then reach it with no `mf identity add`. A name with
+a right of its own (a repo's reviewer, an agent that reads an archived repository) is accepted only
+from the identity already registered for it, so register that first.
 
 ## Who is calling: `Wicket-Caller`
 

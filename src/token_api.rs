@@ -158,17 +158,10 @@ pub fn mint(root: &Root, caps: &config::serve::Limits, p: &Principal, own_token:
     {
         return Err(Error::Forbidden(format!("the agent name {a:?} is reserved ({why}): only an owner's own token may mint a token with it")));
     }
-    if let (Some(a), false) = (o.agent.as_deref(), may_use_reserved(p))
-        && let Some(repo) = reviewer_in(root, a)
+    if let Some(a) = o.agent.as_deref()
+        && let Some(why) = crate::reserved_names::refused(root, a, &crate::reserved_names::Caller::Mints(p))?
     {
-        return Err(Error::Forbidden(format!("the agent name {a:?} is reserved (a reviewer of {repo}): only an owner's own token may mint a token with it")));
-    }
-    // An agent that reads an archived repository (mf-lmtk): a token in its name would read it too,
-    // so only an owner or that agent itself mints one.
-    if let (Some(a), false) = (o.agent.as_deref(), may_use_reserved(p) || p.agent == o.agent)
-        && let Some(repo) = crate::archived_repo::read_by_agent(&crate::store::open(&root.dir)?, a)?
-    {
-        return Err(Error::Forbidden(format!("the agent name {a:?} is reserved (it reads the archived repository {repo}): only an owner's own token, or its own, may mint a token with it")));
+        return Err(Error::Forbidden(why));
     }
     // Caps (mf-gah.4): a leaked or looping agent token can't fill the store with tokens.
     let mine: Vec<_> = users.tokens.iter().filter(|t| t.user == p.user && !t.expired_at(now)).collect();
