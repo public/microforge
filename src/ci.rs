@@ -1575,7 +1575,8 @@ pub fn step_results(log_path: &Path, job: &PlannedJob) -> Vec<crate::base::StepR
 /// A job's prior failures (mf-zgot), written beside its script, and what its log says of them. A
 /// hint that can't be read or written is none: the job runs as it would without one.
 fn prior_failures_for(ctx: &JobCtx, job: &PlannedJob, boxdir: &Path) -> (crate::prior_failures::Hint, String) {
-    let hint = crate::prior_failures::for_job(&ctx.forge.root.dir, ctx.repo_name, ctx.git_ref, ctx.sha, ctx.queue_run, ctx.run, &job.id)
+    let auto_quarantine = crate::repoconf::RepoConfig::load_or_default(ctx.repo).auto_quarantine();
+    let hint = crate::prior_failures::for_job(&ctx.forge.root.dir, ctx.repo_name, ctx.git_ref, ctx.sha, ctx.queue_run, ctx.run, &job.id, auto_quarantine)
         .and_then(|h| crate::prior_failures::write(boxdir, &h).map(|said| (h, said)));
     match hint {
         Ok((h, said)) => (h, said.map(|s| format!("{s}\n")).unwrap_or_default()),
@@ -1688,6 +1689,12 @@ const QUARANTINE_MAX_FAILURES: usize = 5;
 /// together never quarantine more than one job would (mf-0ofa).
 fn main_failure_over_quarantine_ceiling(failed: usize, tests_run: Option<u64>, parts: usize) -> bool {
     failed > QUARANTINE_MAX_FAILURES / parts || tests_run.is_some_and(|n| n > 0 && (failed as u64).saturating_mul(100) > n.saturating_mul(2))
+}
+
+/// Whether a quarantine mark counts under `auto_quarantine` (mf-txke): when automatic quarantine
+/// is off, mf's own marks (source "main") are ignored; an owner's manual mark still counts.
+pub(crate) fn quarantine_counts(q: &crate::store::QuarantinedTest, auto_quarantine: bool) -> bool {
+    auto_quarantine || q.source != "main"
 }
 
 /// How many jobs share the suite this one runs a part of: N of its `MF_TEST_PART=K/N`, else 1.
@@ -3618,6 +3625,7 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -
     let mut said: Vec<String> = vec![];
     let mut converted_from_fail = false;
     let mut conversion_refused_short: Option<String> = None;
+    let auto_quarantine = crate::repoconf::RepoConfig::load_or_default(repo).auto_quarantine();
     match crate::store::open(&forge.root.dir) {
         Ok(c) => {
             let at = chrono::Utc::now().timestamp();
@@ -3632,51 +3640,87 @@ fn judge_job(e: &JobEnd, outcome: Result<Outcome>, bwrap_hint: Option<String>) -
                         main_passed.push(p.clone());
                     }
                 }
-                // A test that fails on main is quarantined automatically: it
-                // warns on main and on batches until it passes on main again.
-                // A mass failure is a broken main, not quarantine: leave it failed.
-                let parts = suite_parts(&pj.env);
-                let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run, parts);
-                if tests_can_quarantine && !over_ceiling {
-                    let mut all_added = true;
-                    for f in &failed {
-                        match crate::store::quarantine_add(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, "main", None, None, Some(run), Some(&pj.id), at) {
-                            Ok((_, new)) => {
-                                if new {
-                                    main_new.push((f.classname.clone(), f.test.clone()));
+                // A test that fails on main is quarantined automatically (unless the repo turns
+                // automatic quarantine off): it warns on main and on batches until it passes on
+                // main again. A mass failure is a broken main, not quarantine: leave it failed.
+                if tests_can_quarantine && !failed.is_empty() {
+                    if auto_quarantine {
+                        let parts = suite_parts(&pj.env);
+                        let over_ceiling = main_failure_over_quarantine_ceiling(failed.len(), tests_run, parts);
+                        if !over_ceiling {
+                            let mut all_added = true;
+                            for f in &failed {
+                                match crate::store::quarantine_add(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, "main", None, None, Some(run), Some(&pj.id), at) {
+                                    Ok((_, new)) => {
+                                        if new {
+                                            main_new.push((f.classname.clone(), f.test.clone()));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        all_added = false;
+                                        said.push(format!("microforge: quarantining {}: {e:#}", f.test));
+                                    }
+                                }
+                                quarantined_warnings.push(JobWarning { kind: "quarantined".into(), test: f.test.clone(), classname: f.classname.clone(), file: f.file.clone(), line: f.line, retries: 0, count: None });
+                                quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                                main_failed.push(f.clone());
+                            }
+                            if status == "fail" && all_added {
+                                if let Some(why) = &tests_short {
+                                    conversion_refused_short = Some(why.clone());
+                                    said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                                } else {
+                                    status = "pass";
+                                    converted_from_fail = true;
                                 }
                             }
-                            Err(e) => {
-                                all_added = false;
-                                said.push(format!("microforge: quarantining {}: {e:#}", f.test));
+                        } else {
+                            said.push(format!(
+                                "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than {} or 2% of {} tests run); leaving main failed",
+                                failed.len(),
+                                QUARANTINE_MAX_FAILURES / parts,
+                                tests_run.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
+                            ));
+                        }
+                    } else {
+                        // Automatic quarantine off (mf-txke): only tests an owner marked still
+                        // warn and pass; an unmarked failure leaves main failed.
+                        let mut all_marked = true;
+                        for f in &failed {
+                            match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
+                                Ok(Some(q)) if quarantine_counts(&q, auto_quarantine) => {
+                                    let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
+                                    quarantined_warnings.push(JobWarning {
+                                        kind: "quarantined".into(),
+                                        test: f.test.clone(),
+                                        classname: f.classname.clone(),
+                                        file: f.file.clone().or(q.file),
+                                        line: f.line.or(q.line),
+                                        retries: 0,
+                                        count: Some(q.count),
+                                    });
+                                    quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
+                                    main_failed.push(f.clone());
+                                }
+                                _ => all_marked = false,
                             }
                         }
-                        quarantined_warnings.push(JobWarning { kind: "quarantined".into(), test: f.test.clone(), classname: f.classname.clone(), file: f.file.clone(), line: f.line, retries: 0, count: None });
-                        quarantined_titles.insert(format!("test {} failed", test_label(f.classname.as_deref(), &f.test)));
-                        main_failed.push(f.clone());
-                    }
-                    if status == "fail" && !failed.is_empty() && all_added {
-                        if let Some(why) = &tests_short {
-                            conversion_refused_short = Some(why.clone());
-                            said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
-                        } else {
-                            status = "pass";
-                            converted_from_fail = true;
+                        if status == "fail" && all_marked {
+                            if let Some(why) = &tests_short {
+                                conversion_refused_short = Some(why.clone());
+                                said.push(format!("microforge: not converting quarantined failures to a pass: {why}"));
+                            } else {
+                                status = "pass";
+                                converted_from_fail = true;
+                            }
                         }
                     }
-                } else if tests_can_quarantine && over_ceiling && !failed.is_empty() {
-                    said.push(format!(
-                        "microforge: refusing to quarantine {} failing test(s) on main: over the quarantine ceiling (more than {} or 2% of {} tests run); leaving main failed",
-                        failed.len(),
-                        QUARANTINE_MAX_FAILURES / parts,
-                        tests_run.map(|n| n.to_string()).unwrap_or_else(|| "unknown".into())
-                    ));
                 }
             } else if tests_can_quarantine && status == "fail" && !failed.is_empty() {
                 let mut all = true;
                 for f in &failed {
                     match crate::store::quarantine_get(&c, &job.repo, f.classname.as_deref(), &f.test) {
-                        Ok(Some(q)) => {
+                        Ok(Some(q)) if quarantine_counts(&q, auto_quarantine) => {
                             let q = crate::store::quarantine_failed(&c, &job.repo, f.classname.as_deref(), &f.test, f.file.as_deref(), f.line, run, &pj.id, at).ok().flatten().unwrap_or(q);
                             quarantined_warnings.push(JobWarning {
                                 kind: "quarantined".into(),
@@ -13559,6 +13603,122 @@ test -z "$(git ls-remote origin)"
         let fixed_note = f.forge.ci_note(&f.bare, &fixed).unwrap().unwrap();
         assert_eq!(fixed_note.status, "pass", "{fixed_note:?}");
         assert!(crate::store::quarantine_get(&c, "r", None, "tests::slow").unwrap().is_none(), "a pass on main lifts quarantine");
+    }
+
+    #[test]
+    fn auto_quarantine_off_leaves_main_failed_ignoring_old_automatic_marks_and_keeps_reports() {
+        // mf-txke: with .mf/config.toml on main setting auto_quarantine = false, a test failing on
+        // main is not set aside, automatic marks already made don't excuse failures on branches or
+        // queue batches, and annotations, timings, flaky warnings and prior failures are still kept.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "auto_quarantine = false\n");
+        let main_cases = r#"<testcase name="tests::slow" classname="pkg" file="src/lib.rs" line="8"><failure>boom</failure></testcase><testcase name="tests::flaky" classname="pkg"><flakyFailure message="panicked">first try</flakyFailure></testcase>"#;
+        let main_workflow = format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # main-fail\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{main_cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &main_workflow);
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &main_sha).unwrap().unwrap();
+        assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("fail", "fail"), "main stays failed with auto quarantine off: {note:?}");
+        assert!(note.jobs[0].warnings.iter().any(|w| w.kind == "flaky"), "flaky warnings are kept: {:?}", note.jobs[0].warnings);
+        assert!(!note.jobs[0].warnings.iter().any(|w| w.kind == "quarantined"), "no automatic quarantine warning: {:?}", note.jobs[0].warnings);
+        assert!(note.jobs[0].duration_s.is_some(), "job timing is still kept: {:?}", note.jobs[0]);
+        let ann: serde_json::Value = serde_json::from_str(&crate::git::note_show(&f.bare, ANNOTATION_NOTES, &main_sha).unwrap().unwrap()).unwrap();
+        assert!(ann.to_string().contains("test pkg::tests::slow failed"), "failure annotations are kept: {ann}");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        assert_eq!(crate::store::flaky_tests_list(&c, "r").unwrap().len(), 1, "flaky tests are still counted");
+        assert!(crate::store::quarantine_list(&c, "r").unwrap().is_empty(), "no automatic mark was added");
+        // Older automatic marks are ignored on a branch and in a queue batch.
+        crate::store::quarantine_add(&c, "r", Some("pkg"), "tests::slow", Some("src/lib.rs"), Some(8), "main", None, None, Some(1), Some("ci/test"), 10).unwrap();
+        let fail_cases = r#"<testcase name="tests::slow" classname="pkg" file="src/lib.rs" line="8"><failure>boom</failure></testcase>"#;
+        let fail = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{fail_cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let run = |branch: &str, by: &str, tag: &str| {
+            let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &fail(tag));
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+            run_commit(&f.forge, &job, None).unwrap();
+            let note = f.forge.ci_note(&f.bare, &sha).unwrap().unwrap();
+            assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("fail", "fail"), "an old automatic mark doesn't excuse {tag}: {note:?}");
+            assert!(note.jobs[0].warnings.is_empty(), "no quarantined warning with auto quarantine off: {:?}", note.jobs[0].warnings);
+            let ann: serde_json::Value = serde_json::from_str(&crate::git::note_show(&f.bare, ANNOTATION_NOTES, &sha).unwrap().unwrap()).unwrap();
+            assert!(ann.to_string().contains("test pkg::tests::slow failed"), "annotations are kept: {ann}");
+        };
+        run("agent/mf-txke-branch", "alex", "branch");
+        run("agent/mf-txke-batch", "mf-queue", "batch");
+        let q = crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().unwrap();
+        assert_eq!((q.source.as_str(), q.count, q.last_run), ("main", 1, Some(1)), "the ignored old mark was not updated: {q:?}");
+        // The branch failure was still recorded for MF_PRIOR_FAILURES.
+        let stored: String = c.query_row("SELECT tests FROM job_failures WHERE repo = 'r' AND key = 'refs/heads/agent/mf-txke-branch' AND job = 'ci/test'", [], |r| r.get(0)).unwrap();
+        assert!(stored.contains("tests::slow"), "prior failures are kept with auto quarantine off: {stored}");
+    }
+
+    #[test]
+    fn auto_quarantine_off_still_counts_owner_marks_on_main_branches_and_batches() {
+        // mf-txke: automatic quarantine off doesn't turn off an owner's manual `mf ci quarantine`
+        // mark: failing that test still warns and passes on main, a branch and a queue batch.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "auto_quarantine = false\n");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        crate::store::quarantine_add(&c, "r", Some("pkg"), "tests::manual", Some("src/lib.rs"), Some(8), "owner", Some("known flaky"), Some("alex"), None, None, 10).unwrap();
+        let cases = r#"<testcase name="tests::manual" classname="pkg" file="src/lib.rs" line="8"><failure>boom</failure></testcase>"#;
+        let workflow = |tag: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{cases}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n"
+        );
+        let check = |sha: &str, n: u64, what: &str| {
+            let note = f.forge.ci_note(&f.bare, sha).unwrap().unwrap();
+            assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("pass", "pass"), "{what}: {note:?}");
+            let w = &note.jobs[0].warnings;
+            assert_eq!((w.len(), w[0].kind.as_str(), w[0].test.as_str(), w[0].count), (1, "quarantined", "tests::manual", Some(n)), "{what}: {note:?}");
+        };
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &workflow("main"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        check(&main_sha, 1, "main");
+        for (branch, by, n, what) in [("agent/mf-txke-owner-branch", "alex", 2, "branch"), ("agent/mf-txke-owner-batch", "mf-queue", 3, "queue batch")] {
+            let sha = f.commit_file(branch, Some("main"), ".mf/workflows/ci.yml", &workflow(what));
+            let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: by.into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+            run_commit(&f.forge, &job, None).unwrap();
+            check(&sha, n, what);
+        }
+        let q = crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::manual").unwrap().unwrap();
+        assert_eq!((q.source.as_str(), q.count), ("owner", 3), "the owner's mark counts and its failures are counted: {q:?}");
+    }
+
+    #[test]
+    fn auto_quarantine_true_explicitly_still_quarantines_main_and_branches() {
+        // mf-txke: setting auto_quarantine = true on main behaves as the default does.
+        let f = crate::testfx::fx();
+        ci_config(&f, None);
+        f.commit_file("main", Some("main"), crate::repoconf::PATH, "auto_quarantine = true\n");
+        let cases = |test: &str| format!(r#"<testcase name="{test}" classname="pkg" file="src/lib.rs" line="8"><failure>boom</failure></testcase>"#);
+        let workflow = |tag: &str, test: &str| format!(
+            "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n          # {tag}\n          mkdir -p \"$MF_OUT\"\n          printf '%s\\n' '<testsuite tests=\"100\">{}</testsuite>' > \"$MF_OUT/junit.xml\"\n          exit 1\n",
+            cases(test)
+        );
+        let main_sha = f.commit_file("main", Some("main"), ".mf/workflows/ci.yml", &workflow("main", "tests::slow"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/main".into(), sha: main_sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let note = f.forge.ci_note(&f.bare, &main_sha).unwrap().unwrap();
+        assert_eq!((note.status.as_str(), note.jobs[0].status.as_str()), ("pass", "pass"), "{note:?}");
+        assert_eq!(note.jobs[0].warnings[0].kind, "quarantined");
+        let c = crate::store::open(&f.forge.root.dir).unwrap();
+        let q = crate::store::quarantine_get(&c, "r", Some("pkg"), "tests::slow").unwrap().unwrap();
+        assert_eq!(q.source, "main", "a main failure is quarantined automatically when true: {q:?}");
+        let branch = f.commit_file("agent/mf-txke-true-branch", Some("main"), ".mf/workflows/ci.yml", &workflow("branch", "tests::slow"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-txke-true-branch".into(), sha: branch.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let b = f.forge.ci_note(&f.bare, &branch).unwrap().unwrap();
+        assert_eq!((b.status.as_str(), b.jobs[0].status.as_str(), b.jobs[0].warnings[0].kind.as_str()), ("pass", "pass", "quarantined"), "{b:?}");
+        let new_branch = f.commit_file("agent/mf-txke-true-new", Some("main"), ".mf/workflows/ci.yml", &workflow("new", "tests::new"));
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: "refs/heads/agent/mf-txke-true-new".into(), sha: new_branch.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        run_commit(&f.forge, &job, None).unwrap();
+        let b = f.forge.ci_note(&f.bare, &new_branch).unwrap().unwrap();
+        assert_eq!((b.status.as_str(), b.jobs[0].status.as_str()), ("fail", "fail"), "a new failure still fails a branch: {b:?}");
+        assert!(b.jobs[0].warnings.is_empty(), "{:?}", b.jobs[0].warnings);
     }
 
     #[test]

@@ -22,6 +22,9 @@
 //! # What titles the merge queue's squashed commit (mf-9r2u): "last" (the default, its last commit's
 //! # subject) or "first" (the first commit the branch really brings).
 //! # squash_title = "first"
+//! # Whether a test failing on main is quarantined automatically (default true). False turns
+//! # automatic quarantine off and ignores automatic marks already made; owner marks still count.
+//! # auto_quarantine = false
 //! ```
 
 use crate::git;
@@ -97,12 +100,17 @@ pub struct RepoConfig {
     /// `"last"` (the default). An unknown value is read as `"last"` and named by the CI check.
     #[serde(default)]
     pub squash_title: Option<String>,
+    /// Whether a test failing on main is quarantined automatically (default true, mf-txke). False
+    /// turns automatic quarantine off and ignores automatic marks already made; owner marks still
+    /// count. An unknown value is read as true and named by the CI check.
+    #[serde(default)]
+    pub auto_quarantine: Option<bool>,
 }
 
 /// The keys `RepoConfig` knows: another key is ignored at load (an older or newer mf's file), and
 /// refused by the CI check.
-const KNOWN_KEYS: [&str; 15] = [
-    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "auto_reviewer_count", "auto_reviewer_page_globs", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author", "squash_title",
+const KNOWN_KEYS: [&str; 16] = [
+    "ignore_branches", "file_main_failures", "main_watchers", "reviewers", "auto_reviewer_count", "auto_reviewer_page_globs", "issue_url", "red_main_author_actions", "red_main_watcher_actions", "batch_linger_s", "claim_wait_s", "infra_retry_s", "merge_queue", "commit_author", "squash_title", "auto_quarantine",
 ];
 
 /// Which commit's subject titles a squashed merge-queue commit (mf-9r2u).
@@ -170,10 +178,21 @@ impl RepoConfig {
             }
             _ => None,
         };
+        let bad_auto_quarantine = match t.get("auto_quarantine") {
+            Some(v) if !v.is_bool() => {
+                let said = v.to_string();
+                t.remove("auto_quarantine");
+                Some(said)
+            }
+            _ => None,
+        };
         let c: RepoConfig = toml::Value::Table(t).try_into().with_context(|| format!("{PATH} on main"))?;
         let mut notes: Vec<String> = unknown.iter().map(|k| format!("ignoring the unknown key {k:?}")).collect();
         if let Some(v) = bad_title {
             notes.push(format!("squash_title {v} must be \"first\" or \"last\": using \"last\""));
+        }
+        if let Some(v) = bad_auto_quarantine {
+            notes.push(format!("auto_quarantine {v} must be true or false: using true"));
         }
         if let Some(v) = &c.commit_author
             && crate::credit::parse_identity(v).is_none()
@@ -200,6 +219,11 @@ impl RepoConfig {
             Some("first") => SquashTitle::First,
             _ => SquashTitle::Last,
         }
+    }
+
+    /// Whether automatic quarantine is on (the default): a test failing on main gets a mark.
+    pub fn auto_quarantine(&self) -> bool {
+        self.auto_quarantine.unwrap_or(true)
     }
 
     /// `load`, but a broken config logs once per distinct error and falls back to the defaults
@@ -529,6 +553,31 @@ mod tests {
         assert_eq!(p.len(), 3, "{p:?}");
         assert!(p.iter().all(|x| x.contains("remember") || x.contains("min_batch") || x.contains("max_batch")), "{p:?}");
         assert!(RepoConfig::check("[merge_queue]\nremember = 9007199254740992\n").is_err());
+    }
+
+    #[test]
+    fn auto_quarantine_defaults_on_and_an_unknown_value_falls_back_to_on() {
+        assert!(RepoConfig::default().auto_quarantine());
+        let (c, notes) = RepoConfig::parse_lenient("").unwrap();
+        assert!(c.auto_quarantine() && notes.is_empty(), "{notes:?}");
+        let (c, notes) = RepoConfig::parse_lenient("auto_quarantine = true\n").unwrap();
+        assert!(c.auto_quarantine() && notes.is_empty(), "{notes:?}");
+        let (c, notes) = RepoConfig::parse_lenient("auto_quarantine = false\n").unwrap();
+        assert!(!c.auto_quarantine() && notes.is_empty(), "{notes:?}");
+        assert!(RepoConfig::check("auto_quarantine = false\n").is_ok());
+        for bad in ["auto_quarantine = \"sometimes\"\n", "auto_quarantine = 1\n"] {
+            let s = format!("reviewers = [\"rev\"]\n{bad}");
+            let (c, notes) = RepoConfig::parse_lenient(&s).unwrap();
+            assert!(c.auto_quarantine(), "an unknown value reads as the default (on)");
+            assert_eq!(c.reviewers, ["rev"], "the rest of the config still counts");
+            assert_eq!(notes.len(), 1, "one note, so one log line: {notes:?}");
+            assert!(notes[0].contains("auto_quarantine") && notes[0].contains("true"), "{notes:?}");
+            assert!(RepoConfig::check(&s).is_err(), "the strict check refuses it");
+            assert!(RepoConfig::parse(&s).is_err(), "strict parse refuses it");
+        }
+        let f = crate::testfx::fx();
+        f.commit_file("main", Some("main"), PATH, "auto_quarantine = false\n");
+        assert!(!RepoConfig::load_or_default(&f.bare).auto_quarantine());
     }
 
     #[test]

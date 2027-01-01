@@ -528,7 +528,7 @@ fn an_import_is_no_usual_job_time() {
 #[test]
 fn an_import_is_no_prior_failure() {
     unchanged_by_an_import(&|f, sha| {
-        let h = crate::prior_failures::for_job(&f.forge.root.dir, "r", "refs/heads/agent/x", sha, false, 1000, "ci/test").unwrap();
+        let h = crate::prior_failures::for_job(&f.forge.root.dir, "r", "refs/heads/agent/x", sha, false, 1000, "ci/test", true).unwrap();
         let rows: i64 = db(f).query_row("SELECT COUNT(*) FROM job_failures", [], |r| r.get(0)).unwrap();
         format!("{rows} {} {:?}", h.tests.len(), h.from_run)
     });

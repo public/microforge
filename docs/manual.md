@@ -214,8 +214,10 @@ only the notes.
   `squash_title = "first"` or `"last"` (default) chooses which commit's subject titles a squashed
   commit: the first commit the branch brings, or its last. The rest of the message is unchanged.
   Commits that the branch it is stacked on already carries don't title it.
-  Any other value counts as `"last"`, is logged once, and fails CI's config check. An older mf
-  that doesn't know `squash_title` ignores the key, and its config check refuses it. A key this mf
+  Any other value counts as `"last"`, is logged once, and fails CI's config check.
+  `auto_quarantine = false` (default `true`) turns automatic quarantine off; see "Test warnings and
+  quarantine" below. An older mf that doesn't know `squash_title` ignores the key, and its config
+  check refuses it. A key this mf
   doesn't know in `.mf/config.toml` is ignored (logged once) when read, and refused by CI's config
   check. The approval page also shows the commit author, who
   pushed the branch and its co-authors. The queue also leaves out a branch whose
@@ -462,7 +464,12 @@ only the notes.
   test's count and last failure. A pass on `main` lifts the quarantine. An owner may mark or lift
   one with `mf ci quarantine <test> [--classname <crate>] [-m why]` / `mf ci unquarantine <test>
   [--classname <crate>]`. `mf ci tests` lists the repo's quarantined and flaky tests with
-  since-when, where they last failed and their issue.
+  since-when, where they last failed and their issue. Setting `auto_quarantine = false` in
+  `.mf/config.toml` on `main` turns automatic quarantine off: tests failing on `main` stay failed
+  (no automatic marks are added) and automatic marks made earlier are ignored on `main`, branches
+  and merge-queue batches. Owner marks still count. Annotations, timings, flaky warnings and prior
+  failures are kept either way. An unknown value is refused by CI's config check and read as the
+  default (`true`) with one log line.
 - **Prior failures: `MF_PRIOR_FAILURES` and `MF_BISECT` (mf-zgot).** A job may be told which
   of its tests failed before, so a retest reports them early. `MF_PRIOR_FAILURES` is a path in
   the job's box to a JSON Lines file, one object per failed test from the job's JUnit report

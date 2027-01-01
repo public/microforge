@@ -92,8 +92,10 @@ pub fn record_end(root: &Path, repo: &str, git_ref: &str, sha: &str, queue_run: 
     Ok(())
 }
 
-/// The hint for job `job` of run `run` of `sha` on `git_ref`.
-pub fn for_job(root: &Path, repo: &str, git_ref: &str, sha: &str, queue_run: bool, run: u64, job: &str) -> Result<Hint> {
+/// The hint for job `job` of run `run` of `sha` on `git_ref`. `auto_quarantine` is the repo's
+/// setting (mf-txke): when off, only owner quarantine marks keep a test out of the hint.
+#[allow(clippy::too_many_arguments)]
+pub fn for_job(root: &Path, repo: &str, git_ref: &str, sha: &str, queue_run: bool, run: u64, job: &str, auto_quarantine: bool) -> Result<Hint> {
     if git_ref == crate::base::MAIN {
         return Ok(Hint::default());
     }
@@ -121,7 +123,11 @@ pub fn for_job(root: &Path, repo: &str, git_ref: &str, sha: &str, queue_run: boo
         // report short, and quarantine's pass conversion would refuse it.
         let mut kept = vec![];
         for t in from_jsonl(&tests) {
-            if crate::store::quarantine_get(&c, repo, t.classname.as_deref(), &t.test)?.is_none() {
+            let quarantined = match crate::store::quarantine_get(&c, repo, t.classname.as_deref(), &t.test)? {
+                Some(q) => crate::ci::quarantine_counts(&q, auto_quarantine),
+                None => false,
+            };
+            if !quarantined {
                 kept.push(t);
             }
         }
@@ -213,18 +219,18 @@ mod tests {
         let f = crate::testfx::fx();
         let root = f.forge.root.dir.clone();
         let b = "refs/heads/agent/x";
-        assert_eq!(for_job(&root, "r", b, "s1", false, 1, "ci/test").unwrap(), Hint::default(), "a first run gets nothing");
+        assert_eq!(for_job(&root, "r", b, "s1", false, 1, "ci/test", true).unwrap(), Hint::default(), "a first run gets nothing");
         record_end(&root, "r", b, "s1", false, 1, "ci/test", "fail", &[t("a", None)]).unwrap();
-        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test").unwrap();
+        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test", true).unwrap();
         assert_eq!((h.bisect, h.tests.len(), h.from_run), (false, 1, Some(1)));
-        assert!(for_job(&root, "r", b, "s2", false, 2, "ci/other").unwrap().tests.is_empty(), "only the same job's");
-        assert!(for_job(&root, "r", "refs/heads/agent/y", "s2", false, 2, "ci/test").unwrap().tests.is_empty(), "only the same branch's");
-        assert!(for_job(&root, "r", b, "s1", false, 1, "ci/test").unwrap().tests.is_empty(), "never its own run's");
-        assert!(for_job(&root, "r", b, "s2", true, 2, "ci/test").unwrap().tests.is_empty(), "a queue candidate of the branch is no branch run");
+        assert!(for_job(&root, "r", b, "s2", false, 2, "ci/other", true).unwrap().tests.is_empty(), "only the same job's");
+        assert!(for_job(&root, "r", "refs/heads/agent/y", "s2", false, 2, "ci/test", true).unwrap().tests.is_empty(), "only the same branch's");
+        assert!(for_job(&root, "r", b, "s1", false, 1, "ci/test", true).unwrap().tests.is_empty(), "never its own run's");
+        assert!(for_job(&root, "r", b, "s2", true, 2, "ci/test", true).unwrap().tests.is_empty(), "a queue candidate of the branch is no branch run");
         record_end(&root, "r", b, "s2", false, 2, "ci/test", "pass", &[]).unwrap();
-        assert!(for_job(&root, "r", b, "s3", false, 3, "ci/test").unwrap().tests.is_empty(), "a pass clears it");
+        assert!(for_job(&root, "r", b, "s3", false, 3, "ci/test", true).unwrap().tests.is_empty(), "a pass clears it");
         record_end(&root, "r", crate::base::MAIN, "m", false, 4, "ci/test", "fail", &[t("a", None)]).unwrap();
-        assert_eq!(for_job(&root, "r", crate::base::MAIN, "m2", false, 5, "ci/test").unwrap(), Hint::default(), "never on main");
+        assert_eq!(for_job(&root, "r", crate::base::MAIN, "m2", false, 5, "ci/test", true).unwrap(), Hint::default(), "never on main");
     }
 
     #[test]
@@ -235,18 +241,25 @@ mod tests {
         record_end(&root, "r", b, "s1", false, 1, "ci/test", "fail", &[t("a", Some("pkg")), t("b", Some("pkg"))]).unwrap();
         let c = crate::store::open(&root).unwrap();
         crate::store::quarantine_add(&c, "r", Some("pkg"), "a", None, None, "main", None, None, Some(9), Some("ci/test"), 1).unwrap();
-        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test").unwrap();
+        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test", true).unwrap();
         assert_eq!(h.tests.iter().map(|t| t.test.as_str()).collect::<Vec<_>>(), vec!["b"], "a is quarantined now: {h:?}");
         crate::store::quarantine_add(&c, "r", Some("pkg"), "b", None, None, "main", None, None, Some(9), Some("ci/test"), 1).unwrap();
-        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test").unwrap();
+        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test", true).unwrap();
         assert_eq!((h.tests.len(), h.from_run), (0, None), "nothing left to name: {h:?}");
+        // Automatic quarantine off (mf-txke): mf's own marks don't hide prior failures; an
+        // owner's manual mark still does.
+        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test", false).unwrap();
+        assert_eq!(h.tests.iter().map(|t| t.test.as_str()).collect::<Vec<_>>(), vec!["a", "b"], "automatic marks ignored with auto quarantine off: {h:?}");
+        crate::store::quarantine_add(&c, "r", Some("pkg"), "a", None, None, "owner", Some("known"), Some("alex"), None, None, 10).unwrap();
+        let h = for_job(&root, "r", b, "s2", false, 2, "ci/test", false).unwrap();
+        assert_eq!(h.tests.iter().map(|t| t.test.as_str()).collect::<Vec<_>>(), vec!["b"], "an owner mark still counts: {h:?}");
         // A failure older than KEEP_S names nothing, pruned or not.
         record_end(&root, "r", "refs/heads/agent/old", "s1", false, 1, "ci/test", "fail", &[t("c", None)]).unwrap();
         c.execute("UPDATE job_failures SET at = at - ?1 WHERE key = 'refs/heads/agent/old'", [KEEP_S + 10]).unwrap();
-        assert!(for_job(&root, "r", "refs/heads/agent/old", "s2", false, 2, "ci/test").unwrap().tests.is_empty());
+        assert!(for_job(&root, "r", "refs/heads/agent/old", "s2", false, 2, "ci/test", true).unwrap().tests.is_empty());
         record_bisect(&root, "r", "cand", "batch").unwrap();
         c.execute("UPDATE bisect_retests SET at = at - ?1", [KEEP_S + 10]).unwrap();
-        assert!(!for_job(&root, "r", "refs/heads/agent/old", "cand", true, 3, "ci/test").unwrap().bisect, "an old retest record is none");
+        assert!(!for_job(&root, "r", "refs/heads/agent/old", "cand", true, 3, "ci/test", true).unwrap().bisect, "an old retest record is none");
     }
 
     /// A job that says what it was given, and fails `pkg::tests::bad` (with a JUnit report) when
