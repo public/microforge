@@ -8848,6 +8848,64 @@ exit 55
     }
 
     #[test]
+    fn an_adopted_box_whose_exit_never_reached_mf_gets_wickets_verdict_or_runs_again() {
+        // mf-ykh7: the box is adopted while it runs, and ends with its exit post lost (the old mf
+        // answered it and died, or no mf answered). wicket's run_finished is then all mf has.
+        use ci_spawn::RestartEnd;
+        // (what the box exits with, what wicket says, whether its files arrived, verdict, again?)
+        for (code, end, files, want, again) in [
+            (0, RestartEnd::Succeeded, true, "exit 0", false),
+            (7, RestartEnd::Failed(7), true, "exit 7", false),
+            (0, RestartEnd::Killed, true, "exit 0", true),
+            (0, RestartEnd::Succeeded, false, "exit 0", true),
+        ] {
+            let case = format!("{end:?}, files {files}");
+            let f = crate::testfx::fx();
+            let feed = ci_spawn::Feed::shared(0).unwrap();
+            feed.offer_to_children("http://test/mcp").ok();
+            let children = tempfile::tempdir().unwrap();
+            let (gw, _run, _done) = crate::ci_spawn::restart_gateway_ending(feed, children.path().to_path_buf(), end);
+            std::fs::write(
+                &f.forge.root.config,
+                format!(
+                    "[ci]\nsandbox = \"spawn\"\njobs = 1\ntimeout_s = 60\nmemory = \"1g\"\ncpus = 1\n[ci.env]\nPATH = \"/usr/local/bin:/usr/bin:/bin\"\nHOME = \"/tmp\"\n[ci.spawn]\ngateway = \"{gw}\"\nfeed_port = {}\nstart_timeout_s = 60\n",
+                    feed.port
+                ),
+            )
+            .unwrap();
+            let sha = f.commit_file("agent/mf-ykh7", Some("main"), ".mf/workflows/ci.yml", "jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: 'true'\n");
+            let go = children.path().join("go");
+            let script = format!("echo started > \"$MF_BOX/started\"\nwhile [ ! -e {go} ]; do sleep 0.05; done\nexit {code}\n", go = go.display());
+            std::fs::write(children.path().join(".lose-exit"), "").unwrap();
+            let (holder, old) = old_box(&f, feed, &gw, &sha, 42, children.path(), &script);
+            assert!(old.join().is_err(), "the old worker stopped after spawning its box");
+            let mut record = wait_for_record(&f.forge.root.dir, &sha);
+            update_old_box(&f.forge.root.dir, &mut record, "old:gone", None);
+            wait_for("the old box to fetch its payload and run", || children.path().join("started").exists().then_some(()));
+            if !files {
+                // A result its record names and that never arrived.
+                let c = crate::store::open(&f.forge.root.dir).unwrap();
+                c.execute("UPDATE spawn_boxes SET result = ?1 WHERE secret = ?2", rusqlite::params![children.path().join("never.tar").display().to_string(), record.secret]).unwrap();
+            }
+            feed.drop_slot(&record.secret);
+            let forge = Arc::new(Forge::new(f.forge.root.clone()));
+            recover(&forge, chrono::Utc::now());
+            std::fs::write(&go, "").unwrap();
+            let note = wait_for("the adopted job's verdict", || {
+                let n = f.forge.ci_note(&f.bare, &sha).ok().flatten()?;
+                (n.status != "running" && n.status != "queued").then_some(n)
+            });
+            let log = std::fs::read_to_string(log_file(&f.forge.root.logs_dir().join("r"), note.run, Some("ci/test"))).unwrap();
+            let status = if want == "exit 0" { "pass" } else { "fail" };
+            assert_eq!((note.run, note.status.as_str(), note.jobs[0].summary.as_deref()), (42, status, Some(want)), "{case}: {log}");
+            assert_eq!(log.matches("microforge: retried").count(), usize::from(again), "{case}: {log}");
+            let c = crate::store::open(&f.forge.root.dir).unwrap();
+            assert!(crate::store::spawn_boxes(&c).unwrap().is_empty(), "{case}: the box's record goes");
+            drop(holder);
+        }
+    }
+
+    #[test]
     fn a_restart_in_the_middle_of_a_job_adopts_its_one_box_and_keeps_its_output() {
         // mf-hg1.1 case A: a deploy restarts mf in the middle of a job whose box is still running.
         // The new mf adopts that box, keeps run 42 and starts no second box; output from before and

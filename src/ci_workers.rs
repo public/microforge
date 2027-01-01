@@ -502,7 +502,7 @@ fn unwanted_why(forge: &Forge, repo_name: &str, note: &crate::base::CiNote, queu
 
 /// Whether the files a job's box uploaded are all on disk now: an upload is renamed into place
 /// only after the whole body was written, so a `.part` or a missing file is one mf didn't keep.
-fn deliverables_kept(b: &crate::store::SpawnBox) -> bool {
+pub(crate) fn deliverables_kept(b: &crate::store::SpawnBox) -> bool {
     let result = b.result.as_deref().is_none_or(|p| std::path::Path::new(p).is_file());
     let out = b.out.as_deref().is_none_or(|p| {
         let p = std::path::Path::new(p);

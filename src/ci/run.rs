@@ -493,7 +493,7 @@ impl Run {
         matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() && new
     }
 
-    /// Job `i`'s retry after its adopted box reached its time limit, if that is what runs now.
+    /// Job `i`'s retry after its adopted box's end, if that is what runs now.
     fn retry_of(&self, i: usize) -> Option<ci_spawn::LimitRetry> {
         self.again.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&i).cloned()
     }
@@ -976,6 +976,11 @@ impl Run {
         let ctx = JobCtx { forge, repo_name: &job.repo, run, attempt, may_publish: self.may_publish, hold_publish: hold_publish(&self.plan, pj), repo: &self.repo, sha: &job.sha, git_ref: &job.git_ref, candidate: job.candidate.as_deref(), main: self.main.as_deref(), work: &self.work_dir, scheduled: !job.scheduled.is_empty(), mark: "", queue_run: self.queue_run, retry: None };
         let publish = pj.publish.as_ref().filter(|_| self.may_publish);
         let (sent, out) = (b.result.as_ref().map(std::path::PathBuf::from), b.out.as_ref().map(std::path::PathBuf::from));
+        let mut end = end;
+        let lost = match &mut end {
+            Ok(end) if b.job_box => ci_spawn::adopted_verdict(&forge.root.dir, log, b, end),
+            _ => None,
+        };
         if let (Ok(end), Some(first)) = (&end, b.retry_of.as_deref().filter(|n| !n.is_empty())) {
             ci_spawn::limit_retry_ran(&forge.root.dir, log, Some(first), end);
         }
@@ -992,8 +997,22 @@ impl Run {
                 ci_spawn::append_line(log, ci_spawn::NOT_RETRIED_TAKEN);
             } else {
                 drop(slot);
-                return self.run_again(i, log, timeout, b, end.node.clone());
+                ci_spawn::append_line(log, &ci_spawn::limit_retry_line(end.node.as_deref(), timeout));
+                return self.run_again(i, log, b, ci_spawn::LimitRetry { node: end.node.clone(), infra: None });
             }
+        }
+        // Its end proved no verdict (mf-ykh7): the job's one retry, if it hasn't had it.
+        if let Some(why) = lost
+            && let Ok(ended) = &end
+            && !self.box_stop(i).load(SeqCst)
+        {
+            let node = ended.node.clone();
+            if b.retry_of.is_none() && matches!(self.settings.sandbox, Sandbox::Spawn(_)) && self.settings.profiles[&pj.runs_on].runner.is_none() {
+                drop(slot);
+                ci_spawn::append_line(log, &format!("microforge: retried: {why}\n"));
+                return self.run_again(i, log, b, ci_spawn::LimitRetry { node, infra: Some(why) });
+            }
+            end = Err(ci_spawn::infra_after_retry(&why, node));
         }
         let outcome = end.and_then(|end| spawn_box_result(&ctx, pj, log, timeout, publish, sent.as_deref(), out.as_deref(), end));
         // Its working directory was the old server's tempdir; its files are read now, so it can go
@@ -1012,14 +1031,13 @@ impl Run {
         self.job_ended(i, verdict, jt, box_started);
     }
 
-    /// Job `i`'s one retry after its adopted box reached its time limit on `node` (mf-9sp4): it
-    /// waits in the line as a new job does, for a box of its own.
-    fn run_again(self: &Arc<Run>, i: usize, log: &std::path::Path, timeout: Duration, b: &crate::store::SpawnBox, node: Option<String>) {
-        ci_spawn::append_line(log, &ci_spawn::limit_retry_line(node.as_deref(), timeout));
+    /// Job `i`'s one retry after its adopted box reached its time limit (mf-9sp4) or ended with no
+    /// verdict (mf-ykh7): it waits in the line as a new job does, for a box of its own.
+    fn run_again(self: &Arc<Run>, i: usize, log: &std::path::Path, b: &crate::store::SpawnBox, retry: ci_spawn::LimitRetry) {
         ci_spawn::new_attempt(log);
         remove_adopted_dir(b);
         self.forget_box(b);
-        self.again.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(i, ci_spawn::LimitRetry { node });
+        self.again.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(i, retry);
         let mut st = self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let st = &mut *st;
         st.note.jobs[i].started = Some(now());

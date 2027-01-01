@@ -3074,10 +3074,39 @@ pub fn upload_taken(dest: &Path) -> bool {
     }
 }
 
-/// A job's one retry, spent on a time limit: the node it was reached on.
+/// A job's one retry, run after its adopted box's end: the node that box ran on, and why its end
+/// was the infrastructure's (None: it reached its time limit).
 #[derive(Debug, Clone)]
 pub struct LimitRetry {
     pub node: Option<String>,
+    pub infra: Option<String>,
+}
+
+/// The error of a job whose adopted box ended for the infrastructure's sake with its one retry
+/// already spent (mf-ykh7): never the job's failure.
+pub fn infra_after_retry(why: &str, node: Option<String>) -> anyhow::Error {
+    infra_error(format!("its box ended for the infrastructure's sake, after its one retry: {why}"), why, node, true)
+}
+
+/// An adopted box that mf saw end with no exit posted (mf-ykh7): the post was lost with the old
+/// server. wicket's run_finished gives the verdict when it states the job's own exit and the box's
+/// files are all here; otherwise, unless wicket says the job ended it itself, the end is the
+/// infrastructure's. Returns why, so the job runs again.
+pub(crate) fn adopted_verdict(root: &Path, log: &Path, b: &crate::store::SpawnBox, end: &mut BoxEnd) -> Option<String> {
+    let infra = job_infrastructure(&end.ended)?;
+    let Ended::Box(why) = &end.ended else { return None };
+    match message_verdict(why) {
+        Some(exit) if crate::ci_workers::deliverables_kept(b) => {
+            append_line(log, &format!("microforge: its box's exit never reached mf: exit {exit}, from wicket's run_finished message\n"));
+            end.ended = Ended::Exited(exit);
+            None
+        }
+        Some(exit) => Some(format!("wicket says its box exited {exit}, but its files never all reached mf")),
+        None => {
+            record_failure(root, end.node.as_deref(), &infra);
+            Some(infra)
+        }
+    }
 }
 
 pub const NOT_RETRIED_TAKEN: &str = "microforge: not retried: mf had taken some of this attempt's files to publish\n";
@@ -3971,7 +4000,10 @@ pub(crate) fn run_parked(r: &SpawnRunner, feed: &'static Feed, child: &Child, bo
         room_wait: ROOM_WAIT_MAX,
         locals: JobLocals::take(),
         retried_setup: false,
-        spent: retry.map(|r| Spent::Limit(r.node.clone())),
+        spent: retry.map(|r| match &r.infra {
+            Some(why) => Spent::Infra(why.clone()),
+            None => Spent::Limit(r.node.clone()),
+        }),
         first_started: false,
         done: Some(done),
     };

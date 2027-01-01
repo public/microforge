@@ -259,7 +259,14 @@
                         assert_eq!(v["params"]["arguments"]["survive_parent"], json!({ "grace": "1h" }), "a job's box outlives mf's run, so its next run can adopt it (mf-vgm)");
                         let mut args = cmd[3..].to_vec();
                         args[4] = dir.display().to_string();
-                        let mut child = Command::new("bash").arg("-c").arg(BOOT).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                        let mut boot = BOOT.to_string();
+                        // `.lose-exit`: this one box's exit post never reaches mf (mf-ykh7).
+                        if std::fs::remove_file(dir.join(".lose-exit")).is_ok() {
+                            let silent = boot.replace("curl -sSf --max-time 5 --noproxy '*' --data \"$code\" \"$u/exit\" >/dev/null", "true");
+                            assert_ne!(silent, boot, "the status post is what this takes out");
+                            boot = silent;
+                        }
+                        let mut child = Command::new("bash").arg("-c").arg(boot).args(&args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
                         let d = d.clone();
                         std::thread::spawn(move || {
                             child.wait().unwrap();
