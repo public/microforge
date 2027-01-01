@@ -4226,6 +4226,14 @@ pub(crate) fn checkout_git() -> Command {
     c
 }
 
+/// Whether the clone at `work` has the commit, asked without fetching it. In a partial clone most
+/// questions about a missing object (`cat-file -e` among them) make git fetch it, naming nothing it
+/// has, so the server packs the whole history again (mf-0eht). `rev-list --missing` turns that off,
+/// also in git 2.39, which has no GIT_NO_LAZY_FETCH.
+fn holds_commit(work: &Path, sha: &str) -> bool {
+    Command::new("git").arg("-C").arg(work).args(["rev-list", "--quiet", "--no-walk", "--missing=allow-any", &format!("{sha}^{{commit}}")]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
 /// One job: a fresh checkout, the job's steps as a script outside it, run in
 /// the sandbox with the profile's paths and env.
 ///
@@ -4283,10 +4291,19 @@ fn execute(ctx: &JobCtx, job: &PlannedJob, log_path: &Path, sandbox: &Sandbox, p
         clone.extend(["--filter=blob:none", "--upload-pack", "git -c uploadpack.allowFilter=true upload-pack"]);
     }
     clone.extend([&*repo, &*work_s]);
-    run_git(&clone, None)?;
-    // A merge queue candidate (mf-grr.6) is on no branch, only under refs/mf/queue: fetch it by id.
-    let have = Command::new("git").arg("-C").arg(&work).args(["cat-file", "-e", &format!("{}^{{commit}}", ctx.sha)]).status().is_ok_and(|s| s.success());
-    if !have {
+    // A merge queue candidate (mf-grr.6) is on no branch, only under refs/mf/queue: the clone asks
+    // for its ref too, so it comes in the one pack (mf-0eht: a fetch after the clone has the server
+    // pack a second time). Should the ref be gone by now, clone without it.
+    let asked = queue_candidate_ref(ctx).is_some_and(|r| {
+        let spec = format!("remote.origin.fetch=+{r}:refs/remotes/origin/mf-candidate");
+        let mut with = clone.clone();
+        with.splice(1..1, ["-c", &*spec]);
+        run_git(&with, None).is_ok()
+    });
+    if !asked {
+        run_git(&clone, None)?;
+    }
+    if !holds_commit(&work, ctx.sha) {
         run_git(&["fetch", "--quiet", "--upload-pack", "git -c uploadpack.allowAnySHA1InWant=true -c uploadpack.allowFilter=true upload-pack", "origin", ctx.sha], Some(&work))?;
     }
     run_git(&["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ctx.sha], Some(&work))?;
@@ -11583,8 +11600,10 @@ exit 55
     }
 
     /// Runs one job of `script` in `sandbox` ("spawn" or "none") on a branch whose `old.txt`
-    /// changed from main's two commits back; its run's status and its job logs.
-    fn a_job_reading_history(sandbox: &str, script: &str) -> (String, String) {
+    /// changed from main's two commits back; its run's status and its job logs. With `candidate`,
+    /// the commit run is under refs/mf/queue and on no branch, and `candidate` says whether the job
+    /// names that ref, as a merge queue's run does.
+    fn a_job_reading_history(sandbox: &str, candidate: Option<bool>, script: &str) -> (String, String) {
         let f = crate::testfx::fx();
         let feed = ci_spawn::Feed::shared(0).unwrap();
         let t = tempfile::tempdir().unwrap();
@@ -11596,8 +11615,15 @@ exit 55
         let branch = "agent/mf-ggmp-history";
         f.commit_file(branch, Some("main"), "old.txt", "the branch's\n");
         let workflow = format!("jobs:\n  test:\n    runs-on: default\n    steps:\n      - run: |\n{}", script.lines().map(|l| format!("          {l}\n")).collect::<String>());
-        let sha = f.commit_file(branch, None, ".mf/workflows/ci.yml", &workflow);
-        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: None };
+        let mut sha = f.commit_file(branch, None, ".mf/workflows/ci.yml", &workflow);
+        if candidate.is_some() {
+            f.commit_file("built", Some("main"), "old.txt", "the candidate's\n");
+            sha = f.commit_file("built", None, ".mf/workflows/ci.yml", &workflow);
+            for args in [&["update-ref", "refs/mf/queue/1", &sha][..], &["update-ref", "-d", "refs/heads/built"]] {
+                assert!(Command::new("git").arg("-C").arg(&f.bare).args(args).status().unwrap().success());
+            }
+        }
+        let job = crate::hooks::Job { repo: "r".into(), git_ref: format!("refs/heads/{branch}"), sha: sha.clone(), pushed_by: "alex".into(), on_behalf_of: None, scheduled: vec![], candidate: (candidate == Some(true)).then(|| "refs/mf/queue/1".into()) };
         run_commit(&f.forge, &job, None).unwrap();
         fn files(d: &Path) -> Vec<PathBuf> {
             std::fs::read_dir(d).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { files(&e.path()) } else { vec![e.path()] }).collect()
@@ -11622,8 +11648,29 @@ test -z "$(git ls-remote origin)"
 ! git rev-list --objects --missing=print HEAD~2 | grep '^?.*'"$(git rev-parse HEAD~2:old.txt)"
 ! git push origin HEAD:refs/heads/x
 "#;
-        let (status, logs) = a_job_reading_history("spawn", script);
+        let (status, logs) = a_job_reading_history("spawn", None, script);
         assert_eq!(status, "pass", "{logs}");
+    }
+
+    #[test]
+    fn a_spawned_jobs_checkout_fetches_no_history_twice() {
+        // mf-0eht: a commit packed twice is history sent again. A candidate comes with the clone, in
+        // its one pack of commits; a commit on no branch that no ref was named for is fetched after
+        // it, with only what the clone doesn't have.
+        for (candidate, text, packs) in [(Some(true), "the candidate's", 1), (None, "the branch's", 1), (Some(false), "the candidate's", 2)] {
+            let script = format!(
+                r#"set -eux
+test "$(git rev-parse HEAD)" = "$MF_SHA"
+test "$(cat old.txt)" = "{text}"
+for i in .git/objects/pack/*.idx; do git verify-pack -v "$i"; done > ../packed
+test -z "$(awk '$2 == "commit" {{ print $1 }}' ../packed | sort | uniq -d)"
+test "$(for i in .git/objects/pack/*.idx; do git verify-pack -v "$i" | grep ' commit ' >/dev/null && echo; done | wc -l)" -eq {packs}
+test "$(git show main:old.txt)" = "main's"
+"#
+            );
+            let (status, logs) = a_job_reading_history("spawn", candidate, &script);
+            assert_eq!(status, "pass", "candidate {candidate:?}: {logs}");
+        }
     }
 
     #[test]
@@ -11631,7 +11678,7 @@ test -z "$(git ls-remote origin)"
         // mf-ggmp: a sandbox with no feed (here none; bwrap and wicket alike) has nothing to fetch
         // missing blobs from, so its checkout keeps them all, and no origin.
         let script = "set -eux\n! git config remote.origin.url\n! git rev-list --objects --missing=print --all | grep '^?'\ntest \"$(git show HEAD~2:old.txt)\" = \"main's\"\n";
-        let (status, logs) = a_job_reading_history("none", script);
+        let (status, logs) = a_job_reading_history("none", None, script);
         assert_eq!(status, "pass", "{logs}");
     }
 
