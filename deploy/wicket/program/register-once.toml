@@ -1,8 +1,0 @@
-name = "wicket-legacy"
-source = "wicket"
-owner = "person:alex"
-readers = ["agent:coord-dev"]    # compare letter by letter: a wrong agent name is accepted silently
-refs_sha256 = "15052640f42b4989ce6a156db3cdffdf234e7c77f1f3d37d176c46f5eb27a287"
-refs = 3746
-audit = "ea76132ac89f5706530beed15524c36bf636135c"
-report = "microforge"
