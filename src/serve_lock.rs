@@ -175,6 +175,14 @@ fn holder_is_here(who: &str) -> bool {
 }
 
 impl Lock {
+    /// Gives the root up, for a step that held it only while it ran: a server starting next need
+    /// not wait for the stamp to age.
+    pub fn release(self) {
+        if read(&self.path).is_some_and(|(who, _)| who == self.me) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
     /// One heartbeat: Err when the file no longer names this server.
     pub fn beat(&self) -> Result<()> {
         match read(&self.path) {
@@ -182,6 +190,28 @@ impl Lock {
             Some((who, _)) => bail!("{} now names {who}, not this server", self.path.display()),
             None => bail!("{} is gone", self.path.display()),
         }
+    }
+
+    /// Hold and beat the same lock for a bounded offline operation. On lock loss, stop before
+    /// continuing to write alongside its new holder. Do not set the process-wide serve leader.
+    pub fn while_held<T>(self, t: Timing, work: impl FnOnce() -> T) -> T {
+        let result = std::thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let lock = &self;
+            scope.spawn(move || {
+                while matches!(stopped.recv_timeout(t.beat), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    if let Err(e) = lock.beat() {
+                        eprintln!("mf: {e:#}; stopping, so as not to share the data root");
+                        std::process::exit(1);
+                    }
+                }
+            });
+            let result = work();
+            drop(stop);
+            result
+        });
+        self.release();
+        result
     }
 
     /// mf serve's heartbeat: exits the process if another server took the root.

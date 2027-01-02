@@ -73,5 +73,7 @@ fi
     echo "mf-start: register-once did not finish" >&2
 ) &
 
-# Everything else mf serve needs is in mf.toml beside this script (the certificate's paths too).
-exec /workspace/mf serve --root "$MF_ROOT" --config /workspace/mf.toml
+# Before serving, under the same root lock, finish any interrupted repository reset and apply a
+# reset requested by the optional switch file (README.md, "Replacing a repository's history").
+# An unresolved transition stops startup, even if the switch has since been removed.
+exec /workspace/mf serve --root "$MF_ROOT" --config /workspace/mf.toml --reset-once /workspace/reset-once.toml

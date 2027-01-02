@@ -247,7 +247,7 @@ fn checked(root: &Root, s: &Switch) -> Result<()> {
     Ok(())
 }
 
-fn list_of(repo: &Path) -> Result<String> {
+pub(super) fn list_of(repo: &Path) -> Result<String> {
     git_text(repo, &["for-each-ref", "--format=%(objectname) %(refname)"])
 }
 
@@ -260,7 +260,7 @@ fn agreed(repo: &Path, list: &str, s: &Switch) -> Result<bool> {
 /// `list` with the agreed commit `audit` in the place of [`AUDIT_REF`]'s. mf adds lines to that log
 /// by itself (upkeep, a CI drain), so it may have moved on: then the agreed commit must be in its
 /// history, and the log there the start, byte for byte, of a log whose chain holds.
-fn agreed_list(repo: &Path, list: &str, audit: &str) -> Result<String> {
+pub(super) fn agreed_list(repo: &Path, list: &str, audit: &str) -> Result<String> {
     let end = format!(" {AUDIT_REF}");
     let now = list.lines().find_map(|l| l.strip_suffix(&end)).context("it has no audit log")?;
     if now != audit {
@@ -361,11 +361,16 @@ fn snapshot(source: &Path, copy: &Path) -> Result<String> {
 }
 
 fn report(root: &Root, repo: &str, state: &State) -> Result<()> {
+    let said = serde_json::json!({ "result": state.result, "step": state.step, "refs_sha256": state.refs_sha256, "refs": state.refs, "audit_commit": state.audit_commit });
+    report_line(root, repo, "register_once", said)
+}
+
+/// Adds mf's own `event` line to `repo`'s audit log.
+pub(super) fn report_line(root: &Root, repo: &str, event: &str, said: serde_json::Value) -> Result<()> {
     let path: PathBuf = root.repo_path(repo)?;
     super::refuse_write_at(&path)?;
     let mf = Principal { user: "mf".into(), role: Role::Agent, agent: None, repos: None, read_repos: None, expires: None, read_only: false, push: None, no_merge: false };
-    let said = serde_json::json!({ "result": state.result, "step": state.step, "refs_sha256": state.refs_sha256, "refs": state.refs, "audit_commit": state.audit_commit });
-    crate::audit::append(&path, &mf, "register_once", said).with_context(|| format!("writing the result into {repo}'s audit log"))?;
+    crate::audit::append(&path, &mf, event, said).with_context(|| format!("writing the result into {repo}'s audit log"))?;
     Ok(())
 }
 

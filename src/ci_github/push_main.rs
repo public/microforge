@@ -108,7 +108,7 @@ pub fn tick(root: &Root, repo: &str, now: i64, push: &dyn Fn(&Path, &Allowed, &s
     if !s.repo.is_empty() {
         st.github.clone_from(&s.repo);
     }
-    let allowed = match Allowed::check(root, repo, &dir) {
+    let allowed = match Allowed::activate(root, repo, &dir) {
         Ok(Some(a)) => Some(a),
         Ok(None) => return Ok(()),
         Err(why) => {

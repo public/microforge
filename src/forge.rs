@@ -1437,6 +1437,9 @@ impl Forge {
             }
         }
         let old = main.clone().unwrap_or_else(|| git::ZERO.to_string());
+        if old != sha {
+            crate::archived_repo::reset::disarm(&self.root, repo_name)?;
+        }
         git::update_ref(&repo, MAIN, &sha, &old, &format!("mf merge {full} by {}", p.user))?;
         mark_queue_dirty(&self.root.dir, repo_name);
         // Main as it was before this merge (mf-spl.6): the workflows a publishing job on main

@@ -393,6 +393,9 @@ enum Cmd {
         /// Its private key (PEM).
         #[arg(long)]
         tls_key: Option<PathBuf>,
+        /// Optional one-time repository reset switch, applied before serving.
+        #[arg(long)]
+        reset_once: Option<PathBuf>,
     },
     /// Manage release signing keys
     ///
@@ -1034,6 +1037,18 @@ enum RepoCmd {
         #[arg(long, env = "MF_ROOT")]
         root: Option<PathBuf>,
         /// The switch file; without one, nothing is registered.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Replace one repository's history as a switch file asks, once
+    #[command(hide = true)]
+    ResetOnce {
+        #[arg(long, env = "MF_ROOT")]
+        root: Option<PathBuf>,
+        /// The server's config file.
+        #[arg(long)]
+        config: PathBuf,
+        /// The switch file; without one, only an unfinished run is completed.
         #[arg(long)]
         file: PathBuf,
     },
@@ -1720,8 +1735,8 @@ fn default_root(root: Option<PathBuf>) -> Result<config::Root> {
 }
 
 /// The data root of a command that opens it directly, from --root or MF_ROOT: refused while another
-/// box or machine serves it, as `mf db snapshot` is (mf-b3xx). Use default_root only for `serve`,
-/// which takes the lock itself.
+/// box or machine serves it, as `mf db snapshot` is (mf-b3xx). Use default_root only for `serve`
+/// and `reset-once`, which take the lock themselves.
 fn command_root(root: Option<PathBuf>) -> Result<config::Root> {
     let root = default_root(root)?;
     serve_lock::refuse_outside_reader(&root.dir, serve_lock::timing())?;
@@ -1757,7 +1772,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             .context("no repo: pass -R <repo> or run inside a clone")
     };
     match &cli.cmd {
-        Cmd::Serve { root, config, listen, tls_listen, tls_cert, tls_key } => {
+        Cmd::Serve { root, config, listen, tls_listen, tls_cert, tls_key, reset_once } => {
             let mut root = default_root(root.clone())?;
             if let Some(c) = config {
                 root.config = c.clone();
@@ -1799,6 +1814,7 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             // One server per data root (mf-74s), before anything touches it.
             let timing = serve_lock::timing();
             serve_lock::acquire(&root.dir, timing)?.keep(timing);
+            archived_repo::reset::on_start(&root, reset_once.as_deref())?;
             // Git locks a killed git left (mf-my3c: an OOM loop's, on wicket's CI notes, stopped its
             // CI for hours): anything older than this moment is no process of this server's.
             git::clear_stale_locks(&root.repos_dir(), std::time::SystemTime::now());
@@ -2352,6 +2368,13 @@ fn run(cli: Cli, repo_from_cli: bool) -> Result<i32> {
             println!("{name} is an archived repository: read only, for {}{}\nits refs' sha256: {}", m.owner, m.readers.iter().map(|r| format!(", {r}")).collect::<String>(), m.refs_sha256);
         }
         Cmd::Repo { cmd: RepoCmd::RegisterOnce { root, file } } => archived_repo::once::run(&command_root(root.clone())?, file)?,
+        Cmd::Repo { cmd: RepoCmd::ResetOnce { root, config, file } } => {
+            // Not command_root: at a restart the stopped server's lock is still fresh and from another
+            // box, and `run` waits for it by taking the lock before it opens anything.
+            let mut root = default_root(root.clone())?;
+            root.config = config.clone();
+            archived_repo::reset::run(&root, file)?
+        }
         Cmd::Repo { cmd: RepoCmd::CheckArchives { root } } => {
             let mut bad = 0;
             for (name, found) in archived_repo::check(&command_root(root.clone())?)? {

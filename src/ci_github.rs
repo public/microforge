@@ -150,6 +150,16 @@ mod allowed {
     }
 
     impl Allowed {
+        /// Before using a mapping, durably rule out falling back to the pre-reset history.
+        /// Facts and status still call the read-only `check`.
+        pub(crate) fn activate(root: &Root, repo_name: &str, repo: &Path) -> std::result::Result<Option<Allowed>, String> {
+            let setting = Self::check(root, repo_name, repo)?;
+            if setting.is_some() {
+                crate::archived_repo::reset::disarm(root, repo_name).map_err(|e| format!("cannot activate its GitHub mapping: {e:#}"))?;
+            }
+            Ok(setting)
+        }
+
         pub(crate) fn check(root: &Root, repo_name: &str, repo: &Path) -> std::result::Result<Option<Allowed>, String> {
             let setting = match Setting::load(repo) {
                 Ok(Some(s)) => s,
@@ -1428,11 +1438,12 @@ pub fn root_for_repo(repo: &Path) -> Result<Root> {
 /// `mf ci github-request` (by hand, for a trial): mf's side for job `job_id` of `sha`, tested
 /// as branch `branch` of the bare repo `repo`, into `dir`.
 pub fn github_request_main(repo: &Path, root: &Root, sha: &str, branch: &str, job_id: &str, run: u64, dir: &Path) -> Result<()> {
+    crate::serve_lock::refuse_outside_reader(&root.dir, crate::serve_lock::timing())?;
     // The repo's name in its branches: `x.git` or `x/.git` is x.
     let abs = std::fs::canonicalize(repo)?;
     let base = if abs.file_name().is_some_and(|n| n == ".git") { abs.parent().unwrap_or(&abs) } else { &abs };
     let name: String = base.file_name().map(|n| n.to_string_lossy().trim_end_matches(".git").chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect()).filter(|n: &String| !n.is_empty() && !n.starts_with('.')).unwrap_or_else(|| "repo".into());
-    let setting = match Allowed::check(root, &name, repo) {
+    let setting = match Allowed::activate(root, &name, repo) {
         Ok(Some(s)) => s,
         Ok(None) => bail!("main has no {SETTING}"),
         Err(why) => bail!("it stays home: {why}"),
@@ -2013,7 +2024,7 @@ pub(crate) fn try_job(ctx: &crate::ci::JobCtx, job: &PlannedJob, log: &Path, tim
     if !s.jobs.iter().any(|j| j == &job.id) {
         return None;
     }
-    let s = match Allowed::check(&ctx.forge.root, ctx.repo_name, ctx.repo) {
+    let s = match Allowed::activate(&ctx.forge.root, ctx.repo_name, ctx.repo) {
         Ok(Some(s)) => s,
         Ok(None) => return None,
         Err(why) => {

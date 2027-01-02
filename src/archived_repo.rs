@@ -351,5 +351,6 @@ pub fn check(root: &Root) -> Result<BTreeMap<String, Result<(Marker, usize)>>> {
 }
 
 pub mod once;
+pub mod reset;
 #[cfg(test)]
 mod tests;

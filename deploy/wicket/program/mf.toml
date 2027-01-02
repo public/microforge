@@ -322,3 +322,8 @@ owners = ["alex"]
 [history.microforge]
 frontier_file = "/volumes/mf/history/microforge.frontier"
 map = "deploy/history/commit-map.txt on main"
+
+# The push guard's list of wicket's history before it was replaced (mf-heqb): a push that descends
+# from one of these roots is refused. Emptied to comments only to go back.
+[history.wicket]
+frontier_file = "wicket.frontier"

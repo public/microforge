@@ -1490,6 +1490,18 @@ fn github_request_main_uses_the_server_list_and_names_why_it_stays_home() {
     assert_eq!(root_for_repo(&t.f.bare).unwrap().dir, t.f.forge.root.dir);
 }
 
+#[test]
+fn a_manual_github_request_refuses_a_root_live_in_another_box() {
+    let t = setup();
+    let root = &t.f.forge.root;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    std::fs::write(root.dir.join("serve.lock"), format!("other-box-fixture:1:ab\n{now}\n")).unwrap();
+    let dir = t.f.d.path().join("req");
+    let e = github_request_main(&t.f.bare, root, &t.main, "main", "ci/test", 1, &dir).unwrap_err();
+    assert!(e.to_string().contains("from another box or machine"), "{e:#}");
+    assert!(!dir.exists());
+}
+
 // mf-x4dd: a GitHub job's $MF_OUT.
 
 use super::artifact::{self, OutSaid};

@@ -24,7 +24,8 @@ start goes on without it.
   whole if any ref it updates (a branch, a tag, `refs/dolt/*`, anything) lands on a commit that
   descends from one of them. The refusal says what to do: make a fresh clone, or
   `git rebase --onto <new> <old>` with the commit map; `map` is text saying where the map is, and
-  the refusal repeats it. `mf merge` makes the same check before main moves, so a branch pushed
+  the refusal repeats it. Without `map` (history replaced, not rewritten commit by commit) it says
+  to carry changes over as patches. `mf merge` makes the same check before main moves, so a branch pushed
   before the guard never lands either. An empty file is no check. A table or file that doesn't read
   refuses every push and merge of that repo, and of no other repo. Deletions always pass.
 

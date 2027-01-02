@@ -193,11 +193,16 @@ pub fn old_history(repo: &Path, frontier: &[String], tips: &[String]) -> Result<
 
 /// What a refusal for old history says: what happened, and what to do.
 pub fn old_history_refusal(what: &str, tip: &str, f: &str, fr: &Frontier) -> String {
-    let map = fr.map.as_deref().map(|m| format!(" ({m}: old id -> new id, one per line)")).unwrap_or_default();
+    let carry = match fr.map.as_deref() {
+        Some(m) => format!(
+            "to carry a branch over, `git rebase --onto <new> <old> <branch>` with <old> the old commit your branch starts from and <new> its new id from the commit map ({m}: old id -> new id, one per line), then push that."
+        ),
+        // No map: the history was replaced rather than rewritten commit by commit.
+        None => "to carry a change over, save it from your old clone as patches (`git format-patch`), apply them in the fresh one (`git am --3way`), then push that.".into(),
+    };
     format!(
         "{what} at {} carries this repo's history from before its rewrite: it descends from old commit {}, which the rewrite replaced. \
-         Nothing of this push was taken. Make a fresh clone; to carry a branch over, `git rebase --onto <new> <old> <branch>` with <old> the old commit \
-         your branch starts from and <new> its new id from the commit map{map}, then push that.",
+         Nothing of this push was taken. Make a fresh clone; {carry}",
         &tip[..12.min(tip.len())],
         &f[..12.min(f.len())],
     )

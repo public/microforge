@@ -496,6 +496,7 @@ pub fn tick(root: &Root, repo: &str, github: &str, now: i64, run_box: RunBox, te
         return Ok(());
     }
     crate::archived_repo::refuse_write(&root.dir, repo).map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::archived_repo::reset::disarm(root, repo)?;
     let c = crate::store::open(&root.dir)?;
     let mut st = load_state(&c, repo)?.filter(|s| s.github == github).unwrap_or_else(|| State { github: github.into(), floor: now - FIRST, ..State::default() });
     if now < st.next {

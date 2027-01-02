@@ -10,7 +10,7 @@ own tasks.
 | `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
 | `program/mf.toml` | mf's config in the box (`[serve]` with HTTPS on 443, `[ci]` in child boxes on the CI image), shipped and pinned with the program; `mf-spawn.toml` beside it is the one with CI in child boxes. |
 | `program/restore-notes.md` | What the `RESTORE.md` in the backup store says of this installation beyond what `program/mf.toml` does; no secrets. |
-| `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. Runs `register-once.toml`'s copy beside it (below). |
+| `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. Passes `reset-once.toml` to `mf serve`, before it listens; performs `register-once.toml`'s copy beside it (below). |
 | `build.sh` | Puts the `mf` mf's CI built for one commit (package `mf-main`, built in the CI image so it links against the box image's glibc) into `program/mf`, checks its sha256, and prints the digest to pin as `program.digest`. When the workflow that built the version (main before the merge in `refs/mf/base/<sha>`, else the commit's own build.yml) declares `sign` for mf, it requires and verifies `mf.sig` against the pinned `deploy/release-signing.pub` (read from that commit: it guards an unsigned or tampered package, not a commit that swaps the pin, so pin changes need review). Older commits keep deploying with just their sha256. |
 
 No image is built: mf is static, so it runs on any agent image (it needs only bash and curl there),
@@ -220,6 +220,71 @@ happened, so wait for its line:
   say. Nothing tries again; find out why first.
 
 When it is `done`, remove the file in a later change.
+
+## Replacing a repository's history
+
+`program/reset-once.toml` replaces one repository by a fresh one holding only what one agreed commit
+reaches. `mf-start` passes this optional switch to `mf serve`. The same root lock covers the
+transition and the server's startup: nothing serves or runs jobs until recovery and the switch are
+done. Each version of the file is considered once.
+The old repository is not deleted: it moves to `archive/<repo>-old.git` in the data root, read only,
+where mf serves nothing and no backup looks. Only its [read-only copy](#making-a-read-only-copy) is
+kept by backups.
+
+```toml
+action = "reset"
+repo = "demo"
+report = "demo-tools"        # a third repository, whose audit log gets the result
+archive = "demo-2024"        # the read-only copy, holding what demo has now
+old = "..."                  # demo's main now
+tip = "..."                  # the commit the new main is at: the same files as old, CI passed
+root = "..."                 # the only root of tip
+# ci_from = "..."            # optional, only old: see below
+```
+
+The order:
+
+1. Push the prepared branch to the repository and let its CI pass.
+2. Ship the history guard's list, every root of the old history, as
+   `[history.<repo>] frontier_file` in mf.toml. From that start on, pushes of the old history are
+   refused: the start prints `refusing pushes of history from before its rewrite (N frontier
+   commits)`. With it, make the [read-only copy](#making-a-read-only-copy).
+3. Check the copy, then ship `reset-once.toml` and remove `register-once.toml`. If the new main
+   will follow an existing remote again, first check that the remote's current main is an ancestor
+   of `tip`. Stop if it isn't. The previous deployment must already use a build that can
+   recover this journal and have the same frontier. Reapplying that manifest after a startup
+   timeout is not a history rollback: inspect the reset report and main before continuing.
+
+Nothing changes unless all of this holds, and otherwise the line says at which `step` it stopped:
+main is at `old` (`main`); `root` is the only root of `tip`, and `tip` has `old`'s files (`target`);
+CI passed on `tip`, which is still the prepared branch's head (`ci`; with `ci_from` the run on
+`tip` only has to have ended, and `old`'s own passing result is written on the new main, its summary
+saying so, for checks such as a diff against main that can't run on a branch sharing no history
+with it); the archive passes its ref
+and Git object integrity checks, and the repository still has its refs, the audit log only longer
+(`archive`); nothing of the repository is queued, running, or waiting to merge when green (`idle`);
+it is not listed in the server's `github.toml` (`github`); the guard lists exactly the roots of the
+old history and the prepared root is not one of them (`frontier`). A scheduled workflow writes a
+CI note, which counts as a change: none may fire between the list for the copy and the reset.
+
+Read the result, a `reset_once` line, with `mf audit show -R demo-tools`. The new repository has the
+branch's CI note, so main counts as passed without a run; workflows that run only on a push to main
+have not run on it. Reviews, other CI notes and mf.db's rows about old branches are gone from it
+(the Git records are in the copy and the affected rows are saved in the reset journal); grants,
+tokens and packages, with their versions and pins, stay. Every clone has to be made anew.
+
+**Back:** before any merge onto the new main or activation in `github.toml`, set the file to
+`action = "back"` (with `repo` and `report`) and empty the guard's list to comments in the same
+change. The old repository and its saved bookkeeping return together; the replacement is kept as
+`archive/<repo>-new.<operation-id>.git`. The first merge or GitHub activation permanently disarms
+rollback, even if main is later moved back to the expected commit or the mapping is removed. A
+refused rollback does not let the replacement serve with its guard off: restore the frontier file
+before restarting.
+
+The journal in `mf.db` records the intent before either repository is moved, and marks the
+bookkeeping complete in the same transaction that changes those rows. Startup resumes an
+interrupted transition even without its switch. If the disk and journal disagree, startup stops
+instead of exposing either half of the transition. Keep the data root unchanged for repair.
 
 ## What it can't do yet
 
