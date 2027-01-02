@@ -276,6 +276,80 @@ fn waiting_to_merge_when_green_is_not_idle() {
     assert!(!c.kept().exists());
 }
 
+/// A runner job of `repo` in `state`, last heard of `ago` seconds ago.
+fn runner_job(c: &Case, id: i64, repo: &str, state: &str, ago: i64, timeout_s: i64) {
+    let seen = chrono::Utc::now().timestamp() - ago;
+    crate::store::open(&c.root.dir).unwrap().execute(
+        "INSERT INTO remote_jobs (id, profile, repo, sha, git_ref, job, run, script, env, timeout_s, log, state, claimed_by, claimed_at, beat, created)
+         VALUES (?1, 'host', ?2, ?3, 'refs/heads/main', 'e2e/e2e', 1, 'true', '{}', ?4, '/nonexistent', ?5, 'runner.host', ?6, ?6, ?6)",
+        rusqlite::params![id, repo, c.old, timeout_s, state, seen],
+    ).unwrap();
+}
+
+fn jobs(c: &Case) -> Vec<(i64, String)> {
+    let db = crate::store::open(&c.root.dir).unwrap();
+    db.prepare("SELECT id, state FROM remote_jobs ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+const DAYS: i64 = 12 * 24 * 3600;
+
+fn with_dead(c: &Case, ids: &str) -> PathBuf {
+    let file = c.reset();
+    c.switch(&format!("{}dead_jobs = [{ids}]\n", std::fs::read_to_string(file).unwrap()))
+}
+
+#[test]
+fn dead_runner_jobs_named_in_the_file_are_passed_over_and_come_back() {
+    let c = case();
+    for id in [699, 700, 701] {
+        runner_job(&c, id, "r", "claimed", DAYS, 3600);
+    }
+    let dead: Vec<_> = jobs(&c);
+    // Without the list the check is as strict as ever.
+    assert!(run(&c.root, &c.reset()).unwrap_err().to_string().ends_with("at step idle"));
+    run(&c.root, &with_dead(&c, "699, 700, 701")).unwrap();
+    assert_eq!(c.main(), c.tip);
+    assert!(jobs(&c).is_empty(), "the swap takes the repository's rows along");
+
+    c.guard(&[]);
+    run(&c.root, &c.back()).unwrap();
+    assert_eq!(c.main(), c.old);
+    assert_eq!(jobs(&c), dead);
+}
+
+#[test]
+fn a_named_job_that_may_live_or_any_other_open_job_refuses_the_reset() {
+    type Spoil = fn(&Case);
+    let cases: &[(&str, Spoil)] = &[
+        ("missing", |_| {}),
+        ("alive", |c| runner_job(c, 701, "r", "claimed", 60, 3600)),
+        ("within its own time", |c| runner_job(c, 701, "r", "claimed", 2 * DEAD_AFTER, 3 * DEAD_AFTER)),
+        ("old claim, started a minute ago", |c| {
+            runner_job(c, 701, "r", "claimed", DAYS, 3600);
+            let db = crate::store::open(&c.root.dir).unwrap();
+            db.execute("UPDATE remote_jobs SET started = ?1 WHERE id = 701", [chrono::Utc::now().timestamp() - 60]).unwrap();
+        }),
+        ("queued", |c| runner_job(c, 701, "r", "queued", DAYS, 3600)),
+        ("done", |c| runner_job(c, 701, "r", "done", DAYS, 3600)),
+        ("another repository's", |c| runner_job(c, 701, "other", "claimed", DAYS, 3600)),
+        ("a fourth, not named", |c| {
+            runner_job(c, 701, "r", "claimed", DAYS, 3600);
+            runner_job(c, 702, "r", "claimed", DAYS, 3600);
+        }),
+    ];
+    for (what, spoil) in cases {
+        let c = case();
+        runner_job(&c, 699, "r", "claimed", DAYS, 3600);
+        runner_job(&c, 700, "r", "claimed", DAYS, 3600);
+        spoil(&c);
+        let (before, rows) = (list_of(&c.f.bare).unwrap(), jobs(&c));
+        let err = run(&c.root, &with_dead(&c, "699, 700, 701")).unwrap_err().to_string();
+        assert!(err.ends_with("at step idle"), "{what}: {err}");
+        assert_eq!((list_of(&c.f.bare).unwrap(), jobs(&c)), (before, rows), "{what}");
+        assert!(!c.kept().exists(), "{what}");
+    }
+}
+
 fn caller(c: &Case, repo: &str, principal: &str) {
     crate::store::open(&c.root.dir).unwrap().execute(
         "INSERT INTO branch_callers (repo, git_ref, role, principal, session, at) VALUES (?1, 'refs/heads/agent/x', 'developer', ?2, 's', '')",

@@ -54,7 +54,14 @@ struct Switch {
     /// For a reset: `old`, if its CI result is to count for `tip`, which holds the same files but
     /// whose own run needn't have passed (checks that compare with main find no merge base there).
     ci_from: Option<String>,
+    /// For a reset: claimed runner jobs (`remote_jobs` ids) whose run ended long ago, which the
+    /// idle check passes over. Each must be `repo`'s, claimed, and silent past [`DEAD_AFTER`].
+    #[serde(default)]
+    dead_jobs: Vec<i64>,
 }
+
+/// How long, at the least, a job named in `dead_jobs` has given no sign of life.
+const DEAD_AFTER: i64 = 24 * 3600;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct State {
@@ -303,7 +310,7 @@ fn preflight(root: &Root, s: &Switch, state: &mut State) -> Result<(String, Vec<
     let now = archived_as_it_is(root, &live, archive)?;
 
     state.at(root, "idle")?;
-    idle(root, &s.repo)?;
+    idle(root, &s.repo, &s.dead_jobs)?;
     state.at(root, "github")?;
     require_not_listed(root, &s.repo)?;
 
@@ -404,13 +411,18 @@ fn is_code(name: &str) -> bool {
     !["refs/notes/", "refs/mf/audit", "refs/mf/reviews", "refs/dolt/", "refs/heads/__dolt_remote_info__"].iter().any(|p| name.starts_with(p))
 }
 
-/// Nothing of `repo` is queued, waiting for CI or running.
-fn idle(root: &Root, repo: &str) -> Result<()> {
+/// Nothing of `repo` is queued, waiting for CI or running, apart from the `dead` runner jobs.
+fn idle(root: &Root, repo: &str, dead: &[i64]) -> Result<()> {
     let c = crate::store::open(&root.dir)?;
+    for id in dead {
+        passed_over(&c, repo, *id, chrono::Utc::now().timestamp()).with_context(|| format!("job {id} in dead_jobs"))?;
+    }
+    let listed = dead.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let unlisted = format!(" AND state IN ('queued', 'claimed') AND id NOT IN ({listed})");
     for (table, and) in [
         ("spool", ""),
         ("spawn_boxes", ""),
-        ("remote_jobs", " AND state IN ('queued', 'claimed')"),
+        ("remote_jobs", unlisted.as_str()),
         ("merge_queue", " AND state IN ('queued', 'rebased')"),
         ("when_green", ""),
     ] {
@@ -422,6 +434,29 @@ fn idle(root: &Root, repo: &str) -> Result<()> {
             bail!("{n} row(s) in {table}: CI or the merge queue is not done");
         }
     }
+    Ok(())
+}
+
+/// Says which job the idle check passes over, once it is sure nothing runs it: it is `repo`'s,
+/// claimed, and its runner has been silent for longer than [`DEAD_AFTER`] and than the job may run.
+fn passed_over(c: &rusqlite::Connection, repo: &str, id: i64, now: i64) -> Result<()> {
+    if !db::table_exists(c, "remote_jobs")? {
+        bail!("there is no such job");
+    }
+    let job = crate::store::remote_get(c, id)?.context("there is no such job")?;
+    if job.repo != repo {
+        bail!("it is another repository's");
+    }
+    if job.state != "claimed" {
+        bail!("it is {}, not claimed", job.state);
+    }
+    // A runner's fetch sets `started` and no beat, so the latest of the three counts.
+    let started = crate::store::remote_started(c, id)?;
+    let seen = [job.beat, job.claimed_at, started].into_iter().flatten().max().context("when its runner last answered is not known")?;
+    if now.saturating_sub(seen) <= DEAD_AFTER.max(job.timeout_s) {
+        bail!("its runner answered too recently to call it dead");
+    }
+    eprintln!("mf reset-once: passing over dead job {id}: run {} job {}, claimed by {}, last heard of {}", job.run, job.job, job.claimed_by.as_deref().unwrap_or("?"), chrono::DateTime::from_timestamp(seen, 0).map_or_else(|| seen.to_string(), |t| t.to_rfc3339()));
     Ok(())
 }
 
@@ -526,7 +561,7 @@ fn prepare_back(root: &Root, state: &mut State) -> Result<Record> {
     state.at(root, "github")?;
     require_not_listed(root, &state.repo)?;
     state.at(root, "idle")?;
-    idle(root, &state.repo)?;
+    idle(root, &state.repo, &[])?;
     state.at(root, "frontier")?;
     require_frontier(root, &state.repo, &[])?;
     state.at(root, "main")?;

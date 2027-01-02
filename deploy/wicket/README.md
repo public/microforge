@@ -240,6 +240,7 @@ old = "..."                  # demo's main now
 tip = "..."                  # the commit the new main is at: the same files as old, CI passed
 root = "..."                 # the only root of tip
 # ci_from = "..."            # optional, only old: see below
+# dead_jobs = [1, 2]         # optional: claimed runner jobs, silent over a day and their timeout, which idle passes over
 ```
 
 The order:

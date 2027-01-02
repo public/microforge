@@ -1,3 +1,4 @@
+# Second attempt: the first stopped at step idle, on three runner jobs whose runner is gone.
 action = "reset"
 repo = "wicket"
 report = "microforge"
@@ -6,3 +7,4 @@ old = "900174ec9fb5715f01d06b43cc85186d7384d501"
 tip = "824921d8e051b4070a43b16edd12440c02c21c0d"
 root = "20d97e1c291e78e7bbd67a0ab53053d5e00b6f2a"
 ci_from = "900174ec9fb5715f01d06b43cc85186d7384d501"
+dead_jobs = [699, 700, 701]

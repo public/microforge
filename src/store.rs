@@ -3100,8 +3100,7 @@ pub fn remote_claim_is(c: &Connection, id: i64, claim_id: Option<&str>) -> Resul
     Ok(c.query_row("SELECT 1 FROM remote_jobs WHERE id = ?1 AND (claim_id IS NULL OR claim_id IS ?2)", rusqlite::params![id, cid], |_| Ok(())).optional()?.is_some())
 }
 
-/// When runner job `id` started (its runner's first beat or log), if it has.
-#[cfg(test)]
+/// When runner job `id` started (its runner's first fetch, beat or log), if it has.
 pub fn remote_started(c: &Connection, id: i64) -> Result<Option<i64>> {
     Ok(c.query_row("SELECT started FROM remote_jobs WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
 }
