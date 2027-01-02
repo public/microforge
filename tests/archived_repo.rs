@@ -102,3 +102,203 @@ fn an_archive_is_backed_up_and_restored_whole_and_stays_read_only() {
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("could not mark old"), "{o:?}");
     assert!(!broken.join("repos").exists() && !broken.join("mf.db").exists());
 }
+
+/// `log` with one more line, chained as mf chains them.
+fn logged(log: &str, event: &str) -> String {
+    use sha2::Digest;
+    let prev = log.lines().last().map_or("0".repeat(64), |l| hex::encode(sha2::Sha256::digest(l.as_bytes())));
+    format!("{log}{{\"seq\":{},\"event\":\"{event}\",\"prev\":\"{prev}\"}}\n", log.lines().count() + 1)
+}
+
+/// Commits `log` as `repo`'s audit log on `parent`, and points `refs/mf/audit` there.
+fn commit_log(repo: &Path, parent: Option<&str>, log: &str) -> String {
+    let file = repo.join("log.tmp");
+    std::fs::write(&file, log).unwrap();
+    let blob = ok(git(repo).args(["hash-object", "-w"]).arg(&file));
+    let mut mktree = git(repo).arg("mktree").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut mktree.stdin.take().unwrap(), format!("100644 blob {}\taudit.jsonl\n", blob.trim()).as_bytes()).unwrap();
+    let tree = String::from_utf8(mktree.wait_with_output().unwrap().stdout).unwrap();
+    let mut c = git(repo);
+    c.args(["commit-tree", tree.trim(), "-m", "line"]);
+    if let Some(p) = parent {
+        c.args(["-p", p]);
+    }
+    let commit = ok(&mut c).trim().to_string();
+    ok(git(repo).args(["update-ref", "refs/mf/audit", &commit]));
+    commit
+}
+
+/// A data root as the switch file of `mf repo register-once` finds it: a source repository, the one
+/// whose audit log gets the result, and alex.
+struct Once {
+    d: tempfile::TempDir,
+    list: String,
+    /// The source's audit log and its commit, as the list has them.
+    log: String,
+    audit: String,
+}
+
+impl Once {
+    fn new() -> Once {
+        let d = tempfile::tempdir().unwrap();
+        let (work, root) = (d.path().join("work"), d.path().join("root"));
+        std::fs::create_dir_all(root.join("repos")).unwrap();
+        ok(Command::new("git").args(["init", "-q", "-b", "main"]).arg(&work));
+        ok(git(&work).args(["commit", "-q", "--allow-empty", "-m", "one"]));
+        ok(git(&work).args(["update-ref", "refs/heads/agent/secret-name", "HEAD"]));
+        let src = root.join("repos/src.git");
+        ok(Command::new("git").args(["clone", "-q", "--mirror"]).arg(&work).arg(&src));
+        let log = logged("", "merge");
+        let audit = commit_log(&src, None, &log);
+        let list = refs(&src);
+        // mf's scratch refs are in the source and in no agreed list.
+        ok(git(&src).args(["update-ref", "refs/notes/mf-tmp/x", "refs/heads/main"]));
+        ok(Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(root.join("repos/report.git")));
+        ok(Command::new(MF).args(["token", "add", "--user", "alex", "--new-person", "--role", "owner", "--root"]).arg(&root));
+        Once { d, list, log, audit }
+    }
+
+    fn root(&self) -> std::path::PathBuf {
+        self.d.path().join("root")
+    }
+
+    fn switch(&self, owner: &str, sha256: &str, note: &str) {
+        let n = self.list.lines().count();
+        let text = format!("# {note}\nname = \"old\"\nsource = \"src\"\nowner = \"{owner}\"\nreaders = [\"agent:reader\"]\nrefs_sha256 = \"{sha256}\"\nrefs = {n}\naudit = \"{}\"\nreport = \"report\"\n", self.audit);
+        std::fs::write(self.d.path().join("switch.toml"), text).unwrap();
+    }
+
+    fn sha(&self) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(self.list.as_bytes()))
+    }
+
+    /// One start of mf's box. `on_git` runs in a git of the run's own, before the real one.
+    fn start(&self, on_git: Option<&str>) -> Output {
+        let mut c = Command::new(MF);
+        c.args(["repo", "register-once", "--root"]).arg(self.root()).arg("--file").arg(self.d.path().join("switch.toml"));
+        c.env("MF_TEST_REGISTER_KEEP_MIB", "0");
+        if let Some(script) = on_git {
+            let real = ok(Command::new("sh").args(["-c", "command -v git"]));
+            let bin = self.d.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("git"), format!("#!/bin/sh\nreal={}\n{script}\nexec \"$real\" \"$@\"\n", real.trim())).unwrap();
+            std::fs::set_permissions(bin.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            c.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+        }
+        let out = c.output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!said.contains("secret-name"), "a ref name was said: {said}");
+        out
+    }
+
+    /// `<result> <step>` of each line in the report repository's audit log.
+    fn lines(&self) -> Vec<String> {
+        let log = ok(git(&self.root().join("repos/report.git")).args(["show", "refs/mf/audit:audit.jsonl"]));
+        assert!(!log.contains("secret-name"));
+        log.lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                format!("{} {}", v["result"].as_str().unwrap(), v["step"].as_str().unwrap())
+            })
+            .collect()
+    }
+
+    /// Nothing of a run is left over.
+    fn clean(&self) -> bool {
+        let hidden = std::fs::read_dir(self.root().join("repos")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('.'));
+        !hidden && !self.root().join("register-once").exists()
+    }
+
+    fn registered(&self) -> bool {
+        self.root().join("repos/old.git").exists()
+    }
+}
+
+#[test]
+fn a_switch_file_registers_once_and_later_starts_only_check() {
+    let o = Once::new();
+    assert!(o.start(None).status.success(), "no file: nothing happens");
+    assert!(!o.root().join("register-once.json").exists());
+    o.switch("person:alex", &o.sha(), "first");
+    // The source gets a ref once it is copied: the copy is what is compared.
+    let source = o.root().join("repos/src.git");
+    let late = format!("case \" $* \" in *\" fsck \"*) \"$real\" --git-dir={} update-ref refs/heads/late refs/heads/main;; esac", source.display());
+    // mf's audit log has moved on by a line since the list was made.
+    let moved = commit_log(&source, Some(&o.audit), &logged(&o.log, "maintenance"));
+    let out = o.start(Some(&late));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(o.registered() && o.clean());
+    let archived = refs(&o.root().join("repos/old.git"));
+    assert_eq!(archived, o.list.replace(&o.audit, &moved));
+    assert_eq!(o.lines(), ["started start", "done check"]);
+    // The line says what was registered.
+    let log = ok(git(&o.root().join("repos/report.git")).args(["show", "refs/mf/audit:audit.jsonl"]));
+    let done: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    use sha2::Digest;
+    assert_eq!(done["refs_sha256"], hex::encode(sha2::Sha256::digest(archived.as_bytes())));
+    assert_eq!((&done["refs"], &done["audit_commit"]), (&serde_json::json!(archived.lines().count()), &serde_json::json!(moved)));
+    assert!(o.start(None).status.success());
+    assert_eq!(o.lines().len(), 2, "a start that only checks adds no line");
+    // A file that names another owner than the archive has is not done.
+    o.switch("agent:reader", &o.sha(), "other owner");
+    assert!(!o.start(None).status.success());
+    assert_eq!(o.lines().last().unwrap(), "failed check");
+    o.switch("person:alex", &o.sha(), "first");
+    assert!(o.start(None).status.success());
+    // It stops being as registered: the next start says so.
+    let archive = o.root().join("repos/old.git");
+    ok(git(&archive).args(["update-ref", "refs/heads/agent/more", "refs/heads/main"]));
+    assert!(!o.start(None).status.success());
+    assert_eq!(o.lines().last().unwrap(), "failed check");
+}
+
+#[test]
+fn a_switch_file_registers_nothing_when_refs_or_owner_are_wrong_and_tries_again_only_when_changed() {
+    let o = Once::new();
+    o.switch("person:alex", &"0".repeat(64), "wrong digest");
+    assert!(!o.start(None).status.success());
+    assert!(!o.start(None).status.success(), "the second start doesn't try again");
+    assert_eq!(o.lines(), ["started start", "failed refs"]);
+    assert!(!o.registered() && o.clean());
+    o.switch("person:nobody", &o.sha(), "missing owner");
+    assert!(!o.start(None).status.success());
+    assert_eq!(o.lines().last().unwrap(), "failed owner");
+    assert!(!o.registered() && o.clean());
+    // A change in the source before it is copied.
+    o.switch("person:alex", &o.sha(), "changed source");
+    let change = format!("case \" $* \" in *\" clone \"*) \"$real\" --git-dir={} update-ref refs/heads/early refs/heads/main;; esac", o.root().join("repos/src.git").display());
+    assert!(!o.start(Some(&change)).status.success());
+    assert_eq!(o.lines().last().unwrap(), "failed refs");
+    assert!(!o.registered() && o.clean());
+    let source = o.root().join("repos/src.git");
+    ok(git(&source).args(["update-ref", "-d", "refs/heads/early"]));
+    // An audit log that follows the agreed commit with its old line changed, and one that has the
+    // old line and doesn't follow it. Each chain holds.
+    let rewritten = logged(&logged("", "push"), "maintenance");
+    let grown = logged(&o.log, "maintenance");
+    for (parent, log, note) in [(Some(o.audit.as_str()), &rewritten, "rewritten"), (None, &grown, "replaced")] {
+        commit_log(&source, parent, log);
+        o.switch("person:alex", &o.sha(), note);
+        assert!(!o.start(None).status.success(), "{note}");
+        assert_eq!(o.lines().last().unwrap(), "failed refs", "{note}");
+        assert!(!o.registered() && o.clean());
+    }
+}
+
+#[test]
+fn a_run_killed_while_registering_is_cleaned_up_said_and_not_tried_again_until_the_file_changes() {
+    let o = Once::new();
+    o.switch("person:alex", &o.sha(), "first");
+    // The box dies in register-archive's fsck: its half-made copy and the scratch copy stay.
+    let out = o.start(Some("case \" $* \" in *\" fsck \"*) kill -9 $PPID;; esac"));
+    assert!(out.status.code().is_none(), "killed");
+    assert!(!o.registered() && !o.clean());
+    assert_eq!(o.lines(), ["started start"]);
+    assert!(!o.start(None).status.success());
+    assert_eq!(o.lines(), ["started start", "failed register"]);
+    assert!(!o.registered() && o.clean());
+    o.switch("person:alex", &o.sha(), "again");
+    assert!(o.start(None).status.success());
+    assert!(o.registered() && o.clean());
+}

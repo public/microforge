@@ -350,5 +350,6 @@ pub fn check(root: &Root) -> Result<BTreeMap<String, Result<(Marker, usize)>>> {
     Ok(names.into_iter().map(|n| (n.clone(), one(&n))).collect())
 }
 
+pub mod once;
 #[cfg(test)]
 mod tests;

@@ -10,7 +10,7 @@ own tasks.
 | `mf.yaml` | The program: `program/` as its source on an agent image, `MF_ROOT` on the kept volume `mf-data`, one run at a time, on the volume's node. |
 | `program/mf.toml` | mf's config in the box (`[serve]` with HTTPS on 443, `[ci]` in child boxes on the CI image), shipped and pinned with the program; `mf-spawn.toml` beside it is the one with CI in child boxes. |
 | `program/restore-notes.md` | What the `RESTORE.md` in the backup store says of this installation beyond what `program/mf.toml` does; no secrets. |
-| `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. |
+| `program/mf-start` | Makes a self-signed certificate for home1.local once (`/volumes/mf/tls/`) and prints its SHA-256; with `--public`, asks for the standing public name `mf` (port 443); then `exec /workspace/mf serve --listen 127.0.0.1:8470 --tls-listen 0.0.0.0:443 …`. Runs `register-once.toml`'s copy beside it (below). |
 | `build.sh` | Puts the `mf` mf's CI built for one commit (package `mf-main`, built in the CI image so it links against the box image's glibc) into `program/mf`, checks its sha256, and prints the digest to pin as `program.digest`. When the workflow that built the version (main before the merge in `refs/mf/base/<sha>`, else the commit's own build.yml) declares `sign` for mf, it requires and verifies `mf.sig` against the pinned `deploy/release-signing.pub` (read from that commit: it guards an unsigned or tampered package, not a commit that swaps the pin, so pin changes need review). Older commits keep deploying with just their sha256. |
 
 No image is built: mf is static, so it runs on any agent image (it needs only bash and curl there),
@@ -135,6 +135,91 @@ Until then mf only logs "nobody to tell". Dry run of a failed-backup notice: wit
 linked, `[backup]` pointed at an unreachable store makes the next attempt send `backup_failed` to
 Alex; the unit test `the_deployed_mf_toml_names_alex_and_a_failed_backup_reaches_him` (src/wake.rs)
 loads this very mf.toml and checks it.
+
+## Making a read-only copy
+
+Nobody has a shell in mf's box, so a [read-only copy](../../docs/how-to/keep-a-read-only-copy.md) of a
+repository mf holds is asked for by a file, `program/register-once.toml`, shipped with the program.
+No file: nothing happens. **No command undoes a registration**, so merge the file only once its
+refs list is agreed.
+
+```toml
+name = "demo-2024"           # the archive to make
+source = "demo"              # the repository in the data root to copy
+owner = "person:sam"         # must be in `mf person list`
+readers = ["agent:demo-reader"]
+refs_sha256 = "..."          # of `git for-each-ref --format='%(objectname) %(refname)'`,
+refs = 123                   # without refs/notes/mf-tmp/*, and its number of lines
+audit = "..."                # the commit of refs/mf/audit in that list
+report = "demo-tools"        # a third repository, whose audit log gets the result
+```
+
+Before you merge it, stop the source's pushes, CI, merge queue and reviews, and deploy when CI and
+the queue are empty and away from the daily backup: the step needs room in mf's box. A `schedule:`
+workflow on the source's main writes a CI note even then, so none may fire until the step is done.
+Take the list from the running mf: a new version may add a ref of its own to a repository when it
+starts. Take it after an upkeep pass that followed the last merge, so no landed branch still waits to
+be archived, and check `mf audit verify` on a mirror clone of the source.
+
+One ref may move after the list is taken: `refs/mf/audit`, because mf adds to that log by itself
+(each upkeep pass, and `mf ci drain`, which a deploy may run). It must still hold the `audit` commit
+in its history, with the log of that commit unchanged at the start of the new one. The archive keeps
+the log as copied, so its refs' sha256 then differs from the agreed `refs_sha256`, by this ref only.
+
+The source also needs `refs/heads/main` and no Git LFS pointers: registering refuses it otherwise, at
+step `register`, without saying why. Check both beforehand.
+
+At each start `mf-start` runs `mf repo register-once` beside the serving mf, once it answers:
+
+1. It waits until 700 MiB of the box's memory are free (page cache the kernel can drop counts,
+   shared memory doesn't), at most 15 minutes, before the copy and again before registering.
+2. It copies the source into `register-once/` in the data root with a local `git clone --mirror`.
+   That hard links the object files, which is lighter on the server than fetching them; if the
+   source is repacked meanwhile the clone can fail, and it is tried three times. Registering fetches
+   and checks the copy again, so a bad copy registers nothing. The refs compared are the copy's.
+3. It runs what `mf repo register-archive` does, then `mf repo check-archives`, and removes the copy.
+
+It does this at most once per version of the file. **After a failure, or a restart that killed it, it
+does not try again until the file changes** (a changed comment is enough). Once the archive is
+registered, a start only checks it.
+
+### Reading the result
+
+Each change of the result is a line in the audit log of `report`. From anywhere, with a token that
+reads that repository:
+
+```sh
+mf audit show -R demo-tools --json | jq -c '.lines[] | select(.event == "register_once") | {at, result, step, refs, refs_sha256, audit_commit}'
+```
+
+`result` is `started`, `done` or `failed`; `step` is `start`, `source`, `owner`, `memory`, `copy`,
+`refs`, `register` or `check`. On `done`, `refs`, `refs_sha256` and `audit_commit` are those of the
+archive as registered. Ref names and git's messages are never written, nor printed. No line at
+all means it never started: no file, a file that doesn't parse, a `report` repository it can't
+write to, or mf took more than about a minute to answer `/livez`.
+
+### Comparing the archive with the agreed list
+
+With a token that reads the archive, and `AUDIT` the switch file's `audit`:
+
+```sh
+git ls-remote --refs "$MF_URL/git/demo-2024.git" | tr '\t' ' ' |
+  sed "s|^.* refs/mf/audit\$|$AUDIT refs/mf/audit|" > refs
+sha256sum refs && wc -l < refs    # the file's refs_sha256 and refs
+```
+
+### If a restart killed it
+
+The last line is `started`, with nothing after it until mf is up again. The next start says what
+happened, so wait for its line:
+
+- `done` at `check`: the archive was registered before the kill. Nothing more to do.
+- `failed` at a step: it was not registered. The copies are removed. Check that the source is still
+  as agreed, change a comment in the file and deploy again.
+- `failed` at `check`: a repository of that name is registered but is not as the file or its marks
+  say. Nothing tries again; find out why first.
+
+When it is `done`, remove the file in a later change.
 
 ## What it can't do yet
 

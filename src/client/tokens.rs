@@ -173,6 +173,11 @@ impl Client {
                         "tag" => format!("tag {}", l["tag"].as_str().unwrap_or("")),
                         "package_upload" => format!("publish {} {} {}", l["package"].as_str().unwrap_or(""), l["version"].as_str().unwrap_or(""), l["file"].as_str().unwrap_or("")),
                         "package_delete" => format!("delete {} {}", l["package"].as_str().unwrap_or(""), l["version"].as_str().unwrap_or("")),
+                        "register_once" => {
+                            let refs = l["refs"].as_u64().map(|n| format!(", {n} refs, sha256 {}", l["refs_sha256"].as_str().unwrap_or(""))).unwrap_or_default();
+                            let audit = l["audit_commit"].as_str().map(|c| format!(", audit log at {c}")).unwrap_or_default();
+                            format!("register_once {} at step {}{refs}{audit}", l["result"].as_str().unwrap_or(""), l["step"].as_str().unwrap_or(""))
+                        }
                         e => e.to_string(),
                     };
                     let sha = l["sha"].as_str().map(|s| format!(" {}", &s[..12.min(s.len())])).unwrap_or_default();

@@ -63,5 +63,15 @@ fi
   fi
 ) &
 
+# 6. **A read-only copy asked for by a file** (mf-qv0n; README.md, "Making a read-only copy"):
+#    register-once.toml beside this script. Once mf answers; it runs beside mf and never stops or
+#    delays it. Run without the file too, to remove what a killed run left.
+(
+  for i in $(seq 60); do curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8470/livez 2>/dev/null && break; sleep 1; done
+  curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8470/livez 2>/dev/null || exit 0
+  /workspace/mf repo register-once --root "$MF_ROOT" --file /workspace/register-once.toml >&2 ||
+    echo "mf-start: register-once did not finish" >&2
+) &
+
 # Everything else mf serve needs is in mf.toml beside this script (the certificate's paths too).
 exec /workspace/mf serve --root "$MF_ROOT" --config /workspace/mf.toml
